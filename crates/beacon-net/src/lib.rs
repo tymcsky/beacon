@@ -1,2 +1,529 @@
 //! Peer-to-peer networking: iroh QUIC connections, NAT traversal and
-//! iroh-gossip topics for each server's text feed and call signalling.
+//! iroh-gossip topics for each server's text feed.
+//!
+//! Each server's text feed is one gossip topic, whose id is the server id.
+//! New messages travel as CRDT updates over gossip. Gossip only reaches the
+//! peers that are online, so whenever two peers become gossip neighbors they
+//! also run a sync over [`SYNC_ALPN`]: each sends its feed version and gets
+//! back the history it lacks. That is how a peer catches up on what was said
+//! while it was offline, from whoever is online now.
+
+use std::{
+    collections::HashMap,
+    fmt,
+    path::Path,
+    str::FromStr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use beacon_core::{ChatMessage, PublicKey, Server, ServerId};
+use beacon_store::Store;
+use bytes::Bytes;
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, RelayMode,
+    address_lookup::memory::MemoryLookup,
+    endpoint::{Connection, presets},
+    protocol::{AcceptError, ProtocolHandler, Router},
+};
+use iroh_gossip::{Event as GossipEvent, Gossip, GossipReceiver, GossipSender, TopicId};
+use n0_future::{StreamExt, task::AbortOnDropHandle};
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+use tracing::{debug, warn};
+
+/// ALPN of the history sync protocol.
+pub const SYNC_ALPN: &[u8] = b"beacon/chat-sync/0";
+/// Largest gossip message. A full-size message body fits with room to spare.
+const MAX_GOSSIP_MESSAGE: usize = 64 * 1024;
+/// Largest sync request (a version vector) we accept.
+const MAX_SYNC_REQUEST: usize = 64 * 1024;
+/// Largest sync response (history) we accept.
+const MAX_SYNC_RESPONSE: usize = 64 * 1024 * 1024;
+/// How often a topic re-syncs with its neighbors, to heal anything gossip
+/// dropped.
+const RESYNC_EVERY: Duration = Duration::from_secs(120);
+/// How many remembered peers to try when rejoining a server.
+const BOOTSTRAP_PEERS: usize = 8;
+/// How many messages [`Node::messages`] returns by default.
+pub const DEFAULT_HISTORY: usize = 500;
+
+/// Something the UI should know about.
+#[derive(Debug, Clone)]
+pub enum Event {
+    /// A message was added to a feed, by us or by a peer.
+    Message(ChatMessage),
+    /// The number of directly connected peers in a server changed.
+    Peers { server: ServerId, online: usize },
+}
+
+/// How the node reaches other peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetMode {
+    /// n0's public relays and address lookup: works across NATs and the
+    /// internet. The default.
+    #[default]
+    Internet,
+    /// Direct addresses only, with no relays or lookup services. Used in
+    /// tests, and on a LAN with no internet access.
+    LocalOnly,
+}
+
+/// Gossip payload. An enum so later versions can add presence, typing, etc.
+#[derive(Debug, Serialize, Deserialize)]
+enum Wire {
+    /// A CRDT update with one or more new messages.
+    Update(Vec<u8>),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SyncRequest {
+    server: ServerId,
+    version: Vec<u8>,
+}
+
+/// An invite to a server: its id and name, plus peers to connect to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Ticket {
+    pub server: Server,
+    pub peers: Vec<EndpointAddr>,
+}
+
+impl Ticket {
+    const PREFIX: &str = "beacon";
+}
+
+impl fmt::Display for Ticket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bytes = postcard::to_stdvec(self).map_err(|_| fmt::Error)?;
+        let mut text = data_encoding::BASE32_NOPAD.encode(&bytes);
+        text.make_ascii_lowercase();
+        write!(f, "{}{text}", Self::PREFIX)
+    }
+}
+
+impl FromStr for Ticket {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        let body = s
+            .trim()
+            .strip_prefix(Self::PREFIX)
+            .ok_or_else(|| anyhow!("not a Beacon invite"))?;
+        let bytes = data_encoding::BASE32_NOPAD
+            .decode(body.to_ascii_uppercase().as_bytes())
+            .context("invite is not valid base32")?;
+        postcard::from_bytes(&bytes).context("invite is damaged")
+    }
+}
+
+/// A running Beacon peer: the iroh endpoint, gossip, the sync protocol and
+/// the local store. Cheap to clone.
+#[derive(Clone, Debug)]
+pub struct Node {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    endpoint: Endpoint,
+    gossip: Gossip,
+    router: Mutex<Option<Router>>,
+    lookup: MemoryLookup,
+    store: Mutex<Store>,
+    topics: Mutex<HashMap<ServerId, Topic>>,
+    online: Mutex<HashMap<ServerId, usize>>,
+    mode: NetMode,
+    events: broadcast::Sender<Event>,
+}
+
+impl fmt::Debug for Inner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Inner")
+            .field("id", &self.endpoint.id())
+            .finish()
+    }
+}
+
+struct Topic {
+    sender: GossipSender,
+    _task: AbortOnDropHandle<()>,
+}
+
+impl Node {
+    /// Opens the store at `db_path`, starts networking and rejoins every
+    /// server the store knows.
+    pub async fn spawn(db_path: impl AsRef<Path>, mode: NetMode) -> Result<Self> {
+        Self::spawn_with_store(Store::open(db_path)?, mode).await
+    }
+
+    pub async fn spawn_with_store(store: Store, mode: NetMode) -> Result<Self> {
+        let secret_key = store.secret_key()?;
+        let lookup = MemoryLookup::new();
+        let builder = match mode {
+            NetMode::Internet => Endpoint::builder(presets::N0),
+            NetMode::LocalOnly => {
+                Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+            }
+        };
+        let endpoint = builder
+            .secret_key(secret_key)
+            .address_lookup(lookup.clone())
+            .bind()
+            .await?;
+        let gossip = Gossip::builder()
+            .max_message_size(MAX_GOSSIP_MESSAGE)
+            .spawn(endpoint.clone());
+        let (events, _) = broadcast::channel(1024);
+        let node = Node {
+            inner: Arc::new(Inner {
+                endpoint: endpoint.clone(),
+                gossip: gossip.clone(),
+                router: Mutex::new(None),
+                lookup,
+                store: Mutex::new(store),
+                topics: Mutex::new(HashMap::new()),
+                online: Mutex::new(HashMap::new()),
+                mode,
+                events,
+            }),
+        };
+        let router = Router::builder(endpoint)
+            .accept(iroh_gossip::ALPN, gossip)
+            .accept(SYNC_ALPN, SyncHandler(Arc::downgrade(&node.inner)))
+            .spawn();
+        *node.inner.router.lock().unwrap() = Some(router);
+
+        let servers = node.store(|s| s.servers())?;
+        for server in servers {
+            let peers = node.store(|s| s.peers(server.id, BOOTSTRAP_PEERS))?;
+            node.open_topic(server.id, peers).await?;
+        }
+        Ok(node)
+    }
+
+    /// This peer's endpoint id.
+    pub fn id(&self) -> EndpointId {
+        self.inner.endpoint.id()
+    }
+
+    /// Waits until the node has a home relay, so invites it makes can be
+    /// reached from the internet. Returns at once in local-only mode.
+    pub async fn online(&self) {
+        if self.inner.mode == NetMode::LocalOnly {
+            return;
+        }
+        self.inner.endpoint.online().await;
+    }
+
+    /// Events for the UI.
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.inner.events.subscribe()
+    }
+
+    fn store<T>(&self, f: impl FnOnce(&mut Store) -> beacon_store::Result<T>) -> Result<T> {
+        let mut store = self.inner.store.lock().unwrap();
+        Ok(f(&mut store)?)
+    }
+
+    pub fn display_name(&self) -> Result<String> {
+        let name = self.store(|s| s.display_name())?;
+        Ok(name.unwrap_or_else(|| format!("user-{}", self.id().fmt_short())))
+    }
+
+    pub fn set_display_name(&self, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("name can't be empty");
+        }
+        self.store(|s| s.set_display_name(name))
+    }
+
+    pub fn servers(&self) -> Result<Vec<Server>> {
+        self.store(|s| s.servers())
+    }
+
+    /// Creates a new server with this peer as its only member.
+    pub async fn create_server(&self, name: &str) -> Result<Server> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("server name can't be empty");
+        }
+        let server = Server {
+            id: ServerId::random(),
+            name: name.to_string(),
+        };
+        self.store(|s| s.add_server(&server))?;
+        self.open_topic(server.id, vec![]).await?;
+        Ok(server)
+    }
+
+    /// Joins a server from an invite. Returns at once; history arrives as
+    /// peers connect.
+    pub async fn join(&self, ticket: &str) -> Result<Server> {
+        let ticket: Ticket = ticket.parse()?;
+        let me = self.id();
+        let mut peers = Vec::new();
+        for addr in ticket.peers {
+            if addr.id == me {
+                continue;
+            }
+            peers.push(addr.id);
+            if !addr.is_empty() {
+                self.inner.lookup.add_endpoint_info(addr);
+            }
+        }
+        let server = ticket.server;
+        let added = self.store(|s| {
+            let added = s.add_server(&server)?;
+            for peer in &peers {
+                s.add_peer(server.id, *peer)?;
+            }
+            Ok(added)
+        })?;
+        if added {
+            self.open_topic(server.id, peers).await?;
+        } else if let Some(topic) = self.inner.topics.lock().unwrap().get(&server.id) {
+            // Already a member: just try the invite's peers too.
+            let sender = topic.sender.clone();
+            tokio::spawn(async move { sender.join_peers(peers).await.ok() });
+        }
+        Ok(server)
+    }
+
+    /// Makes an invite for a server, listing this peer and a few others
+    /// recently seen there.
+    pub fn ticket(&self, server: ServerId) -> Result<Ticket> {
+        let server = self
+            .servers()?
+            .into_iter()
+            .find(|s| s.id == server)
+            .ok_or_else(|| anyhow!("unknown server {server}"))?;
+        let mut peers = vec![self.inner.endpoint.addr()];
+        let others = self.store(|s| s.peers(server.id, 3))?;
+        peers.extend(others.into_iter().map(EndpointAddr::from));
+        Ok(Ticket { server, peers })
+    }
+
+    /// Leaves a server and deletes its history from this device.
+    pub fn leave(&self, server: ServerId) -> Result<()> {
+        self.inner.topics.lock().unwrap().remove(&server);
+        self.inner.online.lock().unwrap().remove(&server);
+        self.store(|s| s.remove_server(server))
+    }
+
+    /// The newest `limit` messages of a server, oldest first.
+    pub fn messages(&self, server: ServerId, limit: usize) -> Result<Vec<ChatMessage>> {
+        self.store(|s| s.messages(server, limit))
+    }
+
+    /// Number of peers in a server this peer is directly connected to.
+    pub fn online_peers(&self, server: ServerId) -> usize {
+        self.inner
+            .online
+            .lock()
+            .unwrap()
+            .get(&server)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Signs, stores and broadcasts a message.
+    pub async fn send(&self, server: ServerId, body: &str) -> Result<ChatMessage> {
+        let name = self.display_name()?;
+        let key = self.inner.endpoint.secret_key().clone();
+        let msg = ChatMessage::new(&key, server, &name, body, beacon_core::now_ms())?;
+        let update = self.store(|s| s.append(&msg))?;
+        let sender = self
+            .inner
+            .topics
+            .lock()
+            .unwrap()
+            .get(&server)
+            .map(|t| t.sender.clone());
+        if let Some(sender) = sender {
+            let wire = postcard::to_stdvec(&Wire::Update(update))?;
+            // With no neighbors yet, the message stays local and goes out
+            // with the next sync.
+            if let Err(err) = sender.broadcast(Bytes::from(wire)).await {
+                warn!(%server, "broadcast failed: {err}");
+            }
+        }
+        let _ = self.inner.events.send(Event::Message(msg.clone()));
+        Ok(msg)
+    }
+
+    /// Stops networking. The store is closed when the last clone drops.
+    pub async fn shutdown(&self) -> Result<()> {
+        self.inner.topics.lock().unwrap().clear();
+        let router = self.inner.router.lock().unwrap().take();
+        if let Some(router) = router {
+            router.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    async fn open_topic(&self, server: ServerId, bootstrap: Vec<PublicKey>) -> Result<()> {
+        let topic = self
+            .inner
+            .gossip
+            .subscribe(TopicId::from_bytes(server.0), bootstrap)
+            .await?;
+        let (sender, receiver) = topic.split();
+        let task = tokio::spawn(topic_loop(Arc::downgrade(&self.inner), server, receiver));
+        self.inner.topics.lock().unwrap().insert(
+            server,
+            Topic {
+                sender,
+                _task: AbortOnDropHandle::new(task),
+            },
+        );
+        Ok(())
+    }
+}
+
+impl Inner {
+    fn node(self: &Arc<Self>) -> Node {
+        Node {
+            inner: Arc::clone(self),
+        }
+    }
+}
+
+async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: GossipReceiver) {
+    let mut resync = tokio::time::interval(RESYNC_EVERY);
+    resync.tick().await;
+    loop {
+        let event = tokio::select! {
+            event = rx.next() => event,
+            _ = resync.tick() => {
+                let Some(inner) = inner.upgrade() else { return };
+                for peer in rx.neighbors() {
+                    spawn_sync(inner.node(), server, peer);
+                }
+                continue;
+            }
+        };
+        let Some(inner) = inner.upgrade() else { return };
+        let node = inner.node();
+        let event = match event {
+            Some(Ok(event)) => event,
+            Some(Err(err)) => {
+                warn!(%server, "gossip error: {err}");
+                return;
+            }
+            None => return,
+        };
+        match event {
+            GossipEvent::NeighborUp(peer) => {
+                debug!(%server, peer = %peer.fmt_short(), "neighbor up");
+                if let Err(err) = node.store(|s| s.add_peer(server, peer)) {
+                    warn!("could not save peer: {err}");
+                }
+                spawn_sync(node.clone(), server, peer);
+            }
+            GossipEvent::NeighborDown(peer) => {
+                debug!(%server, peer = %peer.fmt_short(), "neighbor down");
+            }
+            GossipEvent::Received(msg) => {
+                let Ok(Wire::Update(update)) = postcard::from_bytes(&msg.content) else {
+                    debug!(%server, "ignoring undecodable gossip message");
+                    continue;
+                };
+                match node.import(server, &update) {
+                    // Part of it builds on history we lack: fetch it.
+                    Ok(true) => spawn_sync(node.clone(), server, msg.delivered_from),
+                    Ok(false) => {}
+                    Err(err) => debug!(%server, "bad update: {err}"),
+                }
+            }
+            GossipEvent::Lagged => {
+                for peer in rx.neighbors() {
+                    spawn_sync(node.clone(), server, peer);
+                }
+            }
+            _ => {}
+        }
+        let online = rx.neighbors().count();
+        let changed = inner.online.lock().unwrap().insert(server, online) != Some(online);
+        if changed {
+            let _ = inner.events.send(Event::Peers { server, online });
+        }
+    }
+}
+
+impl Node {
+    /// Imports remote history and announces new messages. Returns whether
+    /// part of it is still waiting on history we lack.
+    fn import(&self, server: ServerId, bytes: &[u8]) -> Result<bool> {
+        let imported = self.store(|s| s.import(server, bytes))?;
+        for msg in imported.new_messages {
+            let _ = self.inner.events.send(Event::Message(msg));
+        }
+        Ok(imported.pending)
+    }
+
+    /// Fetches from `peer` the history of `server` that we lack.
+    async fn sync_with(&self, server: ServerId, peer: EndpointId) -> Result<()> {
+        let version = self.store(|s| s.version(server))?;
+        let conn = self.inner.endpoint.connect(peer, SYNC_ALPN).await?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        let request = postcard::to_stdvec(&SyncRequest { server, version })?;
+        send.write_all(&request).await?;
+        send.finish()?;
+        let response = recv.read_to_end(MAX_SYNC_RESPONSE).await?;
+        conn.close(0u32.into(), b"done");
+        if !response.is_empty() {
+            self.import(server, &response)?;
+        }
+        Ok(())
+    }
+}
+
+fn spawn_sync(node: Node, server: ServerId, peer: EndpointId) {
+    tokio::spawn(async move {
+        if let Err(err) = node.sync_with(server, peer).await {
+            debug!(%server, peer = %peer.fmt_short(), "sync failed: {err:#}");
+        }
+    });
+}
+
+/// Serves sync requests: replies with the history the requester lacks.
+#[derive(Debug, Clone)]
+struct SyncHandler(std::sync::Weak<Inner>);
+
+impl ProtocolHandler for SyncHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let Some(inner) = self.0.upgrade() else {
+            return Ok(());
+        };
+        let node = inner.node();
+        drop(inner);
+        let (mut send, mut recv) = conn.accept_bi().await?;
+        let request = recv
+            .read_to_end(MAX_SYNC_REQUEST)
+            .await
+            .map_err(AcceptError::from_err)?;
+        let response = postcard::from_bytes::<SyncRequest>(&request)
+            .map_err(anyhow::Error::from)
+            // Only answer for servers we are in. Knowing the server id is
+            // what makes someone a member.
+            .and_then(|req| node.store(|s| s.export_since(req.server, &req.version)));
+        match response {
+            Ok(bytes) => {
+                send.write_all(&bytes)
+                    .await
+                    .map_err(AcceptError::from_err)?;
+                send.finish()?;
+                conn.closed().await;
+            }
+            Err(err) => {
+                debug!("refusing sync: {err:#}");
+                conn.close(1u32.into(), b"refused");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
