@@ -1,0 +1,587 @@
+//! The audio engine: microphone to Opus packets, and Opus packets from every
+//! other speaker to the speakers.
+//!
+//! Capture: device rate and channels → mono 48 kHz → RNNoise noise
+//! suppression (which also gives voice activity) → a gate that sends silence
+//! between words, so Opus DTX stops transmitting → 20 ms Opus frames.
+//!
+//! Playback: one [`JitterBuffer`] per remote speaker, mixed on demand in the
+//! output device callback, so audio goes out the moment the device asks for
+//! it, with no extra queue in between.
+//!
+//! cpal streams can't move between threads on every platform, so they live
+//! on a dedicated thread for the life of the engine.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow};
+use beacon_core::PublicKey;
+use cpal::{
+    BufferSize, Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
+    traits::{DeviceTrait, HostTrait, StreamTrait},
+};
+use nnnoiseless::DenoiseState;
+use tracing::{info, warn};
+
+use crate::{
+    jitter::{Frame, JitterBuffer},
+    opus::{Encoder, FRAME_SAMPLES, MAX_PACKET, SAMPLE_RATE},
+    resample::Resampler,
+};
+
+/// Voice bitrate. Opus wideband voice is clear at 24-32 kbps.
+const VOICE_BITRATE: i32 = 32_000;
+/// Loss rate FEC is tuned for.
+const EXPECTED_LOSS: i32 = 10;
+/// RNNoise voice probability above which a frame counts as speech.
+const VAD_THRESHOLD: f32 = 0.5;
+/// Level (RMS of i16 samples) below which a frame counts as quiet.
+const QUIET_RMS: f32 = 120.0;
+/// Keep sending this long after speech stops, so word endings aren't cut.
+const HANGOVER: Duration = Duration::from_millis(400);
+/// How long a remote speaker stays "speaking" after their last loud frame.
+const SPEAKING_HOLD: Duration = Duration::from_millis(300);
+
+/// An encoded 20 ms frame of our voice, ready to send.
+pub type PacketSink = Box<dyn FnMut(u32, &[u8]) + Send + 'static>;
+
+struct Shared {
+    mixer: Mutex<Mixer>,
+    muted: AtomicBool,
+    deafened: AtomicBool,
+    noise_suppression: AtomicBool,
+    speaking: AtomicBool,
+}
+
+/// A running audio engine. Stops when dropped.
+pub struct AudioEngine {
+    shared: Arc<Shared>,
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+    has_input: bool,
+}
+
+/// What the engine could open.
+#[derive(Debug, Clone)]
+pub struct AudioDevices {
+    pub input: Option<String>,
+    pub output: Option<String>,
+}
+
+impl AudioEngine {
+    /// Opens the default microphone and speakers. `on_packet` gets each
+    /// encoded frame with its frame counter. Fails only if neither device
+    /// can be opened; with just one, the call is listen-only or send-only.
+    pub fn start(on_packet: PacketSink) -> Result<(Self, AudioDevices)> {
+        let shared = Arc::new(Shared {
+            mixer: Mutex::new(Mixer::default()),
+            muted: AtomicBool::new(false),
+            deafened: AtomicBool::new(false),
+            noise_suppression: AtomicBool::new(true),
+            speaking: AtomicBool::new(false),
+        });
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let thread_shared = shared.clone();
+        let thread = thread::Builder::new()
+            .name("beacon-audio".into())
+            .spawn(move || {
+                let host = cpal::default_host();
+                let input = host
+                    .default_input_device()
+                    .ok_or_else(|| anyhow!("no microphone found"))
+                    .and_then(|d| {
+                        open_input(&d, thread_shared.clone(), on_packet).map(|s| (s, name(&d)))
+                    });
+                let output = host
+                    .default_output_device()
+                    .ok_or_else(|| anyhow!("no speakers found"))
+                    .and_then(|d| open_output(&d, thread_shared.clone()).map(|s| (s, name(&d))));
+                let devices = match (&input, &output) {
+                    (Err(i), Err(o)) => Err(anyhow!("could not open audio: {i:#}; {o:#}")),
+                    _ => {
+                        if let Err(e) = &input {
+                            warn!("microphone unavailable: {e:#}");
+                        }
+                        if let Err(e) = &output {
+                            warn!("speakers unavailable: {e:#}");
+                        }
+                        Ok(AudioDevices {
+                            input: input.as_ref().ok().map(|(_, n)| n.clone()),
+                            output: output.as_ref().ok().map(|(_, n)| n.clone()),
+                        })
+                    }
+                };
+                let ok = devices.is_ok();
+                let _ = ready_tx.send(devices);
+                if ok {
+                    // Keep the streams alive until stopped.
+                    let _ = stop_rx.recv();
+                }
+                drop(input);
+                drop(output);
+            })?;
+        let devices = ready_rx
+            .recv()
+            .map_err(|_| anyhow!("audio thread died"))??;
+        info!(?devices, "audio started");
+        Ok((
+            Self {
+                shared,
+                stop: Some(stop_tx),
+                thread: Some(thread),
+                has_input: devices.input.is_some(),
+            },
+            devices,
+        ))
+    }
+
+    /// Queues a remote speaker's packet for playback.
+    pub fn push(&self, peer: PublicKey, seq: u32, packet: &[u8]) {
+        self.shared.mixer.lock().unwrap().push(peer, seq, packet);
+    }
+
+    /// Forgets a speaker who left.
+    pub fn remove_peer(&self, peer: &PublicKey) {
+        self.shared.mixer.lock().unwrap().peers.remove(peer);
+    }
+
+    /// Sets one speaker's volume, 0.0 to 2.0.
+    pub fn set_volume(&self, peer: PublicKey, volume: f32) {
+        let mut mixer = self.shared.mixer.lock().unwrap();
+        mixer.volumes.insert(peer, volume.clamp(0.0, 2.0));
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.shared.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn set_deafened(&self, deafened: bool) {
+        self.shared.deafened.store(deafened, Ordering::Relaxed);
+    }
+
+    pub fn set_noise_suppression(&self, on: bool) {
+        self.shared.noise_suppression.store(on, Ordering::Relaxed);
+    }
+
+    pub fn has_input(&self) -> bool {
+        self.has_input
+    }
+
+    /// Whether we are speaking, and which remote peers are.
+    pub fn speaking(&self) -> (bool, Vec<PublicKey>) {
+        let now = Instant::now();
+        let mixer = self.shared.mixer.lock().unwrap();
+        let peers = mixer
+            .peers
+            .iter()
+            .filter(|(_, p)| {
+                p.loud_at
+                    .is_some_and(|t| now.duration_since(t) < SPEAKING_HOLD)
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        (self.shared.speaking.load(Ordering::Relaxed), peers)
+    }
+}
+
+impl Drop for AudioEngine {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn name(device: &Device) -> String {
+    device
+        .description()
+        .map(|d| d.to_string())
+        .unwrap_or_else(|_| "default".into())
+}
+
+/// Asks for 10 ms device buffers, falling back to the device default.
+fn configs(device_rate: u32, channels: u16) -> [StreamConfig; 2] {
+    let small = StreamConfig {
+        channels,
+        sample_rate: device_rate,
+        buffer_size: BufferSize::Fixed(device_rate / 100),
+    };
+    let default = StreamConfig {
+        buffer_size: BufferSize::Default,
+        ..small
+    };
+    [small, default]
+}
+
+// ---- capture ----
+
+/// Turns device audio into Opus packets.
+struct Capture {
+    shared: Arc<Shared>,
+    channels: usize,
+    resampler: Resampler,
+    denoise: Box<DenoiseState<'static>>,
+    /// 48 kHz mono samples waiting for a full RNNoise frame (10 ms).
+    pending: Vec<f32>,
+    denoised: Vec<f32>,
+    /// One 20 ms Opus frame being filled.
+    frame: [i16; FRAME_SAMPLES],
+    filled: usize,
+    frame_vad: f32,
+    encoder: Encoder,
+    packet: [u8; MAX_PACKET],
+    seq: u32,
+    last_voice: Option<Instant>,
+    on_packet: PacketSink,
+    mono: Vec<f32>,
+}
+
+impl Capture {
+    fn process<T>(&mut self, data: &[T])
+    where
+        f32: FromSample<T>,
+        T: Sample,
+    {
+        self.mono.clear();
+        let ch = self.channels.max(1);
+        for chunk in data.chunks(ch) {
+            let sum: f32 = chunk.iter().map(|&s| f32::from_sample(s)).sum();
+            self.mono.push(sum / ch as f32);
+        }
+        let mut mono = std::mem::take(&mut self.mono);
+        if self.resampler.is_passthrough() {
+            for &s in &mono {
+                self.sample(s);
+            }
+        } else {
+            let mut resampled = Vec::with_capacity(mono.len() * 2);
+            self.resampler.push(&mono, |s| resampled.push(s));
+            for s in resampled {
+                self.sample(s);
+            }
+        }
+        mono.clear();
+        self.mono = mono;
+    }
+
+    fn sample(&mut self, s: f32) {
+        // RNNoise works on i16-scaled floats.
+        self.pending.push(s * 32767.0);
+        if self.pending.len() < DenoiseState::FRAME_SIZE {
+            return;
+        }
+        let vad = if self.shared.noise_suppression.load(Ordering::Relaxed) {
+            let vad = self
+                .denoise
+                .process_frame(&mut self.denoised, &self.pending);
+            for i in 0..DenoiseState::FRAME_SIZE {
+                self.frame[self.filled + i] = self.denoised[i].clamp(-32768.0, 32767.0) as i16;
+            }
+            vad
+        } else {
+            for i in 0..DenoiseState::FRAME_SIZE {
+                self.frame[self.filled + i] = self.pending[i].clamp(-32768.0, 32767.0) as i16;
+            }
+            1.0
+        };
+        self.pending.clear();
+        self.frame_vad = self.frame_vad.max(vad);
+        self.filled += DenoiseState::FRAME_SIZE;
+        if self.filled == FRAME_SAMPLES {
+            self.filled = 0;
+            self.encode_frame();
+            self.frame_vad = 0.0;
+        }
+    }
+
+    fn encode_frame(&mut self) {
+        let seq = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+        let now = Instant::now();
+        let rms = rms(&self.frame);
+        let muted = self.shared.muted.load(Ordering::Relaxed)
+            || self.shared.deafened.load(Ordering::Relaxed);
+        if !muted && self.frame_vad >= VAD_THRESHOLD && rms > QUIET_RMS {
+            self.last_voice = Some(now);
+        }
+        let open = !muted
+            && self
+                .last_voice
+                .is_some_and(|t| now.duration_since(t) < HANGOVER);
+        self.shared.speaking.store(open, Ordering::Relaxed);
+        if !open {
+            // Silence lets Opus DTX stop sending after a few frames, and
+            // ends the word smoothly instead of cutting it.
+            self.frame.fill(0);
+        }
+        match self.encoder.encode(&self.frame, &mut self.packet) {
+            Ok(Some(n)) => (self.on_packet)(seq, &self.packet[..n]),
+            Ok(None) => {}
+            Err(e) => warn!("encode failed: {e:#}"),
+        }
+    }
+}
+
+fn rms(frame: &[i16]) -> f32 {
+    let sum: f64 = frame.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    (sum / frame.len() as f64).sqrt() as f32
+}
+
+fn open_input(device: &Device, shared: Arc<Shared>, on_packet: PacketSink) -> Result<Stream> {
+    let supported = device.default_input_config().context("microphone config")?;
+    let rate = supported.sample_rate();
+    let channels = supported.channels();
+    let format = supported.sample_format();
+    let capture = Arc::new(Mutex::new(Capture {
+        shared,
+        channels: channels as usize,
+        resampler: Resampler::new(rate, SAMPLE_RATE),
+        denoise: DenoiseState::new(),
+        pending: Vec::with_capacity(DenoiseState::FRAME_SIZE),
+        denoised: vec![0.0; DenoiseState::FRAME_SIZE],
+        frame: [0; FRAME_SAMPLES],
+        filled: 0,
+        frame_vad: 0.0,
+        encoder: Encoder::new(VOICE_BITRATE, EXPECTED_LOSS)?,
+        packet: [0; MAX_PACKET],
+        seq: 0,
+        last_voice: None,
+        on_packet,
+        mono: Vec::new(),
+    }));
+    let mut last_err = None;
+    for config in configs(rate, channels) {
+        let stream = match format {
+            SampleFormat::F32 => build_input::<f32>(device, &config, capture.clone()),
+            SampleFormat::I16 => build_input::<i16>(device, &config, capture.clone()),
+            SampleFormat::I32 => build_input::<i32>(device, &config, capture.clone()),
+            SampleFormat::U16 => build_input::<u16>(device, &config, capture.clone()),
+            other => return Err(anyhow!("unsupported microphone format {other:?}")),
+        };
+        match stream {
+            Ok(stream) => {
+                stream.play()?;
+                info!(rate, channels, buffer = ?config.buffer_size, "microphone open");
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("could not open microphone")))
+}
+
+fn build_input<T>(
+    device: &Device,
+    config: &StreamConfig,
+    capture: Arc<Mutex<Capture>>,
+) -> Result<Stream>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    Ok(device.build_input_stream::<T, _, _>(
+        *config,
+        move |data: &[T], _| capture.lock().unwrap().process(data),
+        |e| warn!("microphone error: {e}"),
+        None,
+    )?)
+}
+
+// ---- playback ----
+
+struct PeerAudio {
+    jitter: JitterBuffer,
+    loud_at: Option<Instant>,
+}
+
+/// Mixes every remote speaker into one 48 kHz mono signal, 20 ms at a time.
+#[derive(Default)]
+struct Mixer {
+    peers: HashMap<PublicKey, PeerAudio>,
+    volumes: HashMap<PublicKey, f32>,
+    frame: Vec<f32>,
+    pos: usize,
+}
+
+impl Mixer {
+    fn push(&mut self, peer: PublicKey, seq: u32, packet: &[u8]) {
+        let now = Instant::now();
+        let entry = match self.peers.entry(peer) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => match JitterBuffer::new() {
+                Ok(jitter) => e.insert(PeerAudio {
+                    jitter,
+                    loud_at: None,
+                }),
+                Err(err) => {
+                    warn!("no decoder: {err:#}");
+                    return;
+                }
+            },
+        };
+        entry.jitter.push(seq, packet, now);
+    }
+
+    fn mix_frame(&mut self) {
+        let now = Instant::now();
+        self.frame.clear();
+        self.frame.resize(FRAME_SAMPLES, 0.0);
+        let mut pcm = [0i16; FRAME_SAMPLES];
+        for (peer, p) in self.peers.iter_mut() {
+            let kind = p.jitter.pop(&mut pcm, now);
+            if kind == Frame::Silent {
+                continue;
+            }
+            if kind == Frame::Audio && rms(&pcm) > QUIET_RMS * 2.0 {
+                p.loud_at = Some(now);
+            }
+            let gain = self.volumes.get(peer).copied().unwrap_or(1.0) / 32768.0;
+            for (o, &s) in self.frame.iter_mut().zip(pcm.iter()) {
+                *o += s as f32 * gain;
+            }
+        }
+        // Soft clip, so several loud friends at once don't crackle.
+        for s in self.frame.iter_mut() {
+            if s.abs() > 0.8 {
+                *s = s.signum() * (0.8 + 0.2 * ((s.abs() - 0.8) / 0.2).tanh());
+            }
+        }
+        self.pos = 0;
+    }
+
+    fn next_sample(&mut self) -> f32 {
+        if self.pos >= self.frame.len() {
+            self.mix_frame();
+        }
+        let s = self.frame[self.pos];
+        self.pos += 1;
+        s
+    }
+}
+
+struct Playback {
+    shared: Arc<Shared>,
+    channels: usize,
+    resampler: Resampler,
+    mono: Vec<f32>,
+}
+
+impl Playback {
+    fn fill<T>(&mut self, out: &mut [T])
+    where
+        T: Sample + FromSample<f32>,
+    {
+        let ch = self.channels.max(1);
+        let frames = out.len() / ch;
+        self.mono.resize(frames, 0.0);
+        {
+            let mut mixer = self.shared.mixer.lock().unwrap();
+            if self.resampler.is_passthrough() {
+                for s in self.mono.iter_mut() {
+                    *s = mixer.next_sample();
+                }
+            } else {
+                self.resampler.pull(&mut self.mono, || mixer.next_sample());
+            }
+        }
+        let deaf = self.shared.deafened.load(Ordering::Relaxed);
+        for (frame, &s) in out.chunks_mut(ch).zip(self.mono.iter()) {
+            let v = if deaf { 0.0 } else { s };
+            for o in frame {
+                *o = T::from_sample(v);
+            }
+        }
+    }
+}
+
+fn open_output(device: &Device, shared: Arc<Shared>) -> Result<Stream> {
+    let supported = device.default_output_config().context("speaker config")?;
+    let rate = supported.sample_rate();
+    let channels = supported.channels();
+    let format = supported.sample_format();
+    let playback = Arc::new(Mutex::new(Playback {
+        shared,
+        channels: channels as usize,
+        resampler: Resampler::new(SAMPLE_RATE, rate),
+        mono: Vec::new(),
+    }));
+    let mut last_err = None;
+    for config in configs(rate, channels) {
+        let stream = match format {
+            SampleFormat::F32 => build_output::<f32>(device, &config, playback.clone()),
+            SampleFormat::I16 => build_output::<i16>(device, &config, playback.clone()),
+            SampleFormat::I32 => build_output::<i32>(device, &config, playback.clone()),
+            SampleFormat::U16 => build_output::<u16>(device, &config, playback.clone()),
+            other => return Err(anyhow!("unsupported speaker format {other:?}")),
+        };
+        match stream {
+            Ok(stream) => {
+                stream.play()?;
+                info!(rate, channels, buffer = ?config.buffer_size, "speakers open");
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("could not open speakers")))
+}
+
+fn build_output<T>(
+    device: &Device,
+    config: &StreamConfig,
+    playback: Arc<Mutex<Playback>>,
+) -> Result<Stream>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    Ok(device.build_output_stream::<T, _, _>(
+        *config,
+        move |data: &mut [T], _| playback.lock().unwrap().fill(data),
+        |e| warn!("speaker error: {e}"),
+        None,
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::opus::Encoder;
+
+    #[test]
+    fn mixer_plays_two_speakers() {
+        let a = beacon_core::SecretKey::generate().public();
+        let b = beacon_core::SecretKey::generate().public();
+        let mut enc_a = Encoder::new(32_000, 10).unwrap();
+        let mut enc_b = Encoder::new(32_000, 10).unwrap();
+        let mut mixer = Mixer::default();
+        let mut buf = [0u8; MAX_PACKET];
+        let mut peak = 0f32;
+        for f in 0..30u32 {
+            let mut pcm = [0i16; FRAME_SAMPLES];
+            for (i, s) in pcm.iter_mut().enumerate() {
+                let t = (f as usize * FRAME_SAMPLES + i) as f32 / 48_000.0;
+                *s = ((t * 220.0 * std::f32::consts::TAU).sin() * 9000.0) as i16;
+            }
+            let n = enc_a.encode(&pcm, &mut buf).unwrap().unwrap();
+            mixer.push(a, f, &buf[..n]);
+            let n = enc_b.encode(&pcm, &mut buf).unwrap().unwrap();
+            mixer.push(b, f, &buf[..n]);
+            for _ in 0..FRAME_SAMPLES {
+                peak = peak.max(mixer.next_sample().abs());
+            }
+        }
+        assert!(peak > 0.3, "peak {peak}");
+        assert!(peak <= 1.0);
+    }
+}

@@ -1,0 +1,755 @@
+// The server's voice/video call: lobby, tiles, controls, and video.
+//
+// Voice is handled entirely in Rust (capture, Opus, playback). Video is
+// captured and encoded here with WebCodecs, preferring the GPU's H.264
+// encoder, and decoded here too; Rust only carries the encoded frames over
+// the network and tells us when to send a keyframe and at what bitrate.
+//
+// Loaded after main.js, whose helpers ($, call, state, newAvatar, ...) it uses.
+
+const CallUI = (() => {
+  const { Channel } = window.__TAURI__.core;
+
+  const TRACKS = ["camera", "screen"];
+  const TRACK_ID = { camera: 0, screen: 1 };
+
+  const st = {
+    server: null, // server id of the call we're in
+    local: { muted: false, deafened: false, camera: null, screen: null },
+    peers: new Map(), // id -> { name, state, relayed, rtt, unwatched: Set }
+    presence: new Map(), // server id -> [{ id, name }]
+    speaking: { me: false, peers: new Set() },
+    joining: false,
+  };
+
+  // ---- helpers ----
+
+  const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+
+  function icon(name, cls = "") {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "icon " + cls);
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttribute("href", "#i-" + name);
+    svg.append(use);
+    return svg;
+  }
+
+  function setIcon(btn, name) {
+    btn.querySelector("use").setAttribute("href", "#i-" + name);
+  }
+
+  const videoSupported = typeof VideoEncoder !== "undefined" && typeof VideoDecoder !== "undefined";
+
+  // ---- sending video ----
+  //
+  // Each local track: capture -> (frame rate cap, pause when nobody watches,
+  // drop before encoding if the encoder or IPC lags) -> VideoEncoder ->
+  // invoke("video_frame", bytes) in order.
+
+  const local = { camera: null, screen: null };
+
+  const CODECS = [
+    { codec: "avc1.64002A", avc: { format: "annexb" } }, // H.264 High 4.2
+    { codec: "avc1.4D002A", avc: { format: "annexb" } }, // Main
+    { codec: "avc1.42E02A", avc: { format: "annexb" } }, // Constrained Baseline
+    { codec: "vp8" },
+  ];
+
+  async function pickEncoderConfig(width, height, framerate, bitrate, wantLayers) {
+    for (const hw of ["prefer-hardware", "no-preference"]) {
+      for (const base of CODECS) {
+        for (const scalabilityMode of wantLayers ? ["L1T2", undefined] : [undefined]) {
+          const config = {
+            ...base,
+            width,
+            height,
+            framerate,
+            bitrate,
+            bitrateMode: "variable",
+            latencyMode: "realtime",
+            hardwareAcceleration: hw,
+          };
+          if (scalabilityMode) config.scalabilityMode = scalabilityMode;
+          try {
+            const res = await VideoEncoder.isConfigSupported(config);
+            if (res.supported) return { ...config, ...res.config };
+          } catch {
+            // not supported in this form; try the next
+          }
+        }
+      }
+    }
+    throw new Error("This system can't encode video (no WebCodecs encoder).");
+  }
+
+  // Even dimensions no larger than max, keeping the aspect ratio.
+  function fit(w, h, maxW, maxH) {
+    const scale = Math.min(1, maxW / w, maxH / h);
+    return [Math.max(2, Math.round((w * scale) / 2) * 2), Math.max(2, Math.round((h * scale) / 2) * 2)];
+  }
+
+  async function startTrack(kind) {
+    if (!videoSupported) throw new Error("Video isn't supported in this webview.");
+    const camera = kind === "camera";
+    const stream = camera
+      ? await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 30, max: 30 } },
+        })
+      : await navigator.mediaDevices.getDisplayMedia({
+          audio: false,
+          video: { frameRate: { ideal: 60, max: 60 }, width: { max: 1920 }, height: { max: 1080 } },
+        });
+    const track = stream.getVideoTracks()[0];
+    // Games: keep the frame rate up and let detail drop under pressure.
+    if (!camera) track.contentHint = "motion";
+    const s = track.getSettings();
+    const [width, height] = camera
+      ? fit(s.width || 640, s.height || 360, 640, 360)
+      : fit(s.width || 1920, s.height || 1080, 1920, 1080);
+    const wantFps = camera ? 30 : Math.min(60, Math.round(s.frameRate || 60));
+    // Bitrate ceilings, scaled by pixel rate from 1080p60 = 6 Mbps.
+    const pixelRate = width * height * wantFps;
+    const maxBitrate = camera
+      ? 700_000
+      : Math.round(Math.min(6_000_000, Math.max(1_000_000, (pixelRate / (1920 * 1080 * 60)) * 6_000_000)));
+    let config;
+    try {
+      config = await pickEncoderConfig(width, height, wantFps, maxBitrate, !camera && wantFps > 30);
+    } catch (e) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw e;
+    }
+    // Without temporal layers, 60 fps doubles the bitrate a weak link needs:
+    // send screens at 30 then.
+    const fps = config.scalabilityMode ? wantFps : Math.min(wantFps, 30);
+    config.framerate = fps;
+
+    const t = {
+      kind,
+      stream,
+      track,
+      config,
+      fps,
+      paused: true, // until Rust says someone is watching
+      forceKey: true,
+      bitrate: 0,
+      lastTs: -Infinity,
+      inflight: 0,
+      chain: Promise.resolve(),
+      stopped: false,
+      encoder: null,
+    };
+    t.encoder = new VideoEncoder({
+      output: (chunk, meta) => sendChunk(t, chunk, meta),
+      error: (e) => {
+        console.error(`${kind} encoder`, e);
+        showError(`Video encoder stopped: ${e.message || e}`);
+        stopTrack(kind);
+      },
+    });
+    t.encoder.configure(config);
+    local[kind] = t;
+    track.addEventListener("ended", () => stopTrack(kind)); // e.g. "Stop sharing"
+
+    const state = await call("start_video", {
+      track: kind,
+      codec: config.codec,
+      width,
+      height,
+      maxBitrate,
+    });
+    st.local = state;
+    pump(t);
+    render();
+  }
+
+  async function pump(t) {
+    const minGap = 1e6 / t.fps - 4000; // µs, with slack for capture jitter
+    const encode = (frame) => {
+      const late = t.paused || t.stopped || t.encoder.state !== "configured";
+      const behind = t.encoder.encodeQueueSize > 1 || t.inflight > 3;
+      if (late || behind || frame.timestamp - t.lastTs < minGap) {
+        frame.close(); // dropping before the encoder keeps the stream decodable
+        return;
+      }
+      t.lastTs = frame.timestamp;
+      const keyFrame = t.forceKey;
+      t.forceKey = false;
+      t.encoder.encode(frame, { keyFrame });
+      frame.close();
+    };
+    if (typeof MediaStreamTrackProcessor !== "undefined") {
+      const reader = new MediaStreamTrackProcessor({ track: t.track }).readable.getReader();
+      t.reader = reader;
+      while (!t.stopped) {
+        const { value, done } = await reader.read().catch(() => ({ done: true }));
+        if (done) break;
+        encode(value);
+      }
+    } else {
+      // Fallback: grab frames from a video element.
+      const video = document.createElement("video");
+      video.muted = true;
+      video.srcObject = t.stream;
+      await video.play();
+      const step = () => {
+        if (t.stopped) return;
+        try {
+          encode(new VideoFrame(video, { timestamp: Math.round(performance.now() * 1000) }));
+        } catch {
+          // no frame yet
+        }
+        video.requestVideoFrameCallback(step);
+      };
+      video.requestVideoFrameCallback(step);
+    }
+  }
+
+  function sendChunk(t, chunk, meta) {
+    if (t.stopped) return;
+    const buf = new Uint8Array(11 + chunk.byteLength);
+    buf[0] = TRACK_ID[t.kind];
+    buf[1] = chunk.type === "key" ? 1 : 0;
+    buf[2] = meta?.svc?.temporalLayerId ?? 0;
+    new DataView(buf.buffer).setBigUint64(3, BigInt(Math.max(0, Math.round(chunk.timestamp))), true);
+    chunk.copyTo(buf.subarray(11));
+    // In order: frame n+1 may depend on frame n.
+    t.inflight++;
+    t.chain = t.chain
+      .then(() => window.__TAURI__.core.invoke("video_frame", buf))
+      .catch(() => {})
+      .finally(() => t.inflight--);
+  }
+
+  async function stopTrack(kind) {
+    const t = local[kind];
+    if (!t) return;
+    local[kind] = null;
+    t.stopped = true;
+    t.reader?.cancel().catch(() => {});
+    t.stream.getTracks().forEach((x) => x.stop());
+    if (t.encoder.state !== "closed") t.encoder.close();
+    if (st.server) {
+      try {
+        st.local = await call("stop_video", { track: kind });
+      } catch {
+        // already left
+      }
+    }
+    render();
+  }
+
+  function setBitrate(kind, bps) {
+    const t = local[kind];
+    if (!t) return;
+    if (bps === 0) {
+      t.paused = true;
+      return;
+    }
+    if (t.paused) t.forceKey = true;
+    t.paused = false;
+    if (t.bitrate !== bps && t.encoder.state === "configured") {
+      t.bitrate = bps;
+      t.config = { ...t.config, bitrate: bps };
+      t.encoder.configure(t.config);
+    }
+  }
+
+  // ---- receiving video ----
+
+  const decoders = new Map(); // "peer:track" -> { decoder, codec, canvas, ctx, needKey }
+
+  function canvasFor(peer, track) {
+    const tile = tiles.get(`${peer}:${track === "screen" ? "screen" : "person"}`);
+    return tile?.querySelector("canvas") ?? null;
+  }
+
+  function decoderFor(peer, track) {
+    const key = `${peer}:${track}`;
+    const codec = st.peers.get(peer)?.state?.[track]?.codec;
+    if (!codec) return null;
+    let d = decoders.get(key);
+    if (d && d.codec !== codec) {
+      closeDecoder(key);
+      d = null;
+    }
+    if (!d) {
+      d = { codec, needKey: true, decoder: null };
+      d.decoder = new VideoDecoder({
+        output: (frame) => {
+          const canvas = canvasFor(peer, track);
+          if (canvas) {
+            if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+              canvas.width = frame.displayWidth;
+              canvas.height = frame.displayHeight;
+            }
+            canvas.getContext("2d").drawImage(frame, 0, 0);
+            canvas.closest(".tile")?.classList.add("has-video");
+          }
+          frame.close();
+        },
+        error: (e) => {
+          console.warn(`decoder ${key}`, e);
+          resetDecoder(peer, track);
+        },
+      });
+      d.decoder.configure({ codec, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
+      decoders.set(key, d);
+    }
+    return d;
+  }
+
+  function closeDecoder(key) {
+    const d = decoders.get(key);
+    if (!d) return;
+    decoders.delete(key);
+    if (d.decoder.state !== "closed") d.decoder.close();
+  }
+
+  function resetDecoder(peer, track) {
+    closeDecoder(`${peer}:${track}`);
+    if (st.server) call("request_keyframe", { peerId: peer, track }).catch(() => {});
+  }
+
+  function onVideo(buf) {
+    if (!videoSupported || !st.server) return;
+    const u8 = buf instanceof ArrayBuffer ? new Uint8Array(buf) : new Uint8Array(buf.buffer ?? buf, buf.byteOffset ?? 0);
+    if (u8.length < 43) return;
+    const peer = toHex(u8.subarray(0, 32));
+    const track = u8[32] === 1 ? "screen" : "camera";
+    const key = (u8[33] & 1) === 1;
+    const ts = Number(new DataView(u8.buffer, u8.byteOffset, u8.byteLength).getBigUint64(34, true));
+    const d = decoderFor(peer, track);
+    if (!d) return;
+    if (d.needKey && !key) return;
+    if (d.decoder.decodeQueueSize > 6 && !key) {
+      // We fell behind: catch up from a fresh keyframe instead of
+      // showing old frames late.
+      resetDecoder(peer, track);
+      return;
+    }
+    d.needKey = false;
+    try {
+      d.decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: ts, data: u8.subarray(42) }));
+    } catch (e) {
+      console.warn("decode", e);
+      resetDecoder(peer, track);
+    }
+  }
+
+  // ---- tiles ----
+
+  const tiles = new Map(); // "id:person" | "id:screen" -> element
+
+  function makeTile(key, { id, name, screen, mine }) {
+    const el = document.createElement("div");
+    el.className = "tile" + (screen ? " screen" : " cam") + (mine ? " mine" : "");
+    el.dataset.key = key;
+    el.style.setProperty("--hue", hue(id));
+    el.append(newAvatar(id, name));
+    if (mine) {
+      const v = document.createElement("video");
+      v.muted = true;
+      v.autoplay = true;
+      v.playsInline = true;
+      if (!screen) v.className = "mirror";
+      el.append(v);
+    } else {
+      el.append(document.createElement("canvas"));
+    }
+    const label = document.createElement("div");
+    label.className = "tile-label";
+    el.append(label);
+    const actions = document.createElement("div");
+    actions.className = "tile-actions";
+    const full = document.createElement("button");
+    full.title = "Full screen";
+    full.setAttribute("aria-label", "Full screen");
+    full.append(icon("expand"));
+    full.addEventListener("click", () => toggleFullscreen(el));
+    actions.append(full);
+    if (screen && !mine) {
+      const stop = document.createElement("button");
+      stop.title = "Stop watching";
+      stop.setAttribute("aria-label", "Stop watching");
+      stop.append(icon("eye-off"));
+      stop.addEventListener("click", () => setWatch(id, "screen", false));
+      actions.append(stop);
+    }
+    el.append(actions);
+    el.addEventListener("dblclick", () => toggleFullscreen(el));
+    return el;
+  }
+
+  function toggleFullscreen(el) {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else el.requestFullscreen?.().catch(() => {});
+  }
+
+  function setWatch(peer, track, on) {
+    const p = st.peers.get(peer);
+    if (!p) return;
+    if (on) p.unwatched.delete(track);
+    else p.unwatched.add(track);
+    if (!on) closeDecoder(`${peer}:${track}`);
+    call("watch", { peerId: peer, track, on }).catch(() => {});
+    render();
+  }
+
+  function fillLabel(el, { name, muted, relayed, rtt }) {
+    const label = el.querySelector(".tile-label");
+    label.replaceChildren();
+    if (muted) label.append(icon("mic-off", "muted"));
+    label.append(name);
+    if (relayed) {
+      const r = document.createElement("span");
+      r.className = "relay";
+      r.title =
+        "Connected through a relay server, so video is kept at lower quality. " +
+        "It improves on its own if a direct connection is found.";
+      r.append(icon("relay"), "Relay");
+      label.append(r);
+    } else if (rtt > 150) {
+      label.title = `${rtt} ms round trip`;
+    }
+  }
+
+  function wantedTiles() {
+    const me = state.me;
+    const out = [];
+    const people = [];
+    if (local.screen) out.push({ key: `${me.id}:screen`, id: me.id, name: "Your screen", screen: true, mine: true });
+    for (const [id, p] of st.peers) {
+      if (p.state.screen) out.push({ key: `${id}:screen`, id, name: `${p.name}'s screen`, screen: true, peer: p });
+      people.push({ key: `${id}:person`, id, name: p.name, peer: p });
+    }
+    out.push({ key: `${me.id}:person`, id: me.id, name: "You", mine: true });
+    return out.concat(people);
+  }
+
+  function renderTiles() {
+    const box = $("tiles");
+    const want = wantedTiles();
+    const keys = new Set(want.map((w) => w.key));
+    for (const [key, el] of tiles) {
+      if (!keys.has(key)) {
+        el.remove();
+        tiles.delete(key);
+      }
+    }
+    want.forEach((w, i) => {
+      let el = tiles.get(w.key);
+      if (!el) {
+        el = makeTile(w.key, w);
+        tiles.set(w.key, el);
+      }
+      if (box.children[i] !== el) box.insertBefore(el, box.children[i] ?? null);
+
+      const track = w.screen ? "screen" : "camera";
+      if (w.mine) {
+        const t = local[track];
+        const v = el.querySelector("video");
+        if (t && v.srcObject !== t.stream) v.srcObject = t.stream;
+        if (!t) v.srcObject = null;
+        el.classList.toggle("has-video", !!t);
+        el.classList.toggle("speaking", !w.screen && st.speaking.me && !st.local.muted);
+        fillLabel(el, { name: w.name, muted: !w.screen && st.local.muted });
+      } else {
+        const p = w.peer;
+        const on = !!p.state[track] && !p.unwatched.has(track);
+        if (!on) el.classList.remove("has-video");
+        el.classList.toggle("speaking", !w.screen && st.speaking.peers.has(w.id));
+        fillLabel(el, {
+          name: w.name,
+          muted: !w.screen && (p.state.muted || p.state.deafened),
+          relayed: p.relayed,
+          rtt: p.rtt,
+        });
+        let paused = el.querySelector(".tile-paused");
+        if (w.screen && p.unwatched.has("screen")) {
+          if (!paused) {
+            paused = document.createElement("div");
+            paused.className = "tile-paused";
+            paused.textContent = "Not watching. Click to watch.";
+            paused.addEventListener("click", () => setWatch(w.id, "screen", true));
+            el.append(paused);
+          }
+        } else paused?.remove();
+      }
+    });
+  }
+
+  // ---- lobby, controls, sidebar bar ----
+
+  function names(list) {
+    const n = list.map((p) => (p.id === state.me?.id ? "You" : p.name));
+    if (n.length === 1) return n[0];
+    if (n.length === 2) return `${n[0]} and ${n[1]}`;
+    if (n.length === 3) return `${n[0]}, ${n[1]} and ${n[2]}`;
+    return `${n[0]}, ${n[1]} and ${n.length - 2} others`;
+  }
+
+  function renderLobby() {
+    const server = state.current;
+    const peers = st.presence.get(server) ?? [];
+    const count = peers.length;
+    $("lobby-title").textContent =
+      count === 0 ? "Nobody's in the call" : `${names(peers)} ${count === 1 && peers[0].id !== state.me?.id ? "is" : "are"} in the call`;
+    const elsewhere = st.server && st.server !== server ? state.servers.find((s) => s.id === st.server) : null;
+    $("lobby-sub").textContent = elsewhere
+      ? `Joining leaves your call in ${elsewhere.name}.`
+      : "Hop in to talk, share your camera or stream your game.";
+    $("join-call").disabled = st.joining;
+    const people = $("lobby-people");
+    people.replaceChildren();
+    for (const p of peers.slice(0, 5)) {
+      const a = newAvatar(p.id, p.name);
+      a.title = p.name;
+      people.append(a);
+    }
+    if (count > 5) {
+      const more = document.createElement("span");
+      more.className = "more";
+      more.textContent = `+${count - 5}`;
+      people.append(more);
+    }
+  }
+
+  function renderControls() {
+    const ctrl = (name) => document.querySelector(`.ctrl[data-ctrl="${name}"]`);
+    const mic = ctrl("mic");
+    mic.classList.toggle("off", st.local.muted);
+    setIcon(mic, st.local.muted ? "mic-off" : "mic");
+    mic.title = st.local.muted ? "Unmute" : "Mute";
+    mic.setAttribute("aria-pressed", String(st.local.muted));
+    const deaf = ctrl("deafen");
+    deaf.classList.toggle("off", st.local.deafened);
+    setIcon(deaf, st.local.deafened ? "headphones-off" : "headphones");
+    deaf.title = st.local.deafened ? "Undeafen" : "Deafen";
+    deaf.setAttribute("aria-pressed", String(st.local.deafened));
+    for (const [name, kind, onTitle, offTitle] of [
+      ["cam", "camera", "Turn camera off", "Turn camera on"],
+      ["screen", "screen", "Stop sharing", "Share your screen"],
+    ]) {
+      const b = ctrl(name);
+      const on = !!local[kind];
+      b.classList.toggle("on", on);
+      b.title = videoSupported ? (on ? onTitle : offTitle) : "Video isn't supported on this system";
+      b.disabled = !videoSupported;
+      b.setAttribute("aria-pressed", String(on));
+    }
+
+    const bar = $("call-bar");
+    const server = state.servers.find((s) => s.id === st.server);
+    bar.hidden = !server;
+    if (server) {
+      $("call-bar-server").textContent = server.name;
+      const m = $("call-bar-mic");
+      m.setAttribute("aria-pressed", String(st.local.muted));
+      setIcon(m, st.local.muted ? "mic-off" : "mic");
+      m.title = st.local.muted ? "Unmute" : "Mute";
+    }
+    for (const el of document.querySelectorAll("#server-list .server")) {
+      el.classList.toggle("in-call", el.dataset.id === st.server);
+    }
+  }
+
+  function render() {
+    const here = !!st.server && st.server === state.current;
+    $("app").classList.toggle("in-call", here);
+    $("lobby").hidden = here;
+    $("call").hidden = !here;
+    if (here) renderTiles();
+    else renderLobby();
+    renderControls();
+  }
+
+  // ---- actions ----
+
+  async function join() {
+    const server = state.current;
+    if (!server || st.joining) return;
+    st.joining = true;
+    renderLobby();
+    try {
+      if (st.server) await leave();
+      // Set before joining: peers can connect while audio starts up.
+      st.server = server;
+      let info;
+      try {
+        info = await call("join_call", { serverId: server });
+      } catch (e) {
+        st.server = null;
+        st.peers.clear();
+        throw e;
+      }
+      enterCall(info);
+      if (info.audio_error) showError(`Joined without audio: ${info.audio_error}`);
+      const ns = localStorage.getItem("beacon.ns") !== "0";
+      if (!ns) call("set_noise_suppression", { on: false }).catch(() => {});
+    } finally {
+      st.joining = false;
+      render();
+    }
+  }
+
+  function enterCall(info) {
+    st.server = info.server_id;
+    st.local = info.state;
+    for (const p of info.peers) {
+      const known = st.peers.get(p.id);
+      st.peers.set(p.id, {
+        name: p.name,
+        state: p.state,
+        relayed: p.relayed,
+        rtt: known?.rtt ?? 0,
+        unwatched: known?.unwatched ?? new Set(),
+      });
+    }
+  }
+
+  async function leave() {
+    await Promise.all(TRACKS.map(stopTrack));
+    for (const key of [...decoders.keys()]) closeDecoder(key);
+    for (const el of tiles.values()) el.remove();
+    tiles.clear();
+    const was = st.server;
+    st.server = null;
+    st.peers.clear();
+    st.local = { muted: false, deafened: false, camera: null, screen: null };
+    if (was) await call("leave_call").catch(() => {});
+    render();
+  }
+
+  async function toggleMute() {
+    st.local = await call("set_muted", { muted: !st.local.muted });
+    render();
+  }
+
+  async function toggleDeafen() {
+    const deafened = !st.local.deafened;
+    st.local = await call("set_deafened", { deafened });
+    render();
+  }
+
+  async function toggleTrack(kind) {
+    if (local[kind]) return stopTrack(kind);
+    try {
+      await startTrack(kind);
+    } catch (e) {
+      if (e?.name === "NotAllowedError" || e?.name === "AbortError") return; // picker cancelled
+      showError(e?.message || String(e));
+    }
+  }
+
+  $("join-call").addEventListener("click", safe(join));
+  $("call-bar-leave").addEventListener("click", safe(leave));
+  $("call-bar-mic").addEventListener("click", safe(toggleMute));
+  $("call-bar-go").addEventListener("click", () => st.server && selectServer(st.server));
+  document.querySelector(".call-controls").addEventListener(
+    "click",
+    safe(async (e) => {
+      const name = e.target.closest("[data-ctrl]")?.dataset.ctrl;
+      if (name === "mic") await toggleMute();
+      if (name === "deafen") await toggleDeafen();
+      if (name === "cam") await toggleTrack("camera");
+      if (name === "screen") await toggleTrack("screen");
+      if (name === "leave") await leave();
+    }),
+  );
+
+  const nsInput = $("ns-input");
+  nsInput.checked = localStorage.getItem("beacon.ns") !== "0";
+  nsInput.addEventListener("change", () => {
+    localStorage.setItem("beacon.ns", nsInput.checked ? "1" : "0");
+    if (st.server) call("set_noise_suppression", { on: nsInput.checked }).catch(() => {});
+  });
+
+  // ---- events from Rust ----
+
+  const { listen } = window.__TAURI__.event;
+
+  listen("call:presence", ({ payload }) => {
+    st.presence.set(payload.server_id, payload.peers);
+    if (payload.server_id === state.current) render();
+  });
+  listen("call:peer-joined", ({ payload }) => {
+    if (!st.server) return;
+    if (!st.peers.has(payload.peer_id)) {
+      st.peers.set(payload.peer_id, {
+        name: payload.name,
+        state: { muted: false, deafened: false, camera: null, screen: null },
+        relayed: false,
+        rtt: 0,
+        unwatched: new Set(),
+      });
+    }
+    render();
+  });
+  listen("call:peer-left", ({ payload }) => {
+    st.peers.delete(payload.peer_id);
+    for (const t of TRACKS) closeDecoder(`${payload.peer_id}:${t}`);
+    render();
+  });
+  listen("call:peer-state", ({ payload }) => {
+    const p = st.peers.get(payload.peer_id);
+    if (!p) return;
+    p.state = payload.state;
+    render();
+  });
+  listen("call:peer-link", ({ payload }) => {
+    const p = st.peers.get(payload.peer_id);
+    if (!p) return;
+    p.relayed = payload.relayed;
+    p.rtt = payload.rtt_ms;
+    render();
+  });
+  listen("call:keyframe", ({ payload }) => {
+    if (local[payload.track]) local[payload.track].forceKey = true;
+  });
+  listen("call:bitrate", ({ payload }) => setBitrate(payload.track, payload.bps));
+  listen("call:speaking", ({ payload }) => {
+    st.speaking = { me: payload.me, peers: new Set(payload.peers) };
+    if (st.server === state.current) renderTiles();
+  });
+  listen("call:ended", () => leave());
+
+  // Called by main.js when the shown server changes.
+  async function onServer(id) {
+    if (id && !st.presence.has(id)) {
+      try {
+        st.presence.set(id, await invoke("call_presence", { serverId: id }));
+      } catch {
+        // shown as empty
+      }
+    }
+    render();
+  }
+
+  // ---- start ----
+
+  const media = new Channel();
+  media.onmessage = onVideo;
+  invoke("call_media", { channel: media });
+
+  (async () => {
+    // After a reload while in a call, pick it up again. Our encoders are
+    // gone, so turn our video off.
+    const info = await invoke("current_call").catch(() => null);
+    if (info) {
+      enterCall(info);
+      if (info.state.camera) st.local = await call("stop_video", { track: "camera" });
+      if (info.state.screen) st.local = await call("stop_video", { track: "screen" });
+    }
+    // main.js may have picked a server before this script ran.
+    await onServer(state.current);
+  })();
+
+  return {
+    onServer,
+    render,
+    serverId: () => st.server,
+  };
+})();

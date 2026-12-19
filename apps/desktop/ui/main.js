@@ -65,7 +65,10 @@ function renderServers() {
   for (const s of state.servers) {
     const b = document.createElement("button");
     const active = s.id === state.current;
-    b.className = "server" + (active ? " active" : "") + (state.unread.has(s.id) ? " unread" : "");
+    const inCall = typeof CallUI !== "undefined" && CallUI.serverId() === s.id;
+    b.className =
+      "server" + (active ? " active" : "") + (state.unread.has(s.id) ? " unread" : "") + (inCall ? " in-call" : "");
+    b.dataset.id = s.id;
     if (active) b.setAttribute("aria-current", "true");
     b.title = s.name;
     const name = document.createElement("span");
@@ -122,6 +125,7 @@ async function selectServer(id) {
   localStorage.setItem("beacon.server", id ?? "");
   renderServers();
   renderHeader();
+  if (typeof CallUI !== "undefined") CallUI.onServer(id);
   await loadMessages();
   if (id) $("message-input").focus();
 }
