@@ -118,6 +118,13 @@ Built for low latency and low bandwidth:
 - **BBR** congestion control on all iroh connections keeps network queues
   short (Cubic would fill buffers until packets drop).
 
+### Devices and per-person volume
+
+Settings (the gear) picks the microphone, speakers and camera; changes apply
+immediately, even mid-call, and fall back to the system default if a device
+is unplugged. Each person's tile has a volume slider (0-200%) and a "mute for
+you" button that only changes what you hear, remembered per person.
+
 ### Relays
 
 iroh connects through a relay first and switches to a direct path once hole

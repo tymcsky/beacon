@@ -38,11 +38,20 @@ Fill `#tiles` with one `.tile` per person, and show `#call` instead of
   `.tile-paused` covers a screenshare you stopped watching.
 - The label shows a red mic-off icon when muted, and an amber "Relay" badge
   while the peer is only reachable through a relay.
+- Hovering a person's tile shows a volume slider and a "mute for you"
+  button (`.vol-wrap`, `.local-mute`); a muted-for-you person gets a grey
+  speaker-off icon in their label. These only change what you hear.
 - `.ctrl.on` / `.ctrl.off` show a control's state; `.ctrl.hangup` leaves.
 - While in a call, the sidebar shows `.call-bar` (where the call is, mute,
   leave) above your profile, and the call's server gets a green dot.
 
 The call logic lives in `call.js`, loaded after `main.js`.
+
+### Settings
+
+The gear on your profile card (and in the call controls) opens Settings:
+display name, microphone, speakers, noise suppression and camera. Device
+choices apply at once, also mid-call, and are remembered on this device.
 
 ## Tokens
 

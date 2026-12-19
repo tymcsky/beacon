@@ -8,13 +8,16 @@
 //! decodes and plays it natively.
 
 use std::{
-    collections::HashSet,
-    sync::{Arc, Mutex},
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use beacon_core::{PublicKey, ServerId};
-use beacon_media::AudioEngine;
+use beacon_media::{AudioEngine, DeviceChoice};
 use beacon_net::{
     Call, CallEvent, CallPeer, MediaSink, MediaState, Node, Track, TrackInfo, VideoFrame,
 };
@@ -34,8 +37,17 @@ const OUT_HEADER: usize = 11;
 /// The call we are in, from the app's side.
 struct Active {
     call: Call,
-    engine: Option<Arc<AudioEngine>>,
+    /// Swapped when the user picks other devices mid-call.
+    engine: EngineSlot,
     _speaking: tauri::async_runtime::JoinHandle<()>,
+}
+
+type EngineSlot = Arc<Mutex<Option<Arc<AudioEngine>>>>;
+
+impl Active {
+    fn engine(&self) -> Option<Arc<AudioEngine>> {
+        self.engine.lock().unwrap().clone()
+    }
 }
 
 impl Drop for Active {
@@ -47,12 +59,17 @@ impl Drop for Active {
 #[derive(Default)]
 pub struct CallApp {
     active: Mutex<Option<Active>>,
+    /// Chosen mic and speakers, for this and later calls.
+    devices: Mutex<DeviceChoice>,
+    noise_suppression_off: AtomicBool,
+    /// Per-person volume, heard only by us (0 mutes them for us).
+    volumes: Mutex<HashMap<PublicKey, f32>>,
     /// Where received video goes: the webview's decoders.
     video_out: Arc<Mutex<Option<Channel<InvokeResponseBody>>>>,
 }
 
 struct Sink {
-    engine: Mutex<Option<Arc<AudioEngine>>>,
+    engine: EngineSlot,
     video_out: Arc<Mutex<Option<Channel<InvokeResponseBody>>>>,
 }
 
@@ -179,29 +196,17 @@ pub async fn join_call(
     let server: ServerId = self::server_id(&server_id)?;
     // Leave any call first, so its audio devices are free.
     app.active.lock().unwrap().take();
+    let slot: EngineSlot = Arc::default();
     let sink = Arc::new(Sink {
-        engine: Mutex::new(None),
+        engine: slot.clone(),
         video_out: app.video_out.clone(),
     });
-    let call = node.join_call(server, sink.clone()).await.map_err(err)?;
-    let sender = call.clone();
-    let started = tauri::async_runtime::spawn_blocking(move || {
-        AudioEngine::start(Box::new(move |seq, packet| sender.send_audio(seq, packet)))
-    })
-    .await
-    .map_err(err)?;
-    let (engine, input, output, audio_error) = match started {
-        Ok((engine, devices)) => (Some(Arc::new(engine)), devices.input, devices.output, None),
-        Err(e) => {
-            tracing::warn!("call without audio: {e:#}");
-            (None, None, None, Some(format!("{e:#}")))
-        }
-    };
-    *sink.engine.lock().unwrap() = engine.clone();
-    let speaking = tauri::async_runtime::spawn(speaking_loop(handle, engine.clone()));
+    let call = node.join_call(server, sink).await.map_err(err)?;
+    let (input, output, audio_error) = start_engine(&app, &call, &slot).await?;
+    let speaking = tauri::async_runtime::spawn(speaking_loop(handle, slot.clone()));
     let active = Active {
         call,
-        engine,
+        engine: slot,
         _speaking: speaking,
     };
     let dto = call_dto(&active, input, output, audio_error);
@@ -209,18 +214,129 @@ pub async fn join_call(
     Ok(dto)
 }
 
+/// Opens the chosen devices for `call` and puts the engine in `slot`,
+/// replacing (and so closing) any engine there. Carries over mute, deafen,
+/// noise suppression and per-person volumes. Returns the device names, or
+/// why audio couldn't start.
+async fn start_engine(
+    app: &CallApp,
+    call: &Call,
+    slot: &EngineSlot,
+) -> CmdResult<(Option<String>, Option<String>, Option<String>)> {
+    // Close the old devices first: some drivers allow one stream at a time.
+    slot.lock().unwrap().take();
+    let choice = app.devices.lock().unwrap().clone();
+    let sender = call.clone();
+    let started = tauri::async_runtime::spawn_blocking(move || {
+        AudioEngine::start_with(
+            choice,
+            Box::new(move |seq, packet| sender.send_audio(seq, packet)),
+        )
+    })
+    .await
+    .map_err(err)?;
+    match started {
+        Ok((engine, devices)) => {
+            let state = call.state();
+            engine.set_muted(state.muted);
+            engine.set_deafened(state.deafened);
+            engine.set_noise_suppression(!app.noise_suppression_off.load(Ordering::Relaxed));
+            for (peer, volume) in app.volumes.lock().unwrap().iter() {
+                engine.set_volume(*peer, *volume);
+            }
+            *slot.lock().unwrap() = Some(Arc::new(engine));
+            Ok((devices.input, devices.output, None))
+        }
+        Err(e) => {
+            tracing::warn!("call without audio: {e:#}");
+            Ok((None, None, Some(format!("{e:#}"))))
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+pub struct DeviceDto {
+    id: String,
+    name: String,
+    is_default: bool,
+}
+
+#[derive(Serialize, Clone)]
+pub struct DevicesDto {
+    inputs: Vec<DeviceDto>,
+    outputs: Vec<DeviceDto>,
+    input: Option<String>,
+    output: Option<String>,
+}
+
+/// Microphones and speakers, and which are chosen (`None`: system default).
+#[tauri::command]
+pub async fn audio_devices(app: State<'_, CallApp>) -> CmdResult<DevicesDto> {
+    let (inputs, outputs) = tauri::async_runtime::spawn_blocking(beacon_media::list_devices)
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    let dto = |d: beacon_media::AudioDeviceInfo| DeviceDto {
+        id: d.id,
+        name: d.name,
+        is_default: d.is_default,
+    };
+    let choice = app.devices.lock().unwrap().clone();
+    Ok(DevicesDto {
+        inputs: inputs.into_iter().map(dto).collect(),
+        outputs: outputs.into_iter().map(dto).collect(),
+        input: choice.input,
+        output: choice.output,
+    })
+}
+
+#[derive(Serialize, Clone)]
+pub struct AudioStatusDto {
+    input: Option<String>,
+    output: Option<String>,
+    audio_error: Option<String>,
+}
+
+/// Chooses the mic and speakers (`None`: system default). In a call, the
+/// switch happens right away.
+#[tauri::command]
+pub async fn set_audio_devices(
+    app: State<'_, CallApp>,
+    input: Option<String>,
+    output: Option<String>,
+) -> CmdResult<Option<AudioStatusDto>> {
+    *app.devices.lock().unwrap() = DeviceChoice { input, output };
+    let current = app
+        .active
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|a| (a.call.clone(), a.engine.clone()));
+    let Some((call, slot)) = current else {
+        return Ok(None);
+    };
+    let (input, output, audio_error) = start_engine(&app, &call, &slot).await?;
+    Ok(Some(AudioStatusDto {
+        input,
+        output,
+        audio_error,
+    }))
+}
+
 /// Tells the UI who is speaking, when that changes.
-async fn speaking_loop(handle: AppHandle, engine: Option<Arc<AudioEngine>>) {
+async fn speaking_loop(handle: AppHandle, slot: EngineSlot) {
     #[derive(Serialize, Clone, PartialEq)]
     struct Speaking {
         me: bool,
         peers: Vec<String>,
     }
-    let Some(engine) = engine else { return };
     let mut last: Option<(bool, HashSet<PublicKey>)> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
         tick.tick().await;
+        let Some(engine) = slot.lock().unwrap().clone() else {
+            continue;
+        };
         let (mine, peers) = engine.speaking();
         let peers: HashSet<_> = peers.into_iter().collect();
         if last.as_ref() == Some(&(mine, peers.clone())) {
@@ -271,7 +387,7 @@ fn update_state(active: &Active, f: impl FnOnce(&mut MediaState)) -> MediaState 
 #[tauri::command]
 pub fn set_muted(app: State<'_, CallApp>, muted: bool) -> CmdResult<MediaState> {
     with_call(&app, |a| {
-        if let Some(e) = &a.engine {
+        if let Some(e) = a.engine() {
             e.set_muted(muted);
         }
         update_state(a, |s| s.muted = muted)
@@ -281,7 +397,7 @@ pub fn set_muted(app: State<'_, CallApp>, muted: bool) -> CmdResult<MediaState> 
 #[tauri::command]
 pub fn set_deafened(app: State<'_, CallApp>, deafened: bool) -> CmdResult<MediaState> {
     with_call(&app, |a| {
-        if let Some(e) = &a.engine {
+        if let Some(e) = a.engine() {
             e.set_deafened(deafened);
         }
         update_state(a, |s| s.deafened = deafened)
@@ -289,22 +405,22 @@ pub fn set_deafened(app: State<'_, CallApp>, deafened: bool) -> CmdResult<MediaS
 }
 
 #[tauri::command]
-pub fn set_noise_suppression(app: State<'_, CallApp>, on: bool) -> CmdResult<()> {
-    with_call(&app, |a| {
-        if let Some(e) = &a.engine {
-            e.set_noise_suppression(on);
-        }
-    })
+pub fn set_noise_suppression(app: State<'_, CallApp>, on: bool) {
+    app.noise_suppression_off.store(!on, Ordering::Relaxed);
+    if let Some(e) = app.active.lock().unwrap().as_ref().and_then(Active::engine) {
+        e.set_noise_suppression(on);
+    }
 }
 
 #[tauri::command]
 pub fn set_peer_volume(app: State<'_, CallApp>, peer_id: String, volume: f32) -> CmdResult<()> {
     let peer = self::peer_id(&peer_id)?;
-    with_call(&app, |a| {
-        if let Some(e) = &a.engine {
-            e.set_volume(peer, volume);
-        }
-    })
+    let volume = volume.clamp(0.0, 2.0);
+    app.volumes.lock().unwrap().insert(peer, volume);
+    if let Some(e) = app.active.lock().unwrap().as_ref().and_then(Active::engine) {
+        e.set_volume(peer, volume);
+    }
+    Ok(())
 }
 
 /// The webview started encoding a track.
@@ -440,7 +556,7 @@ pub fn emit_event(handle: &AppHandle, app: &CallApp, event: CallEvent) -> tauri:
         ),
         CallEvent::PeerLeft { peer } => {
             if let Some(active) = app.active.lock().unwrap().as_ref()
-                && let Some(engine) = &active.engine
+                && let Some(engine) = active.engine()
             {
                 engine.remove_peer(&peer);
             }
