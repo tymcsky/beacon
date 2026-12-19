@@ -7,6 +7,8 @@
 //! also run a sync over [`SYNC_ALPN`]: each sends its feed version and gets
 //! back the history it lacks. That is how a peer catches up on what was said
 //! while it was offline, from whoever is online now.
+//!
+//! Each server also has one voice/video call; see the [`call`] module.
 
 use std::{
     collections::HashMap,
@@ -22,9 +24,9 @@ use beacon_core::{ChatMessage, PublicKey, Server, ServerId};
 use beacon_store::Store;
 use bytes::Bytes;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMode,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl,
     address_lookup::memory::MemoryLookup,
-    endpoint::{Connection, presets},
+    endpoint::{Connection, QuicTransportConfig, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use iroh_gossip::{Event as GossipEvent, Gossip, GossipReceiver, GossipSender, TopicId};
@@ -32,6 +34,11 @@ use n0_future::{StreamExt, task::AbortOnDropHandle};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
+
+pub mod call;
+pub use call::{
+    CALL_ALPN, Call, CallEvent, CallPeer, MediaSink, MediaState, Track, TrackInfo, VideoFrame,
+};
 
 /// ALPN of the history sync protocol.
 pub const SYNC_ALPN: &[u8] = b"beacon/chat-sync/0";
@@ -56,10 +63,12 @@ pub enum Event {
     Message(ChatMessage),
     /// The number of directly connected peers in a server changed.
     Peers { server: ServerId, online: usize },
+    /// Something about calls changed.
+    Call(CallEvent),
 }
 
 /// How the node reaches other peers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum NetMode {
     /// n0's public relays and address lookup: works across NATs and the
     /// internet. The default.
@@ -68,6 +77,10 @@ pub enum NetMode {
     /// Direct addresses only, with no relays or lookup services. Used in
     /// tests, and on a LAN with no internet access.
     LocalOnly,
+    /// Like [`NetMode::Internet`], but through these relays instead of
+    /// n0's public ones, e.g. a self-hosted `iroh-relay` without the public
+    /// relays' rate limits.
+    CustomRelays(Vec<RelayUrl>),
 }
 
 /// Gossip payload. An enum so later versions can add presence, typing, etc.
@@ -75,6 +88,8 @@ pub enum NetMode {
 enum Wire {
     /// A CRDT update with one or more new messages.
     Update(Vec<u8>),
+    /// Someone joined or left the server's call.
+    Presence(call::Presence),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -134,6 +149,12 @@ struct Inner {
     online: Mutex<HashMap<ServerId, usize>>,
     mode: NetMode,
     events: broadcast::Sender<Event>,
+    call: Mutex<Option<Arc<call::CallState>>>,
+    presence: Mutex<HashMap<ServerId, HashMap<PublicKey, call::PresenceEntry>>>,
+    presence_task: Mutex<Option<AbortOnDropHandle<()>>>,
+    /// The runtime the node started on, for work started from other
+    /// threads (UI commands, audio callbacks).
+    rt: tokio::runtime::Handle,
 }
 
 impl fmt::Debug for Inner {
@@ -159,13 +180,24 @@ impl Node {
     pub async fn spawn_with_store(store: Store, mode: NetMode) -> Result<Self> {
         let secret_key = store.secret_key()?;
         let lookup = MemoryLookup::new();
-        let builder = match mode {
+        let builder = match &mode {
             NetMode::Internet => Endpoint::builder(presets::N0),
             NetMode::LocalOnly => {
                 Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
             }
+            NetMode::CustomRelays(urls) => {
+                Endpoint::builder(presets::N0).relay_mode(RelayMode::custom(urls.clone()))
+            }
         };
+        // Calls send each video frame on its own stream, so allow plenty of
+        // streams. BBR keeps queues short, which is what calls need: Cubic fills
+        // buffers until packets drop, adding latency.
+        let transport = QuicTransportConfig::builder()
+            .congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()))
+            .max_concurrent_uni_streams(512u32.into())
+            .build();
         let endpoint = builder
+            .transport_config(transport)
             .secret_key(secret_key)
             .address_lookup(lookup.clone())
             .bind()
@@ -185,13 +217,20 @@ impl Node {
                 online: Mutex::new(HashMap::new()),
                 mode,
                 events,
+                call: Mutex::new(None),
+                presence: Mutex::new(HashMap::new()),
+                presence_task: Mutex::new(None),
+                rt: tokio::runtime::Handle::current(),
             }),
         };
         let router = Router::builder(endpoint)
             .accept(iroh_gossip::ALPN, gossip)
             .accept(SYNC_ALPN, SyncHandler(Arc::downgrade(&node.inner)))
+            .accept(CALL_ALPN, call::CallHandler(Arc::downgrade(&node.inner)))
             .spawn();
         *node.inner.router.lock().unwrap() = Some(router);
+        let presence = tokio::spawn(call::presence_loop(Arc::downgrade(&node.inner)));
+        *node.inner.presence_task.lock().unwrap() = Some(AbortOnDropHandle::new(presence));
 
         let servers = node.store(|s| s.servers())?;
         for server in servers {
@@ -306,6 +345,14 @@ impl Node {
 
     /// Leaves a server and deletes its history from this device.
     pub fn leave(&self, server: ServerId) -> Result<()> {
+        if self.call().is_some_and(|c| c.server() == server) {
+            self.leave_call();
+            let _ = self
+                .inner
+                .events
+                .send(Event::Call(CallEvent::Ended { server }));
+        }
+        self.inner.presence.lock().unwrap().remove(&server);
         self.inner.topics.lock().unwrap().remove(&server);
         self.inner.online.lock().unwrap().remove(&server);
         self.store(|s| s.remove_server(server))
@@ -354,6 +401,15 @@ impl Node {
 
     /// Stops networking. The store is closed when the last clone drops.
     pub async fn shutdown(&self) -> Result<()> {
+        if let Some(call) = self.call() {
+            let server = call.server();
+            drop(call);
+            self.leave_call();
+            // Tell the others now rather than letting our presence time out.
+            let _ = tokio::time::timeout(Duration::from_millis(500), self.announce(server, false))
+                .await;
+        }
+        self.inner.presence_task.lock().unwrap().take();
         self.inner.topics.lock().unwrap().clear();
         let router = self.inner.router.lock().unwrap().take();
         if let Some(router) = router {
@@ -420,22 +476,21 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
                     warn!("could not save peer: {err}");
                 }
                 spawn_sync(node.clone(), server, peer);
+                node.on_neighbor_up(server);
             }
             GossipEvent::NeighborDown(peer) => {
                 debug!(%server, peer = %peer.fmt_short(), "neighbor down");
             }
-            GossipEvent::Received(msg) => {
-                let Ok(Wire::Update(update)) = postcard::from_bytes(&msg.content) else {
-                    debug!(%server, "ignoring undecodable gossip message");
-                    continue;
-                };
-                match node.import(server, &update) {
+            GossipEvent::Received(msg) => match postcard::from_bytes(&msg.content) {
+                Ok(Wire::Update(update)) => match node.import(server, &update) {
                     // Part of it builds on history we lack: fetch it.
                     Ok(true) => spawn_sync(node.clone(), server, msg.delivered_from),
                     Ok(false) => {}
                     Err(err) => debug!(%server, "bad update: {err}"),
-                }
-            }
+                },
+                Ok(Wire::Presence(presence)) => node.on_presence(server, presence),
+                Err(_) => debug!(%server, "ignoring undecodable gossip message"),
+            },
             GossipEvent::Lagged => {
                 for peer in rx.neighbors() {
                     spawn_sync(node.clone(), server, peer);

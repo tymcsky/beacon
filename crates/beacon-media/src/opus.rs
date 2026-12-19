@@ -1,0 +1,211 @@
+//! Thin safe wrappers around libopus (via `unsafe-libopus`), set up for
+//! low-latency voice: 48 kHz mono, 20 ms frames, in-band FEC and DTX.
+
+use anyhow::{Result, bail};
+use unsafe_libopus as unsafe_ffi;
+use unsafe_libopus::{opus_decoder_ctl, opus_encoder_ctl};
+
+/// Opus always runs at 48 kHz here.
+pub const SAMPLE_RATE: u32 = 48_000;
+/// 20 ms at 48 kHz.
+pub const FRAME_SAMPLES: usize = 960;
+/// Frame length in milliseconds.
+pub const FRAME_MS: u32 = 20;
+/// Largest encoded frame we produce. Voice at our bitrates is far smaller.
+pub const MAX_PACKET: usize = 400;
+
+/// Voice encoder.
+pub struct Encoder(*mut unsafe_ffi::OpusEncoder);
+
+// SAFETY: the encoder state is plain memory owned by this value and only used
+// through `&mut self`.
+unsafe impl Send for Encoder {}
+
+impl Encoder {
+    /// A mono VoIP encoder at `bitrate` bits per second, with in-band FEC
+    /// (tuned for `loss_percent` expected loss) and DTX, so silence costs
+    /// almost nothing.
+    pub fn new(bitrate: i32, loss_percent: i32) -> Result<Self> {
+        let mut err = 0;
+        let st = unsafe {
+            unsafe_ffi::opus_encoder_create(
+                SAMPLE_RATE as i32,
+                1,
+                unsafe_ffi::OPUS_APPLICATION_VOIP,
+                &mut err,
+            )
+        };
+        if st.is_null() || err != unsafe_ffi::OPUS_OK {
+            bail!("opus encoder: error {err}");
+        }
+        let enc = Encoder(st);
+        unsafe {
+            opus_encoder_ctl!(st, unsafe_ffi::OPUS_SET_BITRATE_REQUEST, bitrate);
+            opus_encoder_ctl!(st, unsafe_ffi::OPUS_SET_VBR_REQUEST, 1);
+            opus_encoder_ctl!(st, unsafe_ffi::OPUS_SET_INBAND_FEC_REQUEST, 1);
+            opus_encoder_ctl!(
+                st,
+                unsafe_ffi::OPUS_SET_PACKET_LOSS_PERC_REQUEST,
+                loss_percent
+            );
+            opus_encoder_ctl!(st, unsafe_ffi::OPUS_SET_DTX_REQUEST, 1);
+            opus_encoder_ctl!(
+                st,
+                unsafe_ffi::OPUS_SET_SIGNAL_REQUEST,
+                unsafe_ffi::OPUS_SIGNAL_VOICE
+            );
+            // Complexity 8 keeps quality high at a fraction of a ms per frame.
+            opus_encoder_ctl!(st, unsafe_ffi::OPUS_SET_COMPLEXITY_REQUEST, 8);
+        }
+        Ok(enc)
+    }
+
+    /// Changes the target bitrate.
+    pub fn set_bitrate(&mut self, bitrate: i32) {
+        unsafe {
+            opus_encoder_ctl!(self.0, unsafe_ffi::OPUS_SET_BITRATE_REQUEST, bitrate);
+        }
+    }
+
+    /// Encodes one 20 ms frame. Returns `None` when DTX says the frame is
+    /// silence and need not be sent.
+    pub fn encode(
+        &mut self,
+        pcm: &[i16; FRAME_SAMPLES],
+        out: &mut [u8; MAX_PACKET],
+    ) -> Result<Option<usize>> {
+        let n = unsafe {
+            unsafe_ffi::opus_encode(
+                self.0,
+                pcm.as_ptr(),
+                FRAME_SAMPLES as i32,
+                out.as_mut_ptr(),
+                MAX_PACKET as i32,
+            )
+        };
+        if n < 0 {
+            bail!("opus encode: error {n}");
+        }
+        // libopus returns 1-2 bytes for frames DTX can drop.
+        Ok((n > 2).then_some(n as usize))
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        unsafe { unsafe_ffi::opus_encoder_destroy(self.0) }
+    }
+}
+
+/// Voice decoder, one per remote speaker.
+pub struct Decoder(*mut unsafe_ffi::OpusDecoder);
+
+// SAFETY: as for `Encoder`.
+unsafe impl Send for Decoder {}
+
+impl Decoder {
+    pub fn new() -> Result<Self> {
+        let mut err = 0;
+        let st = unsafe { unsafe_ffi::opus_decoder_create(SAMPLE_RATE as i32, 1, &mut err) };
+        if st.is_null() || err != unsafe_ffi::OPUS_OK {
+            bail!("opus decoder: error {err}");
+        }
+        Ok(Decoder(st))
+    }
+
+    /// Decodes a packet into one 20 ms frame.
+    pub fn decode(&mut self, packet: &[u8], out: &mut [i16; FRAME_SAMPLES]) -> Result<()> {
+        self.run(packet, out, false)
+    }
+
+    /// Rebuilds a lost frame from the FEC data in the packet that follows it.
+    pub fn decode_fec(&mut self, next_packet: &[u8], out: &mut [i16; FRAME_SAMPLES]) -> Result<()> {
+        self.run(next_packet, out, true)
+    }
+
+    /// Conceals a missing frame (packet loss concealment, or comfort noise
+    /// during the sender's DTX silence).
+    pub fn conceal(&mut self, out: &mut [i16; FRAME_SAMPLES]) -> Result<()> {
+        self.run(&[], out, false)
+    }
+
+    /// Forgets decoder history, after a long gap.
+    pub fn reset(&mut self) {
+        unsafe {
+            opus_decoder_ctl!(self.0, unsafe_ffi::OPUS_RESET_STATE);
+        }
+    }
+
+    fn run(&mut self, packet: &[u8], out: &mut [i16; FRAME_SAMPLES], fec: bool) -> Result<()> {
+        let (ptr, len) = if packet.is_empty() {
+            (std::ptr::null(), 0)
+        } else {
+            (packet.as_ptr(), packet.len() as i32)
+        };
+        let n = unsafe {
+            unsafe_ffi::opus_decode(
+                self.0,
+                ptr,
+                len,
+                out.as_mut_ptr(),
+                FRAME_SAMPLES as i32,
+                fec as i32,
+            )
+        };
+        if n < 0 {
+            bail!("opus decode: error {n}");
+        }
+        if (n as usize) < FRAME_SAMPLES {
+            out[n as usize..].fill(0);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        unsafe { unsafe_ffi::opus_decoder_destroy(self.0) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(frame: usize) -> [i16; FRAME_SAMPLES] {
+        let mut pcm = [0i16; FRAME_SAMPLES];
+        for (i, s) in pcm.iter_mut().enumerate() {
+            let t = (frame * FRAME_SAMPLES + i) as f32 / SAMPLE_RATE as f32;
+            *s = ((t * 440.0 * std::f32::consts::TAU).sin() * 8000.0) as i16;
+        }
+        pcm
+    }
+
+    #[test]
+    fn roundtrip_tone_and_dtx() {
+        let mut enc = Encoder::new(32_000, 10).unwrap();
+        let mut dec = Decoder::new().unwrap();
+        let mut buf = [0u8; MAX_PACKET];
+        let mut out = [0i16; FRAME_SAMPLES];
+        let mut energy = 0f64;
+        for f in 0..50 {
+            let n = enc
+                .encode(&tone(f), &mut buf)
+                .unwrap()
+                .expect("tone is not silence");
+            assert!(n < 200, "packet of {n} bytes is too big for 32 kbps");
+            dec.decode(&buf[..n], &mut out).unwrap();
+            if f > 10 {
+                energy += out.iter().map(|&s| (s as f64).powi(2)).sum::<f64>();
+            }
+        }
+        assert!(energy > 1e9, "decoded tone is too quiet: {energy}");
+        // A long run of silence becomes DTX frames that are not sent.
+        let silence = [0i16; FRAME_SAMPLES];
+        let sent = (0..100)
+            .filter(|_| enc.encode(&silence, &mut buf).unwrap().is_some())
+            .count();
+        assert!(sent < 30, "{sent} of 100 silent frames were sent");
+        dec.conceal(&mut out).unwrap();
+    }
+}

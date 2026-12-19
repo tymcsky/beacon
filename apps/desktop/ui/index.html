@@ -21,6 +21,12 @@
     <symbol id="i-cam" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="2" y="6" width="14" height="12" rx="2"/><path d="m16 10 6-3v10l-6-3z"/></g></symbol>
     <symbol id="i-screen" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4M9 10l3-3 3 3M12 7v6"/></g></symbol>
     <symbol id="i-phone-off" viewBox="0 0 24 24"><path d="M3.7 14.6c-.9-.9-.9-2.3.1-3.1C6 9.6 8.9 8.5 12 8.5s6 1.1 8.2 3c1 .8 1 2.2.1 3.1l-1.4 1.4a1.3 1.3 0 0 1-1.7.1l-2-1.5a1.3 1.3 0 0 1-.5-1.2l.2-1.6a10 10 0 0 0-5.8 0l.2 1.6c.1.5-.1.9-.5 1.2l-2 1.5a1.3 1.3 0 0 1-1.7-.1z" fill="currentColor"/></symbol>
+    <symbol id="i-mic-off" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M15 9.3V5a3 3 0 0 0-5.7-1.3M9 9v2a3 3 0 0 0 4.8 2.4M5 11a7 7 0 0 0 11.3 5.5M19 11a7 7 0 0 1-.6 2.8M12 18v4M3 3l18 18"/></g></symbol>
+    <symbol id="i-headphones" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1v-6h3zM3 19a2 2 0 0 0 2 2h1v-6H3z"/></g></symbol>
+    <symbol id="i-headphones-off" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 14.4-7.2M20.4 8.6A9 9 0 0 1 21 12v6"/><path d="M21 19a2 2 0 0 1-2 2h-1v-6h3zM3 19a2 2 0 0 0 2 2h1v-6H3zM3 3l18 18"/></g></symbol>
+    <symbol id="i-relay" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2"/><circle cx="19" cy="12" r="2"/><circle cx="12" cy="5" r="2"/><path d="M6.5 10.5 10.5 6.5M13.5 6.5l4 4"/></g></symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-eye-off" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10.6 5.1A10 10 0 0 1 12 5c6 0 10 7 10 7a17 17 0 0 1-2.7 3.4M6.6 6.6A17 17 0 0 0 2 12s4 7 10 7a9.7 9.7 0 0 0 5.4-1.6M9.9 9.9a3 3 0 0 0 4.2 4.2M3 3l18 18"/></g></symbol>
     <symbol id="i-volume" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></g></symbol>
   </svg>
 
@@ -35,6 +41,18 @@
       </button>
       <div class="section-label">Servers</div>
       <nav id="server-list" class="server-list"></nav>
+      <div class="call-bar" id="call-bar" hidden>
+        <button class="call-bar-info" id="call-bar-go" title="Go to the call">
+          <span class="call-bar-status"><span class="dot"></span> Voice connected</span>
+          <span class="call-bar-server" id="call-bar-server"></span>
+        </button>
+        <button class="icon-btn" id="call-bar-mic" title="Mute" aria-label="Mute" aria-pressed="false">
+          <svg class="icon"><use href="#i-mic"/></svg>
+        </button>
+        <button class="icon-btn danger" id="call-bar-leave" title="Leave call" aria-label="Leave call">
+          <svg class="icon"><use href="#i-phone-off"/></svg>
+        </button>
+      </div>
       <div class="me-card">
         <div class="avatar-wrap">
           <span id="me-avatar" class="avatar"></span>
@@ -82,12 +100,12 @@
         <div class="lobby-body">
           <div class="eyebrow"><svg class="icon sm"><use href="#i-volume"/></svg> Voice &amp; screen</div>
           <h2 id="lobby-title">Nobody's in the call</h2>
-          <p class="lobby-sub">Hop in to talk, share your camera or stream your game.</p>
+          <p class="lobby-sub" id="lobby-sub">Hop in to talk, share your camera or stream your game.</p>
           <div class="lobby-actions">
-            <button id="join-call" class="btn primary" disabled title="Calls are coming in the next update">
+            <button id="join-call" class="btn primary">
               <svg class="icon"><use href="#i-volume"/></svg> Join call
             </button>
-            <span class="soon">Calls are coming next</span>
+            <div class="lobby-people" id="lobby-people"></div>
           </div>
         </div>
       </div>
@@ -95,6 +113,7 @@
         <div class="tiles" id="tiles"></div>
         <div class="call-controls">
           <button class="ctrl" data-ctrl="mic" title="Mute" aria-label="Mute"><svg class="icon"><use href="#i-mic"/></svg></button>
+          <button class="ctrl" data-ctrl="deafen" title="Deafen" aria-label="Deafen"><svg class="icon"><use href="#i-headphones"/></svg></button>
           <button class="ctrl" data-ctrl="cam" title="Turn camera on" aria-label="Camera"><svg class="icon"><use href="#i-cam"/></svg></button>
           <button class="ctrl" data-ctrl="screen" title="Share your screen" aria-label="Share screen"><svg class="icon"><use href="#i-screen"/></svg></button>
           <button class="ctrl hangup" data-ctrl="leave" title="Leave call" aria-label="Leave call"><svg class="icon"><use href="#i-phone-off"/></svg></button>
@@ -159,6 +178,10 @@
       <label class="field">Display name
         <input id="name-input" maxlength="64" required />
       </label>
+      <label class="check">
+        <input type="checkbox" id="ns-input" checked />
+        <span>Noise suppression<span class="muted"> · filters keyboard, fans and background noise from your mic</span></span>
+      </label>
       <div class="row">
         <button type="submit" class="btn primary">Save</button>
         <button type="button" class="btn ghost" data-close>Cancel</button>
@@ -177,5 +200,6 @@
   </dialog>
 
   <script src="main.js"></script>
+  <script src="call.js"></script>
 </body>
 </html>

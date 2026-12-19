@@ -13,14 +13,14 @@ Three columns: servers sidebar, the current server, and its members.
   (unread servers get an orange dot), and your profile card at the bottom.
 - **Top bar**: server avatar and name. The name opens the server menu
   (invite, leave). Invite and the members toggle sit on the right.
-- **Stage**: the server's one call. While nobody is in it, a banner with
-  "Join call". In a call (`.app.in-call`) the stage fills the middle column
+- **Stage**: the server's one call. While you're not in it, a banner with
+  who is in the call and "Join call". In a call (`.app.in-call`) the stage fills the middle column
   with a tile grid and call controls, and the text feed docks to the right
   in place of the members list.
 - **Feed**: messages with avatars, grouped by author within 5 minutes, a
   "New messages" divider, and the composer.
 
-![In a call (layout preview, calls not built yet)](in-call-preview.png)
+![In a call](in-call-preview.png)
 
 ### Call tiles
 
@@ -31,7 +31,18 @@ Fill `#tiles` with one `.tile` per person, and show `#call` instead of
 - `.tile.speaking` draws the green speaking ring.
 - `.tile.screen` is a screenshare: it spans the whole first row, so the
   game is what everyone sees.
+- `.tile.screen.mine` is your own screen's preview, at normal tile size.
+- `.tile.has-video` shows the tile's `<video>` (yours) or `<canvas>`
+  (decoded remote video) instead of the avatar.
+- `.tile-actions` holds hover buttons (full screen, stop watching);
+  `.tile-paused` covers a screenshare you stopped watching.
+- The label shows a red mic-off icon when muted, and an amber "Relay" badge
+  while the peer is only reachable through a relay.
 - `.ctrl.on` / `.ctrl.off` show a control's state; `.ctrl.hangup` leaves.
+- While in a call, the sidebar shows `.call-bar` (where the call is, mute,
+  leave) above your profile, and the call's server gets a green dot.
+
+The call logic lives in `call.js`, loaded after `main.js`.
 
 ## Tokens
 
