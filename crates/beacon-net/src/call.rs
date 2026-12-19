@@ -1,0 +1,1539 @@
+//! Voice and video calls: one call per server, a full mesh of direct QUIC
+//! connections between the people in it.
+//!
+//! # Who is in the call
+//!
+//! Joining or leaving is announced on the server's gossip topic with a
+//! signed [`Presence`], repeated every [`PRESENCE_EVERY`] and forgotten after
+//! [`PRESENCE_TTL`], so everyone in the server can see who is in the call
+//! before joining. Of each pair of callers, the one with the lower endpoint
+//! id dials the other over [`CALL_ALPN`]; the other dials only if that
+//! hasn't happened after a few seconds.
+//!
+//! # Media on the wire
+//!
+//! Each connection carries:
+//!
+//! - a **control stream** (the first bidirectional stream): a hello naming
+//!   the server, then mute/camera/screen state, which tracks the peer wants
+//!   to receive, and keyframe requests;
+//! - **voice** as QUIC datagrams, one 20 ms Opus frame each: unreliable and
+//!   unordered, so a lost packet never holds up the next one, and QUIC sends
+//!   datagrams ahead of stream data;
+//! - **video** as one unidirectional stream per encoded frame. A frame that
+//!   isn't acknowledged within its deadline is reset rather than left to
+//!   clog the link, the frames that depended on it are cancelled, and the
+//!   next frame to that peer is a keyframe.
+//!
+//! # Staying fast on a bad link
+//!
+//! Video is sent only to peers watching it, and the encoder is paused when
+//! nobody is. For each peer and track the sender estimates what the link
+//! can carry from how long frames take to be acknowledged (a rise over the
+//! fastest time seen means a queue is building) and from missed deadlines,
+//! and the encoder's bitrate follows the slowest watcher. Frames of an
+//! enhancement temporal layer are skipped for a peer whose link is backed
+//! up, halving its frame rate without breaking the stream. Peers reached
+//! only through a relay get a lower bitrate cap, since public relays are
+//! rate limited; once iroh finds a direct path the cap lifts.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{
+        Weak,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    time::Instant,
+};
+
+use beacon_core::{SecretKey, Signature};
+use iroh::endpoint::{RecvStream, SendStream, VarInt};
+use tokio::sync::{mpsc, watch};
+
+use super::*;
+
+/// ALPN of call connections.
+pub const CALL_ALPN: &[u8] = b"beacon/call/0";
+
+/// How often a caller re-announces that it is in a call.
+const PRESENCE_EVERY: Duration = Duration::from_secs(15);
+/// How long an announcement counts without being repeated.
+const PRESENCE_TTL: Duration = Duration::from_secs(40);
+/// Announcements this far from our clock are ignored (replays).
+const PRESENCE_MAX_SKEW_MS: u64 = 120_000;
+/// If the peer that should dial us hasn't after this long, we dial.
+const DIAL_FALLBACK_AFTER: Duration = Duration::from_secs(6);
+/// How often links are checked: paths, bitrates, missing connections.
+const TICK: Duration = Duration::from_secs(2);
+const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
+
+const MAX_CONTROL: usize = 64 * 1024;
+const MAX_FRAME: usize = 8 * 1024 * 1024;
+const DATAGRAM_AUDIO: u8 = 0;
+const FRAME_HEADER: usize = 15;
+
+/// A frame not acknowledged within this long is dropped.
+const DELTA_DEADLINE: Duration = Duration::from_millis(300);
+const KEY_DEADLINE: Duration = Duration::from_millis(800);
+/// Unacknowledged frames older than this mean the link is backed up.
+const BACKLOG_AGE: Duration = Duration::from_millis(100);
+/// Acknowledgement delay over the fastest seen that means a queue.
+const QUEUE_DELAY: Duration = Duration::from_millis(60);
+/// Fewest keyframe requests passed on to the encoder.
+const KEYFRAME_MIN_GAP: Duration = Duration::from_millis(500);
+/// How long a gap in received frames is waited out before asking for a
+/// keyframe.
+const REORDER_WAIT: Duration = Duration::from_millis(150);
+
+const CLOSE_BYE: u32 = 0;
+const CLOSE_REFUSED: u32 = 1;
+const CLOSE_DUPLICATE: u32 = 2;
+
+/// A video track a caller can send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Track {
+    Camera,
+    Screen,
+}
+
+impl Track {
+    pub const ALL: [Track; 2] = [Track::Camera, Track::Screen];
+
+    fn idx(self) -> usize {
+        self as usize
+    }
+
+    fn from_u8(b: u8) -> Option<Self> {
+        Self::ALL.get(b as usize).copied()
+    }
+
+    /// Bitrate bounds, in bits per second.
+    fn min_bps(self) -> u32 {
+        match self {
+            Track::Camera => 80_000,
+            Track::Screen => 250_000,
+        }
+    }
+
+    /// Where the estimate starts for a new watcher.
+    fn start_bps(self) -> f64 {
+        match self {
+            Track::Camera => 500_000.0,
+            Track::Screen => 2_000_000.0,
+        }
+    }
+
+    /// Cap for a peer reached only through a relay.
+    fn relay_cap_bps(self) -> f64 {
+        match self {
+            Track::Camera => 250_000.0,
+            Track::Screen => 1_000_000.0,
+        }
+    }
+
+    /// Stream priority base: screen frames go ahead of camera frames.
+    fn priority_base(self) -> i32 {
+        match self {
+            Track::Camera => 0,
+            Track::Screen => 1 << 22,
+        }
+    }
+}
+
+/// How a video track is encoded, so receivers can set up a decoder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackInfo {
+    /// WebCodecs codec string, e.g. `avc1.64002a` or `vp8`.
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// One caller's mic and video state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaState {
+    pub muted: bool,
+    pub deafened: bool,
+    pub camera: Option<TrackInfo>,
+    pub screen: Option<TrackInfo>,
+}
+
+impl MediaState {
+    pub fn track(&self, track: Track) -> Option<&TrackInfo> {
+        match track {
+            Track::Camera => self.camera.as_ref(),
+            Track::Screen => self.screen.as_ref(),
+        }
+    }
+}
+
+/// An encoded video frame, sent or received.
+#[derive(Debug, Clone)]
+pub struct VideoFrame {
+    pub track: Track,
+    pub keyframe: bool,
+    /// Temporal layer (0 is the base). Higher layers can be skipped.
+    pub layer: u8,
+    /// Capture timestamp in microseconds, passed through to the decoder.
+    pub timestamp_us: u64,
+    pub data: Bytes,
+}
+
+/// Where received media goes. Called from network tasks: keep it quick.
+pub trait MediaSink: Send + Sync + 'static {
+    fn audio(&self, from: PublicKey, seq: u32, packet: &[u8]);
+    fn video(&self, from: PublicKey, frame: VideoFrame);
+}
+
+/// Someone in a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallPeer {
+    pub id: PublicKey,
+    pub name: String,
+}
+
+/// Call news for the UI.
+#[derive(Debug, Clone)]
+pub enum CallEvent {
+    /// Who is in a server's call, by announcement. Includes us when we are.
+    Presence {
+        server: ServerId,
+        peers: Vec<CallPeer>,
+    },
+    /// A media connection to a peer opened.
+    PeerJoined {
+        peer: PublicKey,
+        name: String,
+    },
+    PeerLeft {
+        peer: PublicKey,
+    },
+    PeerState {
+        peer: PublicKey,
+        state: MediaState,
+    },
+    /// How a peer is reached: direct or through a relay, and round trip.
+    PeerLink {
+        peer: PublicKey,
+        relayed: bool,
+        rtt_ms: u32,
+    },
+    /// The encoder for a track should send a keyframe now.
+    KeyframeNeeded {
+        track: Track,
+    },
+    /// The encoder for a track should run at this bitrate. 0 means nobody
+    /// is watching: stop encoding.
+    Bitrate {
+        track: Track,
+        bps: u32,
+    },
+    /// Our call ended without us leaving (e.g. we left the server).
+    Ended {
+        server: ServerId,
+    },
+}
+
+/// A signed "I'm in (or out of) this server's call" announcement.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Presence {
+    server: ServerId,
+    peer: PublicKey,
+    in_call: bool,
+    name: String,
+    at_ms: u64,
+    signature: Signature,
+}
+
+impl Presence {
+    fn new(key: &SecretKey, server: ServerId, in_call: bool, name: &str) -> Self {
+        let mut p = Self {
+            server,
+            peer: key.public(),
+            in_call,
+            name: name.chars().take(beacon_core::MAX_NAME_CHARS).collect(),
+            at_ms: beacon_core::now_ms(),
+            signature: Signature::from_bytes(&[0; Signature::LENGTH]),
+        };
+        p.signature = key.sign(&p.signed_bytes());
+        p
+    }
+
+    fn signed_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(&(
+            "beacon-call-presence-v1",
+            &self.server,
+            self.peer.as_bytes(),
+            self.in_call,
+            &self.name,
+            self.at_ms,
+        ))
+        .expect("postcard encoding to a Vec cannot fail")
+    }
+
+    fn verify(&self) -> bool {
+        self.name.chars().count() <= beacon_core::MAX_NAME_CHARS
+            && self
+                .peer
+                .verify(&self.signed_bytes(), &self.signature)
+                .is_ok()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PresenceEntry {
+    name: String,
+    at_ms: u64,
+    seen: Instant,
+    since: Instant,
+}
+
+/// Messages on a call's control stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum Control {
+    Hello { server: ServerId, name: String },
+    State(MediaState),
+    Watch { track: Track, on: bool },
+    Keyframe { track: Track },
+}
+
+// ---- node API ----
+
+impl Node {
+    /// Joins `server`'s call, leaving any other call first. Received media
+    /// goes to `sink`.
+    pub async fn join_call(&self, server: ServerId, sink: Arc<dyn MediaSink>) -> Result<Call> {
+        if !self.servers()?.iter().any(|s| s.id == server) {
+            bail!("unknown server {server}");
+        }
+        self.leave_call();
+        let state = Arc::new(CallState {
+            server,
+            me: self.id(),
+            inner: Arc::downgrade(&self.inner),
+            sink,
+            links: Mutex::new(HashMap::new()),
+            dialing: Mutex::new(HashSet::new()),
+            local: Mutex::new(MediaState::default()),
+            tracks: Default::default(),
+            keyframe_asked: Default::default(),
+            tasks: Mutex::new(Vec::new()),
+            rt: self.inner.rt.clone(),
+        });
+        *self.inner.call.lock().unwrap() = Some(state.clone());
+        let tick = tokio::spawn(call_tick(Arc::downgrade(&state)));
+        state
+            .tasks
+            .lock()
+            .unwrap()
+            .push(AbortOnDropHandle::new(tick));
+
+        self.announce(server, true).await;
+        self.emit_presence(server);
+        // Dial whoever is already in, where it's our turn.
+        for peer in self.present_peers(server) {
+            if peer.id != state.me && state.me < peer.id {
+                spawn_dial(state.clone(), peer.id);
+            }
+        }
+        Ok(Call(state))
+    }
+
+    /// Leaves the current call, if any.
+    pub fn leave_call(&self) {
+        let Some(call) = self.inner.call.lock().unwrap().take() else {
+            return;
+        };
+        let server = call.server;
+        for link in call.links.lock().unwrap().values() {
+            link.shared.conn.close(CLOSE_BYE.into(), b"bye");
+        }
+        drop(call);
+        let node = self.clone();
+        self.inner.rt.spawn(async move {
+            node.announce(server, false).await;
+            node.emit_presence(server);
+        });
+    }
+
+    /// The call we are in, if any.
+    pub fn call(&self) -> Option<Call> {
+        self.inner.call.lock().unwrap().clone().map(Call)
+    }
+
+    /// Who is in `server`'s call, by announcement, us included.
+    pub fn call_presence(&self, server: ServerId) -> Vec<CallPeer> {
+        let mut peers = self.present_peers(server);
+        if self.call().is_some_and(|c| c.server() == server) {
+            peers.insert(
+                0,
+                CallPeer {
+                    id: self.id(),
+                    name: self.display_name().unwrap_or_default(),
+                },
+            );
+        }
+        peers
+    }
+
+    fn present_peers(&self, server: ServerId) -> Vec<CallPeer> {
+        let presence = self.inner.presence.lock().unwrap();
+        let Some(map) = presence.get(&server) else {
+            return vec![];
+        };
+        let mut peers: Vec<_> = map
+            .iter()
+            .map(|(id, e)| {
+                (
+                    e.since,
+                    CallPeer {
+                        id: *id,
+                        name: e.name.clone(),
+                    },
+                )
+            })
+            .collect();
+        peers.sort_by_key(|(since, _)| *since);
+        peers.into_iter().map(|(_, p)| p).collect()
+    }
+
+    fn emit_presence(&self, server: ServerId) {
+        let peers = self.call_presence(server);
+        let _ = self
+            .inner
+            .events
+            .send(Event::Call(CallEvent::Presence { server, peers }));
+    }
+
+    /// Broadcasts our presence in `server`'s call.
+    pub(crate) async fn announce(&self, server: ServerId, in_call: bool) {
+        let name = self.display_name().unwrap_or_default();
+        let presence = Presence::new(self.inner.endpoint.secret_key(), server, in_call, &name);
+        let sender = self
+            .inner
+            .topics
+            .lock()
+            .unwrap()
+            .get(&server)
+            .map(|t| t.sender.clone());
+        let Some(sender) = sender else { return };
+        let Ok(wire) = postcard::to_stdvec(&Wire::Presence(presence)) else {
+            return;
+        };
+        if let Err(err) = sender.broadcast(Bytes::from(wire)).await {
+            debug!(%server, "presence broadcast failed: {err}");
+        }
+    }
+
+    /// Re-announces after a new gossip neighbor appears, so it learns who is
+    /// in the call without waiting for the next repeat.
+    pub(crate) fn on_neighbor_up(&self, server: ServerId) {
+        if self.call().is_some_and(|c| c.server() == server) {
+            let node = self.clone();
+            self.inner
+                .rt
+                .spawn(async move { node.announce(server, true).await });
+        }
+    }
+
+    pub(crate) fn on_presence(&self, server: ServerId, p: Presence) {
+        if p.server != server || p.peer == self.id() || !p.verify() {
+            return;
+        }
+        let now_ms = beacon_core::now_ms();
+        if now_ms.abs_diff(p.at_ms) > PRESENCE_MAX_SKEW_MS {
+            return;
+        }
+        let changed = {
+            let mut presence = self.inner.presence.lock().unwrap();
+            let map = presence.entry(server).or_default();
+            match map.get_mut(&p.peer) {
+                Some(e) if e.at_ms >= p.at_ms => return,
+                Some(e) if p.in_call => {
+                    e.at_ms = p.at_ms;
+                    e.seen = Instant::now();
+                    let renamed = e.name != p.name;
+                    e.name = p.name.clone();
+                    renamed
+                }
+                Some(_) => {
+                    map.remove(&p.peer);
+                    true
+                }
+                None if p.in_call => {
+                    let now = Instant::now();
+                    map.insert(
+                        p.peer,
+                        PresenceEntry {
+                            name: p.name.clone(),
+                            at_ms: p.at_ms,
+                            seen: now,
+                            since: now,
+                        },
+                    );
+                    true
+                }
+                None => false,
+            }
+        };
+        if changed {
+            self.emit_presence(server);
+        }
+        if p.in_call
+            && let Some(call) = self.inner.call.lock().unwrap().clone()
+            && call.server == server
+            && call.me < p.peer
+            && !call.links.lock().unwrap().contains_key(&p.peer)
+        {
+            spawn_dial(call, p.peer);
+        }
+    }
+
+    /// Forgets announcements that weren't repeated in time.
+    pub(crate) fn expire_presence(&self) {
+        let mut changed = vec![];
+        {
+            let mut presence = self.inner.presence.lock().unwrap();
+            for (server, map) in presence.iter_mut() {
+                let before = map.len();
+                map.retain(|_, e| e.seen.elapsed() < PRESENCE_TTL);
+                if map.len() != before {
+                    changed.push(*server);
+                }
+            }
+            presence.retain(|_, m| !m.is_empty());
+        }
+        for server in changed {
+            self.emit_presence(server);
+        }
+    }
+}
+
+/// Periodic presence upkeep for every server, while the node runs.
+pub(crate) async fn presence_loop(inner: Weak<Inner>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut last_announce = Instant::now();
+    loop {
+        tick.tick().await;
+        let Some(inner) = inner.upgrade() else { return };
+        let node = inner.node();
+        node.expire_presence();
+        if last_announce.elapsed() >= PRESENCE_EVERY {
+            last_announce = Instant::now();
+            if let Some(call) = node.call() {
+                node.announce(call.server(), true).await;
+            }
+        }
+    }
+}
+
+// ---- the call ----
+
+/// A handle to the call we are in. Cheap to clone.
+#[derive(Clone)]
+pub struct Call(Arc<CallState>);
+
+impl fmt::Debug for Call {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Call")
+            .field("server", &self.0.server)
+            .finish()
+    }
+}
+
+#[derive(Default)]
+struct LocalTrack {
+    /// The most the encoder should use, set by the app.
+    max_bps: u32,
+    /// Last bitrate told to the encoder.
+    target: u32,
+    last_emit: Option<Instant>,
+}
+
+pub(crate) struct CallState {
+    server: ServerId,
+    me: PublicKey,
+    inner: Weak<Inner>,
+    sink: Arc<dyn MediaSink>,
+    links: Mutex<HashMap<PublicKey, PeerLink>>,
+    dialing: Mutex<HashSet<PublicKey>>,
+    local: Mutex<MediaState>,
+    tracks: [Mutex<LocalTrack>; 2],
+    keyframe_asked: [Mutex<Option<Instant>>; 2],
+    tasks: Mutex<Vec<AbortOnDropHandle<()>>>,
+    rt: tokio::runtime::Handle,
+}
+
+impl Call {
+    pub fn server(&self) -> ServerId {
+        self.0.server
+    }
+
+    /// Sends one encoded voice frame to everyone. Never blocks: if a link
+    /// is congested, QUIC drops the oldest queued datagram instead.
+    pub fn send_audio(&self, seq: u32, packet: &[u8]) {
+        let mut buf = Vec::with_capacity(5 + packet.len());
+        buf.push(DATAGRAM_AUDIO);
+        buf.extend_from_slice(&seq.to_le_bytes());
+        buf.extend_from_slice(packet);
+        let buf = Bytes::from(buf);
+        for link in self.0.links.lock().unwrap().values() {
+            let _ = link.shared.conn.send_datagram(buf.clone());
+        }
+    }
+
+    /// Sends one encoded video frame to every peer watching its track.
+    pub fn send_video(&self, frame: VideoFrame) {
+        let frame = Arc::new(frame);
+        let links: Vec<_> = self
+            .0
+            .links
+            .lock()
+            .unwrap()
+            .values()
+            .map(|l| l.shared.clone())
+            .collect();
+        for link in links {
+            self.0.offer(&link, &frame);
+        }
+    }
+
+    /// Updates our mic and video state and tells everyone.
+    pub fn set_state(&self, state: MediaState) {
+        let old = std::mem::replace(&mut *self.0.local.lock().unwrap(), state.clone());
+        for link in self.0.links.lock().unwrap().values() {
+            let _ = link.shared.control.send(Control::State(state.clone()));
+        }
+        for track in Track::ALL {
+            if old.track(track) != state.track(track) {
+                let mut t = self.0.tracks[track.idx()].lock().unwrap();
+                t.target = 0;
+                t.last_emit = None;
+            }
+        }
+        self.0.update_bitrates();
+    }
+
+    /// Sets the most bitrate the encoder of `track` may use.
+    pub fn set_max_bitrate(&self, track: Track, bps: u32) {
+        self.0.tracks[track.idx()].lock().unwrap().max_bps = bps.max(track.min_bps());
+        self.0.update_bitrates();
+    }
+
+    /// Starts or stops receiving a peer's track.
+    pub fn set_watch(&self, peer: PublicKey, track: Track, on: bool) {
+        if let Some(link) = self.0.links.lock().unwrap().get(&peer) {
+            let _ = link.shared.control.send(Control::Watch { track, on });
+            let mut rx = link.shared.rx[track.idx()].lock().unwrap();
+            rx.wanted = on;
+            rx.reset();
+        }
+    }
+
+    /// Asks a peer for a keyframe, e.g. after our decoder failed.
+    pub fn request_keyframe(&self, peer: PublicKey, track: Track) {
+        if let Some(link) = self.0.links.lock().unwrap().get(&peer) {
+            link.shared.rx[track.idx()].lock().unwrap().reset();
+            let _ = link.shared.control.send(Control::Keyframe { track });
+        }
+    }
+
+    /// Everyone we have a media connection to.
+    pub fn peers(&self) -> Vec<(CallPeer, MediaState, bool)> {
+        self.0
+            .links
+            .lock()
+            .unwrap()
+            .values()
+            .map(|l| {
+                let s = &l.shared;
+                (
+                    CallPeer {
+                        id: s.id,
+                        name: s.name.lock().unwrap().clone(),
+                    },
+                    s.remote.lock().unwrap().clone(),
+                    s.relayed.load(Ordering::Relaxed),
+                )
+            })
+            .collect()
+    }
+
+    /// Our own state.
+    pub fn state(&self) -> MediaState {
+        self.0.local.lock().unwrap().clone()
+    }
+}
+
+impl CallState {
+    fn emit(&self, event: CallEvent) {
+        if let Some(inner) = self.inner.upgrade() {
+            let _ = inner.events.send(Event::Call(event));
+        }
+    }
+
+    /// Asks our encoder for a keyframe, at most every [`KEYFRAME_MIN_GAP`].
+    fn request_keyframe(&self, track: Track) {
+        let mut asked = self.keyframe_asked[track.idx()].lock().unwrap();
+        if asked.is_some_and(|t| t.elapsed() < KEYFRAME_MIN_GAP) {
+            return;
+        }
+        *asked = Some(Instant::now());
+        drop(asked);
+        self.emit(CallEvent::KeyframeNeeded { track });
+    }
+
+    /// Picks each encoder's bitrate: what the slowest watcher can take.
+    fn update_bitrates(&self) {
+        let local = self.local.lock().unwrap().clone();
+        let links: Vec<_> = self
+            .links
+            .lock()
+            .unwrap()
+            .values()
+            .map(|l| l.shared.clone())
+            .collect();
+        for track in Track::ALL {
+            if local.track(track).is_none() {
+                continue;
+            }
+            let mut slowest: Option<f64> = None;
+            for link in &links {
+                if !link.watching[track.idx()].load(Ordering::Relaxed) {
+                    continue;
+                }
+                let mut est = link.tx[track.idx()].lock().unwrap().est_bps;
+                if link.relayed.load(Ordering::Relaxed) {
+                    est = est.min(track.relay_cap_bps());
+                }
+                slowest = Some(slowest.map_or(est, |s: f64| s.min(est)));
+            }
+            let mut t = self.tracks[track.idx()].lock().unwrap();
+            let max = if t.max_bps == 0 { 2_500_000 } else { t.max_bps };
+            let target = match slowest {
+                None => 0,
+                Some(est) => (est as u32).clamp(track.min_bps(), max.max(track.min_bps())),
+            };
+            let since = t.last_emit.map(|i| i.elapsed());
+            let emit = match (t.target, target) {
+                (a, b) if a == b => false,
+                (0, _) | (_, 0) => true,
+                (a, b) if b < a => {
+                    b < a * 9 / 10 && since.is_none_or(|s| s >= Duration::from_millis(250))
+                }
+                (a, b) => b > a * 23 / 20 && since.is_none_or(|s| s >= Duration::from_secs(1)),
+            };
+            if emit || t.last_emit.is_none() {
+                t.target = target;
+                t.last_emit = Some(Instant::now());
+                drop(t);
+                self.emit(CallEvent::Bitrate { track, bps: target });
+            }
+        }
+    }
+
+    /// Sends a frame to one peer, if it is watching and can take it.
+    fn offer(self: &Arc<Self>, link: &Arc<LinkShared>, frame: &Arc<VideoFrame>) {
+        let ti = frame.track.idx();
+        if !link.watching[ti].load(Ordering::Relaxed) {
+            return;
+        }
+        let (id, gen_rx) = {
+            let mut tx = link.tx[ti].lock().unwrap();
+            if tx.need_key {
+                if !frame.keyframe {
+                    drop(tx);
+                    self.request_keyframe(frame.track);
+                    return;
+                }
+                tx.need_key = false;
+            }
+            let backed_up = tx
+                .inflight
+                .first_key_value()
+                .is_some_and(|(_, sent)| sent.elapsed() > BACKLOG_AGE);
+            if backed_up && frame.layer > 0 && !frame.keyframe {
+                // Nothing depends on enhancement-layer frames: skip them.
+                return;
+            }
+            let id = tx.next_id;
+            tx.next_id = tx.next_id.wrapping_add(1);
+            tx.inflight.insert(id, Instant::now());
+            (id, tx.cancel.subscribe())
+        };
+        let deadline = frame_deadline(frame, link.tx[ti].lock().unwrap().est_bps);
+        let task = send_frame(
+            Arc::downgrade(self),
+            link.clone(),
+            frame.clone(),
+            id,
+            deadline,
+            gen_rx,
+        );
+        self.rt.spawn(task);
+    }
+
+    /// Adds a connected peer. `canonical` is whether the lower id dialed:
+    /// that connection wins when both sides dialed.
+    fn add_link(
+        self: &Arc<Self>,
+        peer: PublicKey,
+        name: String,
+        conn: Connection,
+        send: SendStream,
+        recv: RecvStream,
+        canonical: bool,
+    ) {
+        let mut links = self.links.lock().unwrap();
+        let mut rejoined = false;
+        if let Some(existing) = links.get(&peer) {
+            let alive = existing.shared.conn.close_reason().is_none();
+            if alive && !canonical {
+                conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
+                return;
+            }
+            existing
+                .shared
+                .conn
+                .close(CLOSE_DUPLICATE.into(), b"duplicate");
+            rejoined = true;
+        }
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let shared = Arc::new(LinkShared {
+            id: peer,
+            conn: conn.clone(),
+            name: Mutex::new(name.clone()),
+            control: control_tx,
+            remote: Mutex::new(MediaState::default()),
+            watching: Default::default(),
+            tx: Default::default(),
+            rx: Default::default(),
+            relayed: AtomicBool::new(true),
+            rtt_ms: AtomicU32::new(0),
+        });
+        let me = Arc::downgrade(self);
+        let tasks = vec![
+            AbortOnDropHandle::new(tokio::spawn(control_writer(send, control_rx))),
+            AbortOnDropHandle::new(tokio::spawn(control_reader(
+                me.clone(),
+                shared.clone(),
+                recv,
+            ))),
+            AbortOnDropHandle::new(tokio::spawn(datagram_reader(me.clone(), shared.clone()))),
+            AbortOnDropHandle::new(tokio::spawn(frame_acceptor(me.clone(), shared.clone()))),
+            AbortOnDropHandle::new(tokio::spawn(link_closed(me, shared.clone()))),
+        ];
+        let _ = shared
+            .control
+            .send(Control::State(self.local.lock().unwrap().clone()));
+        update_path(&shared);
+        let relayed = shared.relayed.load(Ordering::Relaxed);
+        let rtt_ms = shared.rtt_ms.load(Ordering::Relaxed);
+        links.insert(
+            peer,
+            PeerLink {
+                shared,
+                _tasks: tasks,
+            },
+        );
+        drop(links);
+        debug!(peer = %peer.fmt_short(), canonical, "call link up");
+        if !rejoined {
+            self.emit(CallEvent::PeerJoined { peer, name });
+        }
+        self.emit(CallEvent::PeerLink {
+            peer,
+            relayed,
+            rtt_ms,
+        });
+    }
+
+    fn remove_link(&self, peer: PublicKey, conn_id: usize) {
+        let removed = {
+            let mut links = self.links.lock().unwrap();
+            match links.get(&peer) {
+                Some(l) if l.shared.conn.stable_id() == conn_id => links.remove(&peer),
+                _ => None,
+            }
+        };
+        if removed.is_some() {
+            debug!(peer = %peer.fmt_short(), "call link down");
+            self.emit(CallEvent::PeerLeft { peer });
+            self.update_bitrates();
+        }
+    }
+}
+
+struct PeerLink {
+    shared: Arc<LinkShared>,
+    _tasks: Vec<AbortOnDropHandle<()>>,
+}
+
+struct LinkShared {
+    id: PublicKey,
+    conn: Connection,
+    name: Mutex<String>,
+    control: mpsc::UnboundedSender<Control>,
+    remote: Mutex<MediaState>,
+    /// Which of our tracks this peer wants.
+    watching: [AtomicBool; 2],
+    tx: [Mutex<TrackTx>; 2],
+    rx: [Mutex<TrackRx>; 2],
+    relayed: AtomicBool,
+    rtt_ms: AtomicU32,
+}
+
+/// Sending one of our tracks to one peer.
+struct TrackTx {
+    next_id: u32,
+    need_key: bool,
+    /// Frames sent and not yet acknowledged, by id.
+    inflight: BTreeMap<u32, Instant>,
+    /// What we think this link can carry for this track.
+    est_bps: f64,
+    min_ack: Option<Duration>,
+    min_ack_at: Instant,
+    last_decrease: Instant,
+    last_increase: Instant,
+    /// Bumped to cancel every frame in flight.
+    cancel: watch::Sender<u64>,
+}
+
+impl Default for TrackTx {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            next_id: 0,
+            need_key: true,
+            inflight: BTreeMap::new(),
+            est_bps: 0.0,
+            min_ack: None,
+            min_ack_at: now,
+            last_decrease: now,
+            last_increase: now,
+            cancel: watch::channel(0).0,
+        }
+    }
+}
+
+impl TrackTx {
+    /// A frame was acknowledged `took` after it was sent.
+    fn on_ack(&mut self, took: Duration, max: f64) {
+        let now = Instant::now();
+        // The fastest acknowledgement is the link with no queue. Let it
+        // drift up slowly, in case the route changed.
+        if self.min_ack.is_none_or(|m| took < m)
+            || self.min_ack_at.elapsed() > Duration::from_secs(20)
+        {
+            self.min_ack = Some(took);
+            self.min_ack_at = now;
+        }
+        let base = self.min_ack.unwrap_or(took);
+        let queue = took.saturating_sub(base);
+        if queue > QUEUE_DELAY.max(base / 2) {
+            if now.duration_since(self.last_decrease) > Duration::from_millis(300) {
+                self.est_bps *= 0.85;
+                self.last_decrease = now;
+            }
+        } else if queue < QUEUE_DELAY / 2
+            && now.duration_since(self.last_increase) > Duration::from_secs(1)
+            && now.duration_since(self.last_decrease) > Duration::from_secs(2)
+        {
+            self.est_bps = (self.est_bps * 1.08).min(max);
+            self.last_increase = now;
+        }
+    }
+
+    /// A frame missed its deadline.
+    fn on_loss(&mut self) {
+        let now = Instant::now();
+        if now.duration_since(self.last_decrease) > Duration::from_millis(200) {
+            self.est_bps *= 0.6;
+            self.last_decrease = now;
+        }
+        self.need_key = true;
+        self.inflight.clear();
+        self.cancel.send_modify(|g| *g += 1);
+    }
+}
+
+/// Receiving one track from one peer, in order.
+struct TrackRx {
+    wanted: bool,
+    next: Option<u32>,
+    held: BTreeMap<u32, VideoFrame>,
+    gap_since: Option<Instant>,
+    last_key_request: Option<Instant>,
+}
+
+impl Default for TrackRx {
+    fn default() -> Self {
+        Self {
+            wanted: true,
+            next: None,
+            held: BTreeMap::new(),
+            gap_since: None,
+            last_key_request: None,
+        }
+    }
+}
+
+impl TrackRx {
+    fn reset(&mut self) {
+        self.next = None;
+        self.held.clear();
+        self.gap_since = None;
+    }
+
+    /// Takes a received frame and returns those now ready to decode, in
+    /// order. Sets `want_key` if we need a keyframe to go on.
+    fn accept(&mut self, id: u32, frame: VideoFrame, want_key: &mut bool) -> Vec<VideoFrame> {
+        let mut out = vec![];
+        if !self.wanted {
+            return out;
+        }
+        match self.next {
+            None if !frame.keyframe => {
+                *want_key = true;
+                return out;
+            }
+            None => self.next = Some(id),
+            Some(next) if id < next && next - id < u32::MAX / 2 => return out,
+            Some(_) => {}
+        }
+        self.held.insert(id, frame);
+        self.drain(&mut out);
+        if self.held.is_empty() {
+            self.gap_since = None;
+            return out;
+        }
+        // A gap. A keyframe after it lets us skip ahead at once.
+        if let Some(&key) = self.held.iter().find(|(_, f)| f.keyframe).map(|(id, _)| id) {
+            self.held = self.held.split_off(&key);
+            self.next = Some(key);
+            self.drain(&mut out);
+            self.gap_since = (!self.held.is_empty()).then(Instant::now);
+            return out;
+        }
+        let since = *self.gap_since.get_or_insert_with(Instant::now);
+        if since.elapsed() > REORDER_WAIT {
+            // The missing frame isn't coming: wait for a keyframe.
+            self.reset();
+            *want_key = true;
+        }
+        out
+    }
+
+    fn drain(&mut self, out: &mut Vec<VideoFrame>) {
+        while let Some(next) = self.next {
+            let Some(f) = self.held.remove(&next) else {
+                break;
+            };
+            out.push(f);
+            self.next = Some(next.wrapping_add(1));
+        }
+    }
+
+    /// A frame was lost in transit.
+    fn lost(&mut self, want_key: &mut bool) {
+        self.reset();
+        *want_key = true;
+    }
+}
+
+// ---- tasks ----
+
+async fn call_tick(call: Weak<CallState>) {
+    let mut tick = tokio::time::interval(TICK);
+    loop {
+        tick.tick().await;
+        let Some(call) = call.upgrade() else { return };
+        let Some(inner) = call.inner.upgrade() else {
+            return;
+        };
+        let node = inner.node();
+        // Paths: relayed or direct, and round trip.
+        let links: Vec<_> = call
+            .links
+            .lock()
+            .unwrap()
+            .values()
+            .map(|l| l.shared.clone())
+            .collect();
+        for link in &links {
+            let was = (
+                link.relayed.load(Ordering::Relaxed),
+                link.rtt_ms.load(Ordering::Relaxed),
+            );
+            update_path(link);
+            let now = (
+                link.relayed.load(Ordering::Relaxed),
+                link.rtt_ms.load(Ordering::Relaxed),
+            );
+            if was.0 != now.0 || was.1.abs_diff(now.1) > (was.1 / 5).max(5) {
+                call.emit(CallEvent::PeerLink {
+                    peer: link.id,
+                    relayed: now.0,
+                    rtt_ms: now.1,
+                });
+            }
+        }
+        call.update_bitrates();
+        // Anyone announced in the call that we have no link to.
+        let present: Vec<_> = {
+            let presence = inner.presence.lock().unwrap();
+            presence
+                .get(&call.server)
+                .map(|m| m.iter().map(|(id, e)| (*id, e.since)).collect())
+                .unwrap_or_default()
+        };
+        for (peer, since) in present {
+            if call.links.lock().unwrap().contains_key(&peer) {
+                continue;
+            }
+            if call.me < peer || since.elapsed() > DIAL_FALLBACK_AFTER {
+                spawn_dial(call.clone(), peer);
+            }
+        }
+        drop(node);
+    }
+}
+
+fn update_path(link: &LinkShared) {
+    let paths = link.conn.paths();
+    let selected = paths.iter().find(|p| p.is_selected());
+    let (relayed, rtt) = match selected {
+        Some(p) => (p.is_relay(), p.rtt()),
+        None => (true, Duration::ZERO),
+    };
+    link.relayed.store(relayed, Ordering::Relaxed);
+    link.rtt_ms.store(rtt.as_millis() as u32, Ordering::Relaxed);
+}
+
+fn spawn_dial(call: Arc<CallState>, peer: PublicKey) {
+    if !call.dialing.lock().unwrap().insert(peer) {
+        return;
+    }
+    let weak = Arc::downgrade(&call);
+    let rt = call.rt.clone();
+    drop(call);
+    rt.spawn(async move {
+        let result = tokio::time::timeout(DIAL_TIMEOUT, dial(weak.clone(), peer)).await;
+        let Some(call) = weak.upgrade() else { return };
+        call.dialing.lock().unwrap().remove(&peer);
+        match result {
+            Ok(Ok((name, conn, send, recv))) => {
+                let canonical = call.me < peer;
+                call.add_link(peer, name, conn, send, recv, canonical);
+            }
+            Ok(Err(err)) => debug!(peer = %peer.fmt_short(), "call dial failed: {err:#}"),
+            Err(_) => debug!(peer = %peer.fmt_short(), "call dial timed out"),
+        }
+    });
+}
+
+async fn dial(
+    call: Weak<CallState>,
+    peer: PublicKey,
+) -> Result<(String, Connection, SendStream, RecvStream)> {
+    let (endpoint, server, name) = {
+        let call = call.upgrade().context("call ended")?;
+        let inner = call.inner.upgrade().context("node stopped")?;
+        let name = inner.node().display_name()?;
+        (inner.endpoint.clone(), call.server, name)
+    };
+    let conn = endpoint.connect(peer, CALL_ALPN).await?;
+    let (mut send, mut recv) = conn.open_bi().await?;
+    let _ = send.set_priority(i32::MAX);
+    write_control(&mut send, &Control::Hello { server, name }).await?;
+    match read_control(&mut recv).await? {
+        Control::Hello { server: s, name } if s == server => Ok((name, conn, send, recv)),
+        _ => bail!("unexpected hello"),
+    }
+}
+
+/// Accepts call connections from peers in our current call.
+#[derive(Debug, Clone)]
+pub(crate) struct CallHandler(pub(crate) Weak<Inner>);
+
+impl ProtocolHandler for CallHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let peer = conn.remote_id();
+        let (mut send, mut recv) = conn.accept_bi().await?;
+        let hello = tokio::time::timeout(Duration::from_secs(10), read_control(&mut recv))
+            .await
+            .map_err(AcceptError::from_err)?
+            .map_err(|e| AcceptError::from_err(std::io::Error::other(e)))?;
+        let Control::Hello { server, name } = hello else {
+            conn.close(CLOSE_REFUSED.into(), b"no hello");
+            return Ok(());
+        };
+        let Some(inner) = self.0.upgrade() else {
+            return Ok(());
+        };
+        let node = inner.node();
+        let call = inner.call.lock().unwrap().clone();
+        drop(inner);
+        let Some(call) = call.filter(|c| c.server == server) else {
+            conn.close(CLOSE_REFUSED.into(), b"not in that call");
+            return Ok(());
+        };
+        let canonical = peer < call.me;
+        if !canonical {
+            let has_link = call
+                .links
+                .lock()
+                .unwrap()
+                .get(&peer)
+                .is_some_and(|l| l.shared.conn.close_reason().is_none());
+            if has_link || call.dialing.lock().unwrap().contains(&peer) {
+                conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
+                return Ok(());
+            }
+        }
+        let my_name = node.display_name().unwrap_or_default();
+        let _ = send.set_priority(i32::MAX);
+        write_control(
+            &mut send,
+            &Control::Hello {
+                server,
+                name: my_name,
+            },
+        )
+        .await
+        .map_err(|e| AcceptError::from_err(std::io::Error::other(e)))?;
+        call.add_link(peer, name, conn.clone(), send, recv, canonical);
+        // Keep the handler alive as long as the connection, as the router
+        // expects.
+        conn.closed().await;
+        Ok(())
+    }
+}
+
+async fn write_control(send: &mut SendStream, msg: &Control) -> Result<()> {
+    let body = postcard::to_stdvec(msg)?;
+    let mut buf = Vec::with_capacity(4 + body.len());
+    buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&body);
+    send.write_all(&buf).await?;
+    Ok(())
+}
+
+async fn read_control(recv: &mut RecvStream) -> Result<Control> {
+    let mut len = [0u8; 4];
+    recv.read_exact(&mut len).await?;
+    let len = u32::from_le_bytes(len) as usize;
+    if len > MAX_CONTROL {
+        bail!("control message too large");
+    }
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body).await?;
+    Ok(postcard::from_bytes(&body)?)
+}
+
+async fn control_writer(mut send: SendStream, mut rx: mpsc::UnboundedReceiver<Control>) {
+    while let Some(msg) = rx.recv().await {
+        if write_control(&mut send, &msg).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn control_reader(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: RecvStream) {
+    loop {
+        let Ok(msg) = read_control(&mut recv).await else {
+            return;
+        };
+        let Some(call) = call.upgrade() else { return };
+        match msg {
+            Control::Hello { name, .. } => *link.name.lock().unwrap() = name,
+            Control::State(state) => {
+                let old = std::mem::replace(&mut *link.remote.lock().unwrap(), state.clone());
+                for track in Track::ALL {
+                    // A new or re-encoded track: watch it (unless the app
+                    // said not to) and start from a keyframe.
+                    if state.track(track).is_some() && old.track(track) != state.track(track) {
+                        let mut rx = link.rx[track.idx()].lock().unwrap();
+                        rx.reset();
+                        if rx.wanted {
+                            let _ = link.control.send(Control::Watch { track, on: true });
+                        }
+                    }
+                }
+                call.emit(CallEvent::PeerState {
+                    peer: link.id,
+                    state,
+                });
+            }
+            Control::Watch { track, on } => {
+                link.watching[track.idx()].store(on, Ordering::Relaxed);
+                {
+                    let mut tx = link.tx[track.idx()].lock().unwrap();
+                    tx.need_key = true;
+                    tx.inflight.clear();
+                    tx.cancel.send_modify(|g| *g += 1);
+                    if on && tx.est_bps == 0.0 {
+                        tx.est_bps = track.start_bps();
+                    }
+                }
+                if on {
+                    call.request_keyframe(track);
+                }
+                call.update_bitrates();
+            }
+            Control::Keyframe { track } => {
+                link.tx[track.idx()].lock().unwrap().need_key = true;
+                call.request_keyframe(track);
+            }
+        }
+    }
+}
+
+async fn datagram_reader(call: Weak<CallState>, link: Arc<LinkShared>) {
+    let sink = match call.upgrade() {
+        Some(c) => c.sink.clone(),
+        None => return,
+    };
+    drop(call);
+    while let Ok(d) = link.conn.read_datagram().await {
+        if d.len() > 5 && d[0] == DATAGRAM_AUDIO {
+            let seq = u32::from_le_bytes([d[1], d[2], d[3], d[4]]);
+            sink.audio(link.id, seq, &d[5..]);
+        }
+    }
+}
+
+async fn frame_acceptor(call: Weak<CallState>, link: Arc<LinkShared>) {
+    while let Ok(recv) = link.conn.accept_uni().await {
+        tokio::spawn(recv_frame(call.clone(), link.clone(), recv));
+    }
+}
+
+async fn recv_frame(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: RecvStream) {
+    let mut header = [0u8; FRAME_HEADER];
+    if recv.read_exact(&mut header).await.is_err() {
+        return;
+    }
+    let Some(track) = Track::from_u8(header[0]) else {
+        return;
+    };
+    let flags = header[1];
+    let layer = header[2];
+    let id = u32::from_le_bytes(header[3..7].try_into().unwrap());
+    let timestamp_us = u64::from_le_bytes(header[7..15].try_into().unwrap());
+    let data = recv.read_to_end(MAX_FRAME).await;
+    let Some(call) = call.upgrade() else { return };
+    let mut want_key = false;
+    let ready = {
+        let mut rx = link.rx[track.idx()].lock().unwrap();
+        match data {
+            Ok(data) => rx.accept(
+                id,
+                VideoFrame {
+                    track,
+                    keyframe: flags & 1 != 0,
+                    layer,
+                    timestamp_us,
+                    data: Bytes::from(data),
+                },
+                &mut want_key,
+            ),
+            Err(_) => {
+                // The sender gave up on this frame (deadline): the next one
+                // it sends will be a keyframe, so just wait for it.
+                rx.lost(&mut false);
+                vec![]
+            }
+        }
+    };
+    for frame in ready {
+        call.sink.video(link.id, frame);
+    }
+    if want_key {
+        let mut rx = link.rx[track.idx()].lock().unwrap();
+        let due = rx
+            .last_key_request
+            .is_none_or(|t| t.elapsed() > Duration::from_millis(300));
+        if due {
+            rx.last_key_request = Some(Instant::now());
+            let _ = link.control.send(Control::Keyframe { track });
+        }
+    }
+}
+
+/// How long a frame may take to be acknowledged. A keyframe is several
+/// times larger than other frames; on a slow link give it the time it needs
+/// to get through (twice its transfer time at the estimated rate), or it
+/// would miss its deadline over and over and the picture never start.
+fn frame_deadline(frame: &VideoFrame, est_bps: f64) -> Duration {
+    if !frame.keyframe {
+        return DELTA_DEADLINE;
+    }
+    let transfer = if est_bps > 0.0 {
+        Duration::from_secs_f64(frame.data.len() as f64 * 8.0 / est_bps)
+    } else {
+        Duration::ZERO
+    };
+    (transfer * 2 + Duration::from_millis(200)).clamp(KEY_DEADLINE, Duration::from_secs(3))
+}
+
+async fn send_frame(
+    call: Weak<CallState>,
+    link: Arc<LinkShared>,
+    frame: Arc<VideoFrame>,
+    id: u32,
+    deadline: Duration,
+    mut cancel: watch::Receiver<u64>,
+) {
+    let track = frame.track;
+    let start = Instant::now();
+    let deadline = start + deadline;
+    let generation = *cancel.borrow_and_update();
+
+    let mut header = [0u8; FRAME_HEADER];
+    header[0] = track as u8;
+    header[1] = frame.keyframe as u8;
+    header[2] = frame.layer;
+    header[3..7].copy_from_slice(&id.to_le_bytes());
+    header[7..15].copy_from_slice(&frame.timestamp_us.to_le_bytes());
+
+    enum Outcome {
+        Acked,
+        Failed,
+        Late,
+        Cancelled,
+    }
+    let opened = tokio::time::timeout_at(deadline.into(), link.conn.open_uni()).await;
+    let outcome = match opened {
+        Ok(Ok(mut send)) => {
+            // Older frames first; screen ahead of camera.
+            let _ = send.set_priority(track.priority_base() - (id % (1 << 20)) as i32);
+            let outcome = {
+                let work = async {
+                    send.write_all(&header).await?;
+                    send.write_chunk(frame.data.clone()).await?;
+                    send.finish()?;
+                    match send.stopped().await? {
+                        None => anyhow::Ok(()),
+                        Some(code) => bail!("stopped by peer: {code}"),
+                    }
+                };
+                tokio::select! {
+                    r = work => if r.is_ok() { Outcome::Acked } else { Outcome::Failed },
+                    _ = tokio::time::sleep_until(deadline.into()) => Outcome::Late,
+                    _ = cancel.wait_for(|g| *g != generation) => Outcome::Cancelled,
+                }
+            };
+            if matches!(outcome, Outcome::Late | Outcome::Cancelled) {
+                let _ = send.reset(VarInt::from_u32(0));
+            }
+            outcome
+        }
+        Ok(Err(_)) => Outcome::Failed,
+        Err(_) => Outcome::Late,
+    };
+    let Some(call) = call.upgrade() else { return };
+    let max = {
+        let t = call.tracks[track.idx()].lock().unwrap();
+        if t.max_bps == 0 {
+            2_500_000.0
+        } else {
+            t.max_bps as f64
+        }
+    };
+    let mut tx = link.tx[track.idx()].lock().unwrap();
+    match outcome {
+        Outcome::Acked => {
+            tx.inflight.remove(&id);
+            tx.on_ack(start.elapsed(), max);
+        }
+        Outcome::Late => {
+            debug!(peer = %link.id.fmt_short(), ?track, id, "frame missed its deadline");
+            tx.on_loss();
+            drop(tx);
+            call.request_keyframe(track);
+        }
+        Outcome::Failed | Outcome::Cancelled => {
+            tx.inflight.remove(&id);
+        }
+    }
+}
+
+async fn link_closed(call: Weak<CallState>, link: Arc<LinkShared>) {
+    let id = link.conn.stable_id();
+    link.conn.closed().await;
+    if let Some(call) = call.upgrade() {
+        call.remove_link(link.id, id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(key: bool) -> VideoFrame {
+        VideoFrame {
+            track: Track::Camera,
+            keyframe: key,
+            layer: 0,
+            timestamp_us: 0,
+            data: Bytes::new(),
+        }
+    }
+
+    #[test]
+    fn reorder_waits_for_keyframe_then_orders() {
+        let mut rx = TrackRx::default();
+        let mut want = false;
+        assert!(rx.accept(5, frame(false), &mut want).is_empty());
+        assert!(want, "a delta first needs a keyframe");
+        want = false;
+        assert_eq!(rx.accept(6, frame(true), &mut want).len(), 1);
+        // 8 before 7: held, then both.
+        assert!(rx.accept(8, frame(false), &mut want).is_empty());
+        assert_eq!(rx.accept(7, frame(false), &mut want).len(), 2);
+        // Late duplicate is dropped.
+        assert!(rx.accept(7, frame(false), &mut want).is_empty());
+        assert!(!want);
+    }
+
+    #[test]
+    fn reorder_skips_ahead_to_keyframe() {
+        let mut rx = TrackRx::default();
+        let mut want = false;
+        rx.accept(0, frame(true), &mut want);
+        // 1 and 2 lost, 3 is a keyframe: play it at once.
+        assert!(rx.accept(4, frame(false), &mut want).is_empty());
+        let out = rx.accept(3, frame(true), &mut want);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].keyframe);
+        assert!(!want);
+    }
+
+    #[test]
+    fn presence_signature() {
+        let key = SecretKey::generate();
+        let p = Presence::new(&key, ServerId::random(), true, "tyler");
+        assert!(p.verify());
+        let mut bad = p.clone();
+        bad.in_call = false;
+        assert!(!bad.verify());
+    }
+
+    #[test]
+    fn estimate_backs_off_on_queue_and_loss() {
+        let mut tx = TrackTx {
+            est_bps: 1_000_000.0,
+            ..Default::default()
+        };
+        tx.last_decrease -= Duration::from_secs(5);
+        tx.on_ack(Duration::from_millis(20), 4e6);
+        tx.on_ack(Duration::from_millis(200), 4e6);
+        assert!(tx.est_bps < 1_000_000.0);
+        let before = tx.est_bps;
+        tx.last_decrease -= Duration::from_secs(5);
+        tx.on_loss();
+        assert!(tx.est_bps < before * 0.7);
+        assert!(tx.need_key);
+    }
+}

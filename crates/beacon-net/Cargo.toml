@@ -13,6 +13,8 @@ data-encoding = "2"
 iroh = "1.7"
 iroh-gossip = "0.103"
 n0-future = "0.3"
+# For the BBR congestion controller iroh's QUIC stack ships with.
+noq-proto = "1.7"
 postcard = { version = "1", features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
