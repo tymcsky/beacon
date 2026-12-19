@@ -70,6 +70,75 @@ pub struct AudioEngine {
     has_input: bool,
 }
 
+/// Which devices to use, by the ids [`list_devices`] returns. `None` (or an
+/// id no longer present, e.g. an unplugged headset) means the system default.
+#[derive(Debug, Clone, Default)]
+pub struct DeviceChoice {
+    pub input: Option<String>,
+    pub output: Option<String>,
+}
+
+/// An audio device, for a settings menu.
+#[derive(Debug, Clone)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Microphones and speakers present now.
+pub fn list_devices() -> Result<(Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>)> {
+    let host = cpal::default_host();
+    let default_in = host.default_input_device().and_then(|d| d.id().ok());
+    let default_out = host.default_output_device().and_then(|d| d.id().ok());
+    let collect = |devices: Vec<Device>, default: &Option<cpal::DeviceId>| {
+        devices
+            .into_iter()
+            .filter_map(|d| {
+                let id = d.id().ok()?;
+                Some(AudioDeviceInfo {
+                    is_default: default.as_ref() == Some(&id),
+                    id: id.to_string(),
+                    name: name(&d),
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let inputs = host
+        .input_devices()
+        .map(|d| d.collect())
+        .unwrap_or_default();
+    let outputs = host
+        .output_devices()
+        .map(|d| d.collect())
+        .unwrap_or_default();
+    Ok((collect(inputs, &default_in), collect(outputs, &default_out)))
+}
+
+/// The chosen device, or the default when it's unset or gone.
+fn pick_device(host: &cpal::Host, wanted: Option<&str>, input: bool) -> Option<Device> {
+    if let Some(wanted) = wanted {
+        let devices = if input {
+            host.input_devices().map(|d| d.collect::<Vec<_>>())
+        } else {
+            host.output_devices().map(|d| d.collect::<Vec<_>>())
+        };
+        let found = devices
+            .unwrap_or_default()
+            .into_iter()
+            .find(|d| d.id().is_ok_and(|id| id.to_string() == wanted));
+        match found {
+            Some(d) => return Some(d),
+            None => warn!(wanted, "audio device not found, using the default"),
+        }
+    }
+    if input {
+        host.default_input_device()
+    } else {
+        host.default_output_device()
+    }
+}
+
 /// What the engine could open.
 #[derive(Debug, Clone)]
 pub struct AudioDevices {
@@ -82,6 +151,11 @@ impl AudioEngine {
     /// encoded frame with its frame counter. Fails only if neither device
     /// can be opened; with just one, the call is listen-only or send-only.
     pub fn start(on_packet: PacketSink) -> Result<(Self, AudioDevices)> {
+        Self::start_with(DeviceChoice::default(), on_packet)
+    }
+
+    /// Like [`AudioEngine::start`], with the given devices.
+    pub fn start_with(choice: DeviceChoice, on_packet: PacketSink) -> Result<(Self, AudioDevices)> {
         let shared = Arc::new(Shared {
             mixer: Mutex::new(Mixer::default()),
             muted: AtomicBool::new(false),
@@ -96,14 +170,12 @@ impl AudioEngine {
             .name("beacon-audio".into())
             .spawn(move || {
                 let host = cpal::default_host();
-                let input = host
-                    .default_input_device()
+                let input = pick_device(&host, choice.input.as_deref(), true)
                     .ok_or_else(|| anyhow!("no microphone found"))
                     .and_then(|d| {
                         open_input(&d, thread_shared.clone(), on_packet).map(|s| (s, name(&d)))
                     });
-                let output = host
-                    .default_output_device()
+                let output = pick_device(&host, choice.output.as_deref(), false)
                     .ok_or_else(|| anyhow!("no speakers found"))
                     .and_then(|d| open_output(&d, thread_shared.clone()).map(|s| (s, name(&d))));
                 let devices = match (&input, &output) {
@@ -333,6 +405,15 @@ impl Capture {
     }
 }
 
+fn random_seq() -> u32 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() ^ (d.as_secs() as u32).rotate_left(16))
+        .unwrap_or(0);
+    // Lower half, so the counter won't wrap during a call.
+    nanos & 0x7fff_ffff
+}
+
 fn rms(frame: &[i16]) -> f32 {
     let sum: f64 = frame.iter().map(|&s| (s as f64) * (s as f64)).sum();
     (sum / frame.len() as f64).sqrt() as f32
@@ -355,7 +436,9 @@ fn open_input(device: &Device, shared: Arc<Shared>, on_packet: PacketSink) -> Re
         frame_vad: 0.0,
         encoder: Encoder::new(VOICE_BITRATE, EXPECTED_LOSS)?,
         packet: [0; MAX_PACKET],
-        seq: 0,
+        // A fresh random start, so a restarted engine (new device) never
+        // looks like late packets to the listeners' jitter buffers.
+        seq: random_seq(),
         last_voice: None,
         on_packet,
         mono: Vec::new(),

@@ -89,14 +89,25 @@ const CallUI = (() => {
     return [Math.max(2, Math.round((w * scale) / 2) * 2), Math.max(2, Math.round((h * scale) / 2) * 2)];
   }
 
+  async function openCamera() {
+    const video = { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 30, max: 30 } };
+    const id = localStorage.getItem("beacon.camera");
+    if (id) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({ audio: false, video: { ...video, deviceId: { exact: id } } });
+      } catch (e) {
+        if (e?.name === "NotAllowedError") throw e;
+        // The chosen camera is gone: use the default.
+      }
+    }
+    return navigator.mediaDevices.getUserMedia({ audio: false, video });
+  }
+
   async function startTrack(kind) {
     if (!videoSupported) throw new Error("Video isn't supported in this webview.");
     const camera = kind === "camera";
     const stream = camera
-      ? await navigator.mediaDevices.getUserMedia({
-          audio: false,
-          video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 30, max: 30 } },
-        })
+      ? await openCamera()
       : await navigator.mediaDevices.getDisplayMedia({
           audio: false,
           video: { frameRate: { ideal: 60, max: 60 }, width: { max: 1920 }, height: { max: 1080 } },
@@ -348,7 +359,7 @@ const CallUI = (() => {
     el.className = "tile" + (screen ? " screen" : " cam") + (mine ? " mine" : "");
     el.dataset.key = key;
     el.style.setProperty("--hue", hue(id));
-    el.append(newAvatar(id, name));
+    el.append(newAvatar(id, mine ? state.me?.name ?? name : name));
     if (mine) {
       const v = document.createElement("video");
       v.muted = true;
@@ -370,6 +381,27 @@ const CallUI = (() => {
     full.append(icon("expand"));
     full.addEventListener("click", () => toggleFullscreen(el));
     actions.append(full);
+    if (!screen && !mine) {
+      // How loud this person is, for us only.
+      const wrap = document.createElement("span");
+      wrap.className = "vol-wrap";
+      const vol = document.createElement("input");
+      vol.type = "range";
+      vol.className = "vol";
+      vol.min = "0";
+      vol.max = "200";
+      vol.step = "5";
+      vol.title = "Volume (only for you)";
+      vol.setAttribute("aria-label", `Volume of ${name} (only for you)`);
+      vol.value = String(Math.round(peerVolume(id).volume * 100));
+      vol.addEventListener("input", () => setPeerVolume(id, { volume: Number(vol.value) / 100, muted: false }));
+      wrap.append(vol);
+      const mute = document.createElement("button");
+      mute.className = "local-mute";
+      mute.append(icon("volume"));
+      mute.addEventListener("click", () => setPeerVolume(id, { muted: !peerVolume(id).muted }));
+      actions.append(wrap, mute);
+    }
     if (screen && !mine) {
       const stop = document.createElement("button");
       stop.title = "Stop watching";
@@ -398,10 +430,41 @@ const CallUI = (() => {
     render();
   }
 
-  function fillLabel(el, { name, muted, relayed, rtt }) {
+  // ---- per-person volume, only for us ----
+
+  const volKey = (id) => `beacon.vol.${id}`;
+
+  function peerVolume(id) {
+    try {
+      const v = JSON.parse(localStorage.getItem(volKey(id)));
+      if (v && typeof v.volume === "number") return { volume: v.volume, muted: !!v.muted };
+    } catch {
+      // unset or damaged: defaults
+    }
+    return { volume: 1, muted: false };
+  }
+
+  function applyPeerVolume(id) {
+    const v = peerVolume(id);
+    call("set_peer_volume", { peerId: id, volume: v.muted ? 0 : v.volume }).catch(() => {});
+  }
+
+  function setPeerVolume(id, change) {
+    const v = { ...peerVolume(id), ...change };
+    if (v.volume === 1 && !v.muted) localStorage.removeItem(volKey(id));
+    else localStorage.setItem(volKey(id), JSON.stringify(v));
+    applyPeerVolume(id);
+    render();
+  }
+
+  function fillLabel(el, { name, muted, localMuted, relayed, rtt }) {
     const label = el.querySelector(".tile-label");
     label.replaceChildren();
     if (muted) label.append(icon("mic-off", "muted"));
+    if (localMuted) {
+      const i = icon("volume-off", "local-muted");
+      label.append(i);
+    }
     label.append(name);
     if (relayed) {
       const r = document.createElement("span");
@@ -461,8 +524,18 @@ const CallUI = (() => {
         const on = !!p.state[track] && !p.unwatched.has(track);
         if (!on) el.classList.remove("has-video");
         el.classList.toggle("speaking", !w.screen && st.speaking.peers.has(w.id));
+        const vol = peerVolume(w.id);
+        const mute = el.querySelector(".local-mute");
+        if (mute) {
+          mute.classList.toggle("on", vol.muted);
+          setIcon(mute, vol.muted ? "volume-off" : "volume");
+          mute.title = vol.muted ? `Unmute ${p.name} for you` : `Mute ${p.name} for you (others still hear them)`;
+          mute.setAttribute("aria-label", mute.title);
+          mute.setAttribute("aria-pressed", String(vol.muted));
+        }
         fillLabel(el, {
           name: w.name,
+          localMuted: !w.screen && vol.muted,
           muted: !w.screen && (p.state.muted || p.state.deafened),
           relayed: p.relayed,
           rtt: p.rtt,
@@ -587,8 +660,6 @@ const CallUI = (() => {
       }
       enterCall(info);
       if (info.audio_error) showError(`Joined without audio: ${info.audio_error}`);
-      const ns = localStorage.getItem("beacon.ns") !== "0";
-      if (!ns) call("set_noise_suppression", { on: false }).catch(() => {});
     } finally {
       st.joining = false;
       render();
@@ -599,6 +670,7 @@ const CallUI = (() => {
     st.server = info.server_id;
     st.local = info.state;
     for (const p of info.peers) {
+      applyPeerVolume(p.id);
       const known = st.peers.get(p.id);
       st.peers.set(p.id, {
         name: p.name,
@@ -657,14 +729,90 @@ const CallUI = (() => {
       if (name === "cam") await toggleTrack("camera");
       if (name === "screen") await toggleTrack("screen");
       if (name === "leave") await leave();
+      if (name === "settings") $("me").click();
     }),
   );
+
+  // ---- settings: devices ----
+
+  function fillSelect(select, devices, chosen, defaultLabel) {
+    select.replaceChildren();
+    const def = document.createElement("option");
+    def.value = "";
+    def.textContent = defaultLabel;
+    select.append(def);
+    for (const d of devices) {
+      const o = document.createElement("option");
+      o.value = d.id;
+      o.textContent = d.name;
+      select.append(o);
+    }
+    select.value = devices.some((d) => d.id === chosen) ? chosen : "";
+  }
+
+  async function loadDeviceSettings() {
+    try {
+      const a = await invoke("audio_devices");
+      const named = (list) => {
+        const def = list.find((d) => d.is_default);
+        return def ? `System default (${def.name})` : "System default";
+      };
+      fillSelect($("mic-select"), a.inputs, a.input, named(a.inputs));
+      fillSelect($("speaker-select"), a.outputs, a.output, named(a.outputs));
+    } catch (e) {
+      fillSelect($("mic-select"), [], "", "System default");
+      fillSelect($("speaker-select"), [], "", "System default");
+    }
+    let cams = [];
+    try {
+      cams = (await navigator.mediaDevices.enumerateDevices())
+        .filter((d) => d.kind === "videoinput" && d.deviceId)
+        .map((d, i) => ({ id: d.deviceId, name: d.label || `Camera ${i + 1}` }));
+    } catch {
+      // no camera access
+    }
+    fillSelect($("camera-select"), cams, localStorage.getItem("beacon.camera") ?? "", "System default");
+  }
+
+  async function applyAudioDevices() {
+    const input = localStorage.getItem("beacon.mic") || null;
+    const output = localStorage.getItem("beacon.speaker") || null;
+    const status = await call("set_audio_devices", { input, output });
+    if (status?.audio_error) showError(`Audio problem: ${status.audio_error}`);
+  }
+
+  for (const [id, key] of [
+    ["mic-select", "beacon.mic"],
+    ["speaker-select", "beacon.speaker"],
+  ]) {
+    $(id).addEventListener(
+      "change",
+      safe(async () => {
+        if ($(id).value) localStorage.setItem(key, $(id).value);
+        else localStorage.removeItem(key);
+        await applyAudioDevices();
+      }),
+    );
+  }
+  $("camera-select").addEventListener(
+    "change",
+    safe(async () => {
+      const v = $("camera-select").value;
+      if (v) localStorage.setItem("beacon.camera", v);
+      else localStorage.removeItem("beacon.camera");
+      if (local.camera) {
+        await stopTrack("camera");
+        await toggleTrack("camera");
+      }
+    }),
+  );
+  $("me").addEventListener("click", () => loadDeviceSettings());
 
   const nsInput = $("ns-input");
   nsInput.checked = localStorage.getItem("beacon.ns") !== "0";
   nsInput.addEventListener("change", () => {
     localStorage.setItem("beacon.ns", nsInput.checked ? "1" : "0");
-    if (st.server) call("set_noise_suppression", { on: nsInput.checked }).catch(() => {});
+    call("set_noise_suppression", { on: nsInput.checked }).catch(() => {});
   });
 
   // ---- events from Rust ----
@@ -677,6 +825,7 @@ const CallUI = (() => {
   });
   listen("call:peer-joined", ({ payload }) => {
     if (!st.server) return;
+    applyPeerVolume(payload.peer_id);
     if (!st.peers.has(payload.peer_id)) {
       st.peers.set(payload.peer_id, {
         name: payload.name,
@@ -735,6 +884,9 @@ const CallUI = (() => {
   invoke("call_media", { channel: media });
 
   (async () => {
+    // Saved device choices and noise suppression, before any call starts.
+    await applyAudioDevices().catch(() => {});
+    if (!nsInput.checked) await call("set_noise_suppression", { on: false }).catch(() => {});
     // After a reload while in a call, pick it up again. Our encoders are
     // gone, so turn our video off.
     const info = await invoke("current_call").catch(() => null);
