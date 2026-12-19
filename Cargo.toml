@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/beacon-core",
+    "crates/beacon-net",
+    "crates/beacon-media",
+    "crates/beacon-store",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/OWNER/beacon"
+
+[workspace.dependencies]
+beacon-core = { path = "crates/beacon-core" }
