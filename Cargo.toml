@@ -5,6 +5,7 @@ members = [
     "crates/beacon-net",
     "crates/beacon-media",
     "crates/beacon-store",
+    "apps/desktop/src-tauri",
 ]
 
 [workspace.package]
