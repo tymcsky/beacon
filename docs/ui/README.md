@@ -39,7 +39,7 @@ All colors, radii and sizes are CSS variables at the top of `styles.css`.
 Reuse them instead of adding one-off values.
 
 - Surfaces `--bg-0` (darkest) to `--bg-4`; text `--text`, `--text-2`, `--text-3`.
-- One accent, orange (`--accent`, `--accent-grad`), for primary actions,
+- One accent, a muted copper orange (`--accent`, `--accent-grad`), for primary actions,
   your own name, unread and focus. Green is only for presence and speaking;
   red only for leaving and errors.
 - Avatars are initials on a gradient whose hue comes from the id, so a
@@ -51,3 +51,9 @@ Reuse them instead of adding one-off values.
   icon-only actions (give it a `title` and `aria-label`).
 - Icons are inline SVG symbols in `index.html`: `<svg class="icon"><use href="#i-name"/></svg>`.
 - Errors show as a toast at the bottom (`#error`).
+
+## Tone
+
+Keep it calm and grown-up: muted colors, flat fills, no glows or neon
+shadows, bold weights only for names and titles. The logo is the
+concentric-rings beacon in the accent color.
