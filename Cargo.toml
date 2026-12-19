@@ -16,3 +16,5 @@ repository = "https://github.com/tymcsky/beacon"
 
 [workspace.dependencies]
 beacon-core = { path = "crates/beacon-core" }
+beacon-net = { path = "crates/beacon-net" }
+beacon-store = { path = "crates/beacon-store" }

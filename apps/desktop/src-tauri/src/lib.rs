@@ -1,14 +1,232 @@
 //! Beacon desktop app: Tauri v2 shell around the Beacon core crates.
+//!
+//! The UI talks to a [`beacon_net::Node`] through the commands below, and
+//! hears about new messages and peers through the `chat:message` and
+//! `chat:peers` events.
+
+use beacon_core::{ChatMessage, Server, ServerId};
+use beacon_net::{DEFAULT_HISTORY, Event, NetMode, Node};
+use serde::Serialize;
+use tauri::{Emitter, Manager, State};
+
+type CmdResult<T> = Result<T, String>;
+
+fn err(e: impl std::fmt::Display) -> String {
+    format!("{e:#}")
+}
+
+fn server_id(id: &str) -> CmdResult<ServerId> {
+    id.parse().map_err(err)
+}
+
+#[derive(Serialize, Clone)]
+struct Me {
+    id: String,
+    name: String,
+}
+
+#[derive(Serialize, Clone)]
+struct ServerDto {
+    id: String,
+    name: String,
+    online: usize,
+}
+
+impl ServerDto {
+    fn new(node: &Node, s: Server) -> Self {
+        Self {
+            id: s.id.to_string(),
+            online: node.online_peers(s.id),
+            name: s.name,
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+struct MessageDto {
+    id: String,
+    server_id: String,
+    author_id: String,
+    author_name: String,
+    body: String,
+    sent_at_ms: u64,
+    mine: bool,
+}
+
+impl MessageDto {
+    fn new(node: &Node, m: ChatMessage) -> Self {
+        Self {
+            id: m.id.to_string(),
+            server_id: m.server.to_string(),
+            author_id: m.author.to_string(),
+            mine: m.author == node.id(),
+            author_name: m.author_name,
+            body: m.body,
+            sent_at_ms: m.sent_at_ms,
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+struct PeersDto {
+    server_id: String,
+    online: usize,
+}
 
 #[tauri::command]
 fn app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+#[tauri::command]
+fn whoami(node: State<'_, Node>) -> CmdResult<Me> {
+    Ok(Me {
+        id: node.id().to_string(),
+        name: node.display_name().map_err(err)?,
+    })
+}
+
+#[tauri::command]
+fn set_name(node: State<'_, Node>, name: String) -> CmdResult<()> {
+    node.set_display_name(&name).map_err(err)
+}
+
+#[tauri::command]
+fn list_servers(node: State<'_, Node>) -> CmdResult<Vec<ServerDto>> {
+    let servers = node.servers().map_err(err)?;
+    Ok(servers
+        .into_iter()
+        .map(|s| ServerDto::new(&node, s))
+        .collect())
+}
+
+#[tauri::command]
+async fn create_server(node: State<'_, Node>, name: String) -> CmdResult<ServerDto> {
+    let server = node.create_server(&name).await.map_err(err)?;
+    Ok(ServerDto::new(&node, server))
+}
+
+#[tauri::command]
+async fn join_server(node: State<'_, Node>, ticket: String) -> CmdResult<ServerDto> {
+    let server = node.join(&ticket).await.map_err(err)?;
+    Ok(ServerDto::new(&node, server))
+}
+
+#[tauri::command]
+async fn invite(node: State<'_, Node>, server_id: String) -> CmdResult<String> {
+    // Wait for a home relay so friends outside our network can reach us.
+    node.online().await;
+    let ticket = node.ticket(self::server_id(&server_id)?).map_err(err)?;
+    Ok(ticket.to_string())
+}
+
+#[tauri::command]
+fn leave_server(node: State<'_, Node>, server_id: String) -> CmdResult<()> {
+    node.leave(self::server_id(&server_id)?).map_err(err)
+}
+
+#[tauri::command]
+fn messages(node: State<'_, Node>, server_id: String) -> CmdResult<Vec<MessageDto>> {
+    let msgs = node
+        .messages(self::server_id(&server_id)?, DEFAULT_HISTORY)
+        .map_err(err)?;
+    Ok(msgs
+        .into_iter()
+        .map(|m| MessageDto::new(&node, m))
+        .collect())
+}
+
+#[tauri::command]
+async fn send_message(
+    node: State<'_, Node>,
+    server_id: String,
+    body: String,
+) -> CmdResult<MessageDto> {
+    let msg = node
+        .send(self::server_id(&server_id)?, &body)
+        .await
+        .map_err(err)?;
+    Ok(MessageDto::new(&node, msg))
+}
+
+/// Forwards node events to the UI.
+fn forward_events(app: tauri::AppHandle, node: Node) {
+    let mut rx = node.subscribe();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let event = match rx.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!("UI missed {n} events, asking it to reload");
+                    let _ = app.emit("chat:reload", ());
+                    continue;
+                }
+                Err(_) => return,
+            };
+            let sent = match event {
+                Event::Message(m) => app.emit("chat:message", MessageDto::new(&node, m)),
+                Event::Peers { server, online } => app.emit(
+                    "chat:peers",
+                    PeersDto {
+                        server_id: server.to_string(),
+                        online,
+                    },
+                ),
+            };
+            if let Err(e) = sent {
+                tracing::warn!("could not emit event: {e}");
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn,beacon=info".into()),
+        )
+        .init();
+
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![app_version])
-        .run(tauri::generate_context!())
-        .expect("error while running Beacon");
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            // BEACON_DB lets you run two copies side by side for testing.
+            let db = std::env::var_os("BEACON_DB")
+                .map(Into::into)
+                .unwrap_or_else(|| dir.join("beacon.db"));
+            let mode = if std::env::var_os("BEACON_LOCAL_ONLY").is_some() {
+                NetMode::LocalOnly
+            } else {
+                NetMode::Internet
+            };
+            let node = tauri::async_runtime::block_on(Node::spawn(db, mode))?;
+            forward_events(app.handle().clone(), node.clone());
+            app.manage(node);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            app_version,
+            whoami,
+            set_name,
+            list_servers,
+            create_server,
+            join_server,
+            invite,
+            leave_server,
+            messages,
+            send_message,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Beacon")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                let node = app.state::<Node>().inner().clone();
+                tauri::async_runtime::block_on(async move {
+                    let _ = node.shutdown().await;
+                });
+            }
+        });
 }

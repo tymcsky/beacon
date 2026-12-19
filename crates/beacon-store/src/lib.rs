@@ -1,2 +1,583 @@
-//! Local storage and sync: CRDT-backed chat history (automerge or loro)
-//! persisted with rusqlite so offline peers catch up on reconnect.
+//! Local storage and sync: CRDT-backed chat history (loro) persisted with
+//! rusqlite so offline peers catch up on reconnect.
+//!
+//! Each server's text feed is one [`loro::LoroDoc`] holding a map from
+//! message id to the signed, encoded [`ChatMessage`]. Messages never change
+//! once sent, so the map only grows, and two peers that exchange the parts of
+//! their docs the other lacks always end up with the same feed.
+//!
+//! On disk, each feed is a snapshot plus the updates made since it. After
+//! [`COMPACT_AFTER`] updates the store writes a fresh snapshot.
+//!
+//! The store also keeps this device's identity (its endpoint secret key and
+//! display name), the servers it has joined and the peers it has seen in
+//! each, so it can rejoin them after a restart.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
+};
+
+use beacon_core::{ChatMessage, MessageId, PublicKey, SecretKey, Server, ServerId};
+use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
+use rusqlite::{Connection, OptionalExtension, params};
+
+/// Number of stored updates after which a feed is compacted into a snapshot.
+pub const COMPACT_AFTER: i64 = 200;
+
+const MESSAGES: &str = "messages";
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("crdt: {0}")]
+    Loro(#[from] loro::LoroError),
+    #[error("crdt encode: {0}")]
+    LoroEncode(#[from] loro::LoroEncodeError),
+    #[error("unknown server {0}")]
+    UnknownServer(ServerId),
+    #[error("message is for server {0}, not this feed")]
+    WrongServer(ServerId),
+    #[error(transparent)]
+    Core(#[from] beacon_core::Error),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// What an import of remote history changed.
+#[derive(Debug, Default)]
+pub struct Imported {
+    /// Valid messages that this peer had not seen before, oldest first.
+    pub new_messages: Vec<ChatMessage>,
+    /// True when part of the update waits on history this peer lacks. A
+    /// sync with the peer that sent it fills the gap.
+    pub pending: bool,
+}
+
+/// One server's text feed in memory.
+struct Feed {
+    server: ServerId,
+    doc: LoroDoc,
+    /// Valid messages, ordered by send time then id.
+    messages: BTreeMap<(u64, MessageId), ChatMessage>,
+    /// Ids already in `messages` or already rejected.
+    seen: HashSet<String>,
+    /// Version already written to sqlite.
+    saved: VersionVector,
+}
+
+impl Feed {
+    fn new(server: ServerId) -> Self {
+        Self {
+            server,
+            doc: LoroDoc::new(),
+            messages: BTreeMap::new(),
+            seen: HashSet::new(),
+            saved: VersionVector::default(),
+        }
+    }
+
+    /// Scans the doc for entries not seen yet, and returns the valid ones.
+    fn scan_new(&mut self) -> Vec<ChatMessage> {
+        let LoroValue::Map(map) = self.doc.get_map(MESSAGES).get_value() else {
+            return Vec::new();
+        };
+        let mut new = Vec::new();
+        for (key, value) in map.iter() {
+            if self.seen.contains(key) {
+                continue;
+            }
+            self.seen.insert(key.clone());
+            let LoroValue::Binary(bytes) = value else {
+                continue;
+            };
+            // Peers can put anything in the doc. Keep only entries that are
+            // signed messages for this server, stored under their own id.
+            let Ok(msg) = ChatMessage::from_bytes(bytes) else {
+                continue;
+            };
+            if msg.server != self.server || msg.id.to_string() != *key {
+                continue;
+            }
+            new.push(msg);
+        }
+        new.sort_by_key(|m| (m.sent_at_ms, m.id));
+        for m in &new {
+            self.messages.insert((m.sent_at_ms, m.id), m.clone());
+        }
+        new
+    }
+}
+
+/// The local database.
+pub struct Store {
+    conn: Connection,
+    feeds: HashMap<ServerId, Feed>,
+}
+
+impl Store {
+    /// Opens or creates the database at `path`.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::init(Connection::open(path)?)
+    }
+
+    /// Opens a database that lives only in memory, for tests.
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS kv (
+                 key   TEXT PRIMARY KEY,
+                 value BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS servers (
+                 id         BLOB PRIMARY KEY,
+                 name       TEXT NOT NULL,
+                 joined_at  INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS peers (
+                 server_id  BLOB NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+                 peer_id    BLOB NOT NULL,
+                 last_seen  INTEGER NOT NULL,
+                 PRIMARY KEY (server_id, peer_id)
+             );
+             CREATE TABLE IF NOT EXISTS feed_snapshots (
+                 server_id  BLOB PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
+                 data       BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS feed_updates (
+                 seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+                 server_id  BLOB NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+                 data       BLOB NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS feed_updates_server ON feed_updates(server_id, seq);",
+        )?;
+        let mut store = Self {
+            conn,
+            feeds: HashMap::new(),
+        };
+        for server in store.servers()? {
+            store.load_feed(server.id)?;
+        }
+        Ok(store)
+    }
+
+    // ---- identity ----
+
+    /// This device's endpoint key, created on first use.
+    pub fn secret_key(&self) -> Result<SecretKey> {
+        if let Some(bytes) = self.kv_get("secret_key")?
+            && let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice())
+        {
+            return Ok(SecretKey::from_bytes(&arr));
+        }
+        let key = SecretKey::generate();
+        self.kv_set("secret_key", &key.to_bytes())?;
+        Ok(key)
+    }
+
+    /// The display name shown next to this device's messages.
+    pub fn display_name(&self) -> Result<Option<String>> {
+        Ok(self
+            .kv_get("display_name")?
+            .and_then(|b| String::from_utf8(b).ok()))
+    }
+
+    pub fn set_display_name(&self, name: &str) -> Result<()> {
+        if name.chars().count() > beacon_core::MAX_NAME_CHARS {
+            return Err(beacon_core::Error::NameTooLong.into());
+        }
+        self.kv_set("display_name", name.as_bytes())
+    }
+
+    fn kv_get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    fn kv_set(&self, key: &str, value: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO kv (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    // ---- servers and peers ----
+
+    /// Servers this device has joined, oldest first.
+    pub fn servers(&self) -> Result<Vec<Server>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name FROM servers ORDER BY joined_at, rowid")?;
+        let rows = stmt.query_map([], |r| {
+            let id: Vec<u8> = r.get(0)?;
+            let name: String = r.get(1)?;
+            Ok((id, name))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, name) = row?;
+            if let Ok(id) = <[u8; 32]>::try_from(id.as_slice()) {
+                out.push(Server {
+                    id: ServerId(id),
+                    name,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Adds a server, or keeps the existing one. Returns true if it is new.
+    pub fn add_server(&mut self, server: &Server) -> Result<bool> {
+        let added = self.conn.execute(
+            "INSERT OR IGNORE INTO servers (id, name, joined_at) VALUES (?1, ?2, ?3)",
+            params![&server.id.0[..], server.name, beacon_core::now_ms() as i64],
+        )? > 0;
+        if added {
+            self.feeds.insert(server.id, Feed::new(server.id));
+        }
+        Ok(added)
+    }
+
+    /// Leaves a server and deletes its history from this device.
+    pub fn remove_server(&mut self, server: ServerId) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM servers WHERE id = ?1", [&server.0[..]])?;
+        self.feeds.remove(&server);
+        Ok(())
+    }
+
+    /// Records a peer seen in a server, so it can bootstrap a rejoin later.
+    pub fn add_peer(&self, server: ServerId, peer: PublicKey) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO peers (server_id, peer_id, last_seen) VALUES (?1, ?2, ?3)
+             ON CONFLICT(server_id, peer_id) DO UPDATE SET last_seen = excluded.last_seen",
+            params![
+                &server.0[..],
+                &peer.as_bytes()[..],
+                beacon_core::now_ms() as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Peers seen in a server, most recently seen first.
+    pub fn peers(&self, server: ServerId, limit: usize) -> Result<Vec<PublicKey>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT peer_id FROM peers WHERE server_id = ?1 ORDER BY last_seen DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![&server.0[..], limit as i64], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let bytes = row?;
+            if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice())
+                && let Ok(key) = PublicKey::from_bytes(&arr)
+            {
+                out.push(key);
+            }
+        }
+        Ok(out)
+    }
+
+    // ---- chat feeds ----
+
+    fn feed(&mut self, server: ServerId) -> Result<&mut Feed> {
+        self.feeds
+            .get_mut(&server)
+            .ok_or(Error::UnknownServer(server))
+    }
+
+    fn load_feed(&mut self, server: ServerId) -> Result<()> {
+        let mut feed = Feed::new(server);
+        let snapshot: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT data FROM feed_snapshots WHERE server_id = ?1",
+                [&server.0[..]],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut blobs = Vec::new();
+        blobs.extend(snapshot);
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT data FROM feed_updates WHERE server_id = ?1 ORDER BY seq")?;
+            let rows = stmt.query_map([&server.0[..]], |r| r.get::<_, Vec<u8>>(0))?;
+            for row in rows {
+                blobs.push(row?);
+            }
+        }
+        if !blobs.is_empty() {
+            feed.doc.import_batch(&blobs)?;
+        }
+        feed.saved = feed.doc.oplog_vv();
+        feed.scan_new();
+        self.feeds.insert(server, feed);
+        Ok(())
+    }
+
+    /// Writes what changed in a feed since the last save.
+    fn persist(&mut self, server: ServerId) -> Result<()> {
+        let feed = self
+            .feeds
+            .get_mut(&server)
+            .ok_or(Error::UnknownServer(server))?;
+        let now = feed.doc.oplog_vv();
+        if now == feed.saved {
+            return Ok(());
+        }
+        let update = feed.doc.export(ExportMode::updates(&feed.saved))?;
+        feed.saved = now;
+        self.conn.execute(
+            "INSERT INTO feed_updates (server_id, data) VALUES (?1, ?2)",
+            params![&server.0[..], update],
+        )?;
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM feed_updates WHERE server_id = ?1",
+            [&server.0[..]],
+            |r| r.get(0),
+        )?;
+        if count >= COMPACT_AFTER {
+            self.compact(server)?;
+        }
+        Ok(())
+    }
+
+    /// Replaces a feed's snapshot and updates with one fresh snapshot.
+    pub fn compact(&mut self, server: ServerId) -> Result<()> {
+        let snapshot = self.feed(server)?.doc.export(ExportMode::Snapshot)?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO feed_snapshots (server_id, data) VALUES (?1, ?2)
+             ON CONFLICT(server_id) DO UPDATE SET data = excluded.data",
+            params![&server.0[..], snapshot],
+        )?;
+        tx.execute(
+            "DELETE FROM feed_updates WHERE server_id = ?1",
+            [&server.0[..]],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Adds a message written on this device. Returns the CRDT update to
+    /// broadcast to the other peers.
+    pub fn append(&mut self, msg: &ChatMessage) -> Result<Vec<u8>> {
+        msg.verify()?;
+        let feed = self.feed(msg.server)?;
+        let before = feed.doc.oplog_vv();
+        feed.doc
+            .get_map(MESSAGES)
+            .insert(&msg.id.to_string(), msg.to_bytes())?;
+        feed.doc.commit();
+        feed.scan_new();
+        let update = feed.doc.export(ExportMode::updates(&before))?;
+        self.persist(msg.server)?;
+        Ok(update)
+    }
+
+    /// Merges history from another peer: a live update or a sync response.
+    pub fn import(&mut self, server: ServerId, bytes: &[u8]) -> Result<Imported> {
+        let feed = self.feed(server)?;
+        let status = feed.doc.import(bytes)?;
+        let new_messages = feed.scan_new();
+        let pending = status.pending.is_some();
+        self.persist(server)?;
+        Ok(Imported {
+            new_messages,
+            pending,
+        })
+    }
+
+    /// This peer's version of a feed, to send to a peer we sync with.
+    pub fn version(&mut self, server: ServerId) -> Result<Vec<u8>> {
+        Ok(self.feed(server)?.doc.oplog_vv().encode())
+    }
+
+    /// The history a peer at `version` lacks. Empty if it lacks nothing.
+    pub fn export_since(&mut self, server: ServerId, version: &[u8]) -> Result<Vec<u8>> {
+        let feed = self.feed(server)?;
+        let theirs = VersionVector::decode(version)?;
+        if theirs.includes_vv(&feed.doc.oplog_vv()) {
+            return Ok(Vec::new());
+        }
+        Ok(feed.doc.export(ExportMode::updates(&theirs))?)
+    }
+
+    /// Up to `limit` of the newest messages, oldest first.
+    pub fn messages(&mut self, server: ServerId, limit: usize) -> Result<Vec<ChatMessage>> {
+        let feed = self.feed(server)?;
+        let skip = feed.messages.len().saturating_sub(limit);
+        Ok(feed.messages.values().skip(skip).cloned().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server(store: &mut Store) -> Server {
+        let s = Server {
+            id: ServerId::random(),
+            name: "squad".into(),
+        };
+        store.add_server(&s).unwrap();
+        s
+    }
+
+    fn msg(key: &SecretKey, s: &Server, body: &str, t: u64) -> ChatMessage {
+        ChatMessage::new(key, s.id, "me", body, t).unwrap()
+    }
+
+    #[test]
+    fn identity_is_stable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("beacon.db");
+        let key = Store::open(&path).unwrap().secret_key().unwrap();
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.secret_key().unwrap().public(), key.public());
+        store.set_display_name("tyler").unwrap();
+        assert_eq!(store.display_name().unwrap().as_deref(), Some("tyler"));
+    }
+
+    #[test]
+    fn live_update_reaches_other_peer() {
+        let (mut a, mut b) = (
+            Store::open_in_memory().unwrap(),
+            Store::open_in_memory().unwrap(),
+        );
+        let s = server(&mut a);
+        b.add_server(&s).unwrap();
+        let key = a.secret_key().unwrap();
+        let update = a.append(&msg(&key, &s, "hello", 1)).unwrap();
+        let imported = b.import(s.id, &update).unwrap();
+        assert_eq!(imported.new_messages.len(), 1);
+        assert_eq!(imported.new_messages[0].body, "hello");
+        assert!(!imported.pending);
+        // Importing again changes nothing.
+        assert!(b.import(s.id, &update).unwrap().new_messages.is_empty());
+    }
+
+    #[test]
+    fn offline_peers_converge_after_sync() {
+        let (mut a, mut b) = (
+            Store::open_in_memory().unwrap(),
+            Store::open_in_memory().unwrap(),
+        );
+        let s = server(&mut a);
+        b.add_server(&s).unwrap();
+        let (ka, kb) = (a.secret_key().unwrap(), b.secret_key().unwrap());
+        // Both write while disconnected.
+        a.append(&msg(&ka, &s, "a1", 10)).unwrap();
+        a.append(&msg(&ka, &s, "a2", 30)).unwrap();
+        b.append(&msg(&kb, &s, "b1", 20)).unwrap();
+        // Reconnect: each pulls what it lacks.
+        let to_b = a.export_since(s.id, &b.version(s.id).unwrap()).unwrap();
+        let to_a = b.export_since(s.id, &a.version(s.id).unwrap()).unwrap();
+        assert_eq!(b.import(s.id, &to_b).unwrap().new_messages.len(), 2);
+        assert_eq!(a.import(s.id, &to_a).unwrap().new_messages.len(), 1);
+        let bodies = |st: &mut Store| -> Vec<String> {
+            st.messages(s.id, 100)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.body)
+                .collect()
+        };
+        assert_eq!(bodies(&mut a), ["a1", "b1", "a2"]);
+        assert_eq!(bodies(&mut a), bodies(&mut b));
+        // Now in sync: nothing left to send.
+        assert!(
+            a.export_since(s.id, &b.version(s.id).unwrap())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn missing_history_is_pending_until_synced() {
+        let (mut a, mut b) = (
+            Store::open_in_memory().unwrap(),
+            Store::open_in_memory().unwrap(),
+        );
+        let s = server(&mut a);
+        b.add_server(&s).unwrap();
+        let ka = a.secret_key().unwrap();
+        let _missed = a.append(&msg(&ka, &s, "missed", 1)).unwrap();
+        let live = a.append(&msg(&ka, &s, "live", 2)).unwrap();
+        let imported = b.import(s.id, &live).unwrap();
+        assert!(imported.pending);
+        assert!(imported.new_messages.is_empty());
+        let fill = a.export_since(s.id, &b.version(s.id).unwrap()).unwrap();
+        let imported = b.import(s.id, &fill).unwrap();
+        assert_eq!(imported.new_messages.len(), 2);
+    }
+
+    #[test]
+    fn forged_entries_are_ignored() {
+        let (mut a, mut b) = (
+            Store::open_in_memory().unwrap(),
+            Store::open_in_memory().unwrap(),
+        );
+        let s = server(&mut a);
+        b.add_server(&s).unwrap();
+        // A peer writes junk and a message signed for another server.
+        let other = Server {
+            id: ServerId::random(),
+            name: "x".into(),
+        };
+        let key = SecretKey::generate();
+        let wrong = ChatMessage::new(&key, other.id, "e", "spoof", 1).unwrap();
+        let feed = a.feed(s.id).unwrap();
+        let map = feed.doc.get_map(MESSAGES);
+        map.insert("junk", vec![1u8, 2, 3]).unwrap();
+        map.insert(&wrong.id.to_string(), wrong.to_bytes()).unwrap();
+        feed.doc.commit();
+        let update = a.export_since(s.id, &b.version(s.id).unwrap()).unwrap();
+        assert!(b.import(s.id, &update).unwrap().new_messages.is_empty());
+        assert!(b.messages(s.id, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_survives_restart_and_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("beacon.db");
+        let s;
+        {
+            let mut store = Store::open(&path).unwrap();
+            s = server(&mut store);
+            let key = store.secret_key().unwrap();
+            for i in 0..(COMPACT_AFTER as u64 + 5) {
+                store.append(&msg(&key, &s, &format!("m{i}"), i)).unwrap();
+            }
+            store
+                .add_peer(s.id, SecretKey::generate().public())
+                .unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.servers().unwrap(), vec![s.clone()]);
+        let all = store.messages(s.id, usize::MAX).unwrap();
+        assert_eq!(all.len(), COMPACT_AFTER as usize + 5);
+        assert_eq!(
+            store.messages(s.id, 3).unwrap().last().unwrap().body,
+            format!("m{}", COMPACT_AFTER + 4)
+        );
+        assert_eq!(store.peers(s.id, 10).unwrap().len(), 1);
+        let updates: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM feed_updates", [], |r| r.get(0))
+            .unwrap();
+        assert!(updates < COMPACT_AFTER);
+    }
+}
