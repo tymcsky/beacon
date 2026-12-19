@@ -11,15 +11,16 @@ const state = {
   servers: [], // [{ id, name, online }]
   current: null, // server id
   seen: new Set(), // message ids shown in the current feed
-  lastAuthor: null,
-  lastTime: 0,
+  unread: new Set(), // server ids with messages not yet seen
+  members: new Map(), // author id -> { name, last } for the current server
 };
 
 function showError(e) {
   const el = $("error");
   el.textContent = String(e);
+  el.hidden = false;
   clearTimeout(showError.timer);
-  showError.timer = setTimeout(() => (el.textContent = ""), 6000);
+  showError.timer = setTimeout(() => (el.hidden = true), 6000);
 }
 
 async function call(cmd, args) {
@@ -38,15 +39,39 @@ function initials(name) {
   return (words.length > 1 ? words[0][0] + words[1][0] : name.slice(0, 2)).toUpperCase();
 }
 
+// A stable hue per id, so a person or server keeps its color everywhere.
+function hue(id) {
+  let h = 0;
+  for (const c of String(id)) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return h % 360;
+}
+
+function avatar(el, id, name) {
+  el.textContent = name ? initials(name) : "";
+  el.style.setProperty("--hue", hue(id));
+  return el;
+}
+
+function newAvatar(id, name, cls = "") {
+  const el = document.createElement("span");
+  el.className = "avatar " + cls;
+  el.setAttribute("aria-hidden", "true");
+  return avatar(el, id, name);
+}
+
 function renderServers() {
   const list = $("server-list");
   list.replaceChildren();
   for (const s of state.servers) {
     const b = document.createElement("button");
-    b.className = "server-icon" + (s.id === state.current ? " active" : "");
-    b.textContent = initials(s.name);
+    const active = s.id === state.current;
+    b.className = "server" + (active ? " active" : "") + (state.unread.has(s.id) ? " unread" : "");
+    if (active) b.setAttribute("aria-current", "true");
     b.title = s.name;
-    b.setAttribute("aria-label", s.name);
+    const name = document.createElement("span");
+    name.className = "server-name";
+    name.textContent = s.name;
+    b.append(newAvatar(s.id, s.name), name);
     b.addEventListener("click", () => selectServer(s.id));
     list.append(b);
   }
@@ -62,15 +87,25 @@ function currentServer() {
 
 function renderHeader() {
   const s = currentServer();
-  $("server-name").textContent = s ? s.name : "No server";
-  $("online").textContent = s ? `${s.online} online` : "";
-  $("online").classList.toggle("live", !!s && s.online > 0);
-  $("invite").disabled = !s;
-  $("leave").disabled = !s;
-  $("message-input").disabled = !s;
+  $("server-name").textContent = s ? s.name : "Welcome to Beacon";
+  avatar($("server-avatar"), s?.id ?? "", s?.name ?? "");
+  $("server-avatar").hidden = !s;
+  const online = $("online");
+  online.replaceChildren();
+  if (s) {
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    const n = s.online;
+    online.append(dot, n === 0 ? "Only you right now" : `${n} friend${n === 1 ? "" : "s"} online`);
+  }
+  online.classList.toggle("live", !!s && s.online > 0);
+  for (const id of ["invite", "server-menu-btn", "message-input", "send"]) $(id).disabled = !s;
   $("message-input").placeholder = s ? `Message ${s.name}` : "Message";
+  $("stage").hidden = !s;
   $("empty").hidden = !!s;
   $("messages").hidden = !s;
+  $("composer").hidden = !s;
+  $("app").classList.toggle("no-server", !s);
 }
 
 async function loadServers() {
@@ -81,7 +116,9 @@ async function loadServers() {
 }
 
 async function selectServer(id) {
+  closeMenu();
   state.current = id;
+  if (id) state.unread.delete(id);
   localStorage.setItem("beacon.server", id ?? "");
   renderServers();
   renderHeader();
@@ -120,13 +157,17 @@ function appendMessage(m) {
   li.className = "message" + (m.mine ? " mine" : "");
   li.dataset.time = m.sent_at_ms;
   li.dataset.author = m.author_id;
+  noteMember(m);
 
   const prev = before ? before.previousElementSibling : list.lastElementChild;
   const grouped =
     prev &&
     prev.dataset.author === m.author_id &&
     m.sent_at_ms - Number(prev.dataset.time) < 5 * 60 * 1000;
+  const content = document.createElement("div");
+  content.className = "content";
   if (!grouped) {
+    li.append(newAvatar(m.author_id, m.author_name));
     const head = document.createElement("div");
     head.className = "meta";
     const name = document.createElement("span");
@@ -137,31 +178,111 @@ function appendMessage(m) {
     time.textContent = fmtTime(m.sent_at_ms);
     time.dateTime = new Date(m.sent_at_ms).toISOString();
     head.append(name, time);
-    li.append(head);
+    content.append(head);
   } else {
     li.classList.add("grouped");
-    li.title = fmtTime(m.sent_at_ms);
+    const t = document.createElement("time");
+    t.className = "gutter-time";
+    t.textContent = new Date(m.sent_at_ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    li.append(t);
   }
   const body = document.createElement("div");
   body.className = "body";
   body.textContent = m.body;
-  li.append(body);
+  content.append(body);
+  li.append(content);
 
   list.insertBefore(li, before);
   if (stick) list.scrollTop = list.scrollHeight;
+}
+
+// When this device last showed each server's feed, for the "New" divider.
+const readKey = (id) => `beacon.read.${id}`;
+function markRead(id) {
+  if (id) localStorage.setItem(readKey(id), String(Date.now()));
 }
 
 async function loadMessages() {
   const list = $("messages");
   list.replaceChildren();
   state.seen.clear();
+  state.members.clear();
+  if (state.me) state.members.set(state.me.id, { name: state.me.name, last: 0 });
+  renderMembers();
   if (!state.current) return;
   const id = state.current;
   const msgs = await call("messages", { serverId: id });
   if (state.current !== id) return;
-  for (const m of msgs) appendMessage(m);
-  list.scrollTop = list.scrollHeight;
+  const lastRead = Number(localStorage.getItem(readKey(id)) || 0);
+  let firstNew = null;
+  for (const m of msgs) {
+    if (!firstNew && lastRead && m.sent_at_ms > lastRead && !m.mine) {
+      // Goes in before the message, which then starts a new group.
+      firstNew = document.createElement("li");
+      firstNew.className = "divider";
+      firstNew.textContent = "New messages";
+      firstNew.dataset.time = m.sent_at_ms - 1;
+      list.append(firstNew);
+    }
+    appendMessage(m);
+  }
+  markRead(id);
+  (firstNew ?? list.lastElementChild)?.scrollIntoView({ block: firstNew ? "center" : "end" });
 }
+
+// ---- members ----
+// Per-peer presence isn't reported yet, so the list is everyone who has
+// posted, most recent first, and only you get a presence dot.
+
+function noteMember(m) {
+  const prev = state.members.get(m.author_id);
+  if (prev && prev.last > m.sent_at_ms) return;
+  state.members.set(m.author_id, { name: m.author_name, last: m.sent_at_ms });
+  clearTimeout(noteMember.timer);
+  noteMember.timer = setTimeout(renderMembers, 0);
+}
+
+function renderMembers() {
+  const list = $("member-list");
+  list.replaceChildren();
+  const s = currentServer();
+  $("members").hidden = !s;
+  if (!s) return;
+  const people = [...state.members.entries()].sort((a, b) => b[1].last - a[1].last);
+  $("members-online").textContent = `Members — ${people.length}`;
+  for (const [id, p] of people) {
+    const me = id === state.me?.id;
+    const li = document.createElement("li");
+    li.className = "member" + (me ? " me" : "");
+    const wrap = document.createElement("span");
+    wrap.className = "avatar-wrap";
+    wrap.append(newAvatar(id, p.name, "sm"));
+    if (me) {
+      const dot = document.createElement("span");
+      dot.className = "presence online";
+      wrap.append(dot);
+    }
+    const text = document.createElement("div");
+    text.className = "member-text";
+    const name = document.createElement("div");
+    name.className = "member-name";
+    name.textContent = p.name;
+    name.title = id;
+    const sub = document.createElement("div");
+    sub.className = "member-sub";
+    sub.textContent = me ? "You" : p.last ? `Last posted ${fmtTime(p.last)}` : "";
+    text.append(name, sub);
+    li.append(wrap, text);
+    list.append(li);
+  }
+}
+
+$("toggle-members").addEventListener("click", () => {
+  const shown = !$("app").classList.toggle("no-members");
+  $("toggle-members").setAttribute("aria-pressed", String(shown));
+  $("toggle-members").title = shown ? "Hide members" : "Show members";
+  localStorage.setItem("beacon.members", shown ? "1" : "0");
+});
 
 $("composer").addEventListener("submit", safe(async (e) => {
   e.preventDefault();
@@ -208,13 +329,14 @@ $("join-form").addEventListener("submit", safe(async (e) => {
   await selectServer(s.id);
 }));
 
-$("invite").addEventListener("click", safe(async () => {
+const openInvite = safe(async () => {
   const ta = $("invite-ticket");
   ta.value = "Getting an address friends can reach…";
   $("invite-dialog").showModal();
   ta.value = await call("invite", { serverId: state.current });
   ta.select();
-}));
+});
+$("invite").addEventListener("click", openInvite);
 
 $("copy-invite").addEventListener("click", safe(async () => {
   const ta = $("invite-ticket");
@@ -228,9 +350,39 @@ $("copy-invite").addEventListener("click", safe(async () => {
   setTimeout(() => ($("copy-invite").textContent = "Copy"), 1500);
 }));
 
-$("leave").addEventListener("click", () => {
+function openLeave() {
   $("leave-name").textContent = currentServer()?.name ?? "";
   $("leave-dialog").showModal();
+}
+
+// ---- server menu ----
+
+function closeMenu() {
+  $("server-menu").hidden = true;
+  $("server-menu-btn").setAttribute("aria-expanded", "false");
+}
+
+$("server-menu-btn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const open = $("server-menu").hidden;
+  $("server-menu").hidden = !open;
+  $("server-menu-btn").setAttribute("aria-expanded", String(open));
+  if (open) $("server-menu").querySelector("button").focus();
+});
+$("server-menu").addEventListener("click", (e) => {
+  const action = e.target.closest("[data-action]")?.dataset.action;
+  closeMenu();
+  if (action === "invite") openInvite();
+  if (action === "leave") openLeave();
+});
+document.addEventListener("click", (e) => {
+  if (!e.target.closest("#server-menu")) closeMenu();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("server-menu").hidden) {
+    closeMenu();
+    $("server-menu-btn").focus();
+  }
 });
 
 $("confirm-leave").addEventListener("click", safe(async () => {
@@ -243,7 +395,12 @@ $("confirm-leave").addEventListener("click", safe(async () => {
 }));
 
 function renderMe() {
-  $("me").textContent = state.me ? state.me.name : "";
+  $("me-name").textContent = state.me?.name ?? "";
+  avatar($("me-avatar"), state.me?.id ?? "", state.me?.name ?? "");
+  if (state.me && state.members.has(state.me.id)) {
+    state.members.get(state.me.id).name = state.me.name;
+    renderMembers();
+  }
 }
 
 $("me").addEventListener("click", () => {
@@ -264,15 +421,24 @@ $("name-form").addEventListener("submit", safe(async (e) => {
 // ---- events from the node ----
 
 listen("chat:message", ({ payload: m }) => {
-  if (m.server_id === state.current) appendMessage(m);
+  if (m.server_id === state.current) {
+    appendMessage(m);
+    if (document.hasFocus()) markRead(m.server_id);
+  } else if (!m.mine && !state.unread.has(m.server_id)) {
+    state.unread.add(m.server_id);
+    renderServers();
+  }
 });
 
 listen("chat:peers", ({ payload }) => {
   const s = state.servers.find((x) => x.id === payload.server_id);
   if (!s) return;
   s.online = payload.online;
+  renderServers();
   if (s.id === state.current) renderHeader();
 });
+
+window.addEventListener("focus", () => markRead(state.current));
 
 listen("chat:reload", () => loadMessages());
 
@@ -280,6 +446,10 @@ listen("chat:reload", () => loadMessages());
 
 (async () => {
   invoke("app_version").then((v) => ($("version").textContent = `v${v}`));
+  if (localStorage.getItem("beacon.members") === "0") {
+    $("app").classList.add("no-members");
+    $("toggle-members").setAttribute("aria-pressed", "false");
+  }
   state.me = await call("whoami");
   renderMe();
   state.current = localStorage.getItem("beacon.server") || null;
