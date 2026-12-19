@@ -1,0 +1,8 @@
+[package]
+name = "beacon-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+beacon-core.workspace = true
