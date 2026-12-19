@@ -10,4 +10,4 @@ pub mod jitter;
 pub mod opus;
 pub mod resample;
 
-pub use audio::{AudioDevices, AudioEngine};
+pub use audio::{AudioDeviceInfo, AudioDevices, AudioEngine, DeviceChoice, list_devices};

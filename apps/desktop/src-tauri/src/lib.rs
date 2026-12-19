@@ -241,6 +241,8 @@ pub fn run() {
             call::set_deafened,
             call::set_noise_suppression,
             call::set_peer_volume,
+            call::audio_devices,
+            call::set_audio_devices,
             call::start_video,
             call::stop_video,
             call::video_frame,

@@ -27,6 +27,7 @@
     <symbol id="i-relay" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2"/><circle cx="19" cy="12" r="2"/><circle cx="12" cy="5" r="2"/><path d="M6.5 10.5 10.5 6.5M13.5 6.5l4 4"/></g></symbol>
     <symbol id="i-expand" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-eye-off" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10.6 5.1A10 10 0 0 1 12 5c6 0 10 7 10 7a17 17 0 0 1-2.7 3.4M6.6 6.6A17 17 0 0 0 2 12s4 7 10 7a9.7 9.7 0 0 0 5.4-1.6M9.9 9.9a3 3 0 0 0 4.2 4.2M3 3l18 18"/></g></symbol>
+    <symbol id="i-volume-off" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="m16 9 6 6M22 9l-6 6"/></g></symbol>
     <symbol id="i-volume" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></g></symbol>
   </svg>
 
@@ -62,7 +63,7 @@
           <div id="me-name" class="me-name"></div>
           <div class="me-status">Online</div>
         </div>
-        <button id="me" class="icon-btn" title="Profile" aria-label="Profile">
+        <button id="me" class="icon-btn" title="Settings" aria-label="Settings">
           <svg class="icon"><use href="#i-gear"/></svg>
         </button>
       </div>
@@ -116,6 +117,7 @@
           <button class="ctrl" data-ctrl="deafen" title="Deafen" aria-label="Deafen"><svg class="icon"><use href="#i-headphones"/></svg></button>
           <button class="ctrl" data-ctrl="cam" title="Turn camera on" aria-label="Camera"><svg class="icon"><use href="#i-cam"/></svg></button>
           <button class="ctrl" data-ctrl="screen" title="Share your screen" aria-label="Share screen"><svg class="icon"><use href="#i-screen"/></svg></button>
+          <button class="ctrl" data-ctrl="settings" title="Settings: mic, speakers, camera" aria-label="Settings"><svg class="icon"><use href="#i-gear"/></svg></button>
           <button class="ctrl hangup" data-ctrl="leave" title="Leave call" aria-label="Leave call"><svg class="icon"><use href="#i-phone-off"/></svg></button>
         </div>
       </div>
@@ -172,19 +174,31 @@
     </div>
   </dialog>
 
-  <dialog id="name-dialog">
+  <dialog id="name-dialog" class="settings">
     <form method="dialog" id="name-form">
-      <h2>Profile</h2>
+      <h2>Settings</h2>
       <label class="field">Display name
         <input id="name-input" maxlength="64" required />
+      </label>
+      <div class="settings-section">Voice</div>
+      <label class="field">Microphone
+        <select id="mic-select"></select>
+      </label>
+      <label class="field">Speakers or headphones
+        <select id="speaker-select"></select>
       </label>
       <label class="check">
         <input type="checkbox" id="ns-input" checked />
         <span>Noise suppression<span class="muted"> · filters keyboard, fans and background noise from your mic</span></span>
       </label>
+      <div class="settings-section">Video</div>
+      <label class="field">Camera
+        <select id="camera-select"></select>
+      </label>
+      <p class="muted small">Device changes apply right away, also during a call.</p>
       <div class="row">
         <button type="submit" class="btn primary">Save</button>
-        <button type="button" class="btn ghost" data-close>Cancel</button>
+        <button type="button" class="btn ghost" data-close>Close</button>
         <span class="muted version">Beacon <span id="version"></span></span>
       </div>
     </form>
