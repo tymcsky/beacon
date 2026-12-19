@@ -5,4 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+data-encoding = "2"
+iroh-base = { version = "1.7", default-features = false, features = ["key"] }
+postcard = { version = "1", features = ["use-std"] }
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
 

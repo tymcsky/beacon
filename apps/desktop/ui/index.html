@@ -7,17 +7,86 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <aside class="servers" aria-label="Servers"></aside>
+  <aside class="servers" aria-label="Servers">
+    <nav id="server-list"></nav>
+    <button id="add-server" class="server-icon add" title="Create or join a server" aria-label="Create or join a server">+</button>
+  </aside>
   <main class="stage">
     <section class="call" aria-label="Voice and video call">
       <p class="placeholder">Call and screenshare tiles go here.</p>
     </section>
     <section class="feed" aria-label="Text feed">
-      <ol class="messages"></ol>
-      <form class="composer"><input placeholder="Message" aria-label="Message" /></form>
+      <header class="feed-header">
+        <div class="feed-title">
+          <h1 id="server-name">No server</h1>
+          <span id="online" class="online"></span>
+        </div>
+        <div class="feed-actions">
+          <button id="invite" class="ghost" disabled>Invite</button>
+          <button id="leave" class="ghost danger" disabled title="Leave server and delete its history on this device">Leave</button>
+        </div>
+      </header>
+      <div id="empty" class="empty">
+        <p>Create a server for your group, or paste an invite from a friend.</p>
+        <button id="empty-add">Create or join a server</button>
+      </div>
+      <ol class="messages" id="messages" aria-live="polite"></ol>
+      <form class="composer" id="composer">
+        <input id="message-input" placeholder="Message" aria-label="Message" maxlength="4000" autocomplete="off" disabled />
+      </form>
     </section>
   </main>
-  <footer class="status">Beacon <span id="version"></span></footer>
+  <footer class="status">
+    <button id="me" class="link" title="Change your display name"></button>
+    <span class="muted">Beacon <span id="version"></span></span>
+    <span id="error" class="error" role="alert"></span>
+  </footer>
+
+  <dialog id="add-dialog">
+    <form method="dialog" id="create-form">
+      <h2>Create a server</h2>
+      <input id="create-name" placeholder="Server name" maxlength="64" required />
+      <button type="submit">Create</button>
+    </form>
+    <hr />
+    <form method="dialog" id="join-form">
+      <h2>Join with an invite</h2>
+      <textarea id="join-ticket" placeholder="Paste an invite (starts with beacon…)" rows="3" required></textarea>
+      <button type="submit">Join</button>
+    </form>
+    <button class="ghost close" data-close>Cancel</button>
+  </dialog>
+
+  <dialog id="invite-dialog">
+    <h2>Invite friends</h2>
+    <p class="muted">Send this to friends. Anyone with it can join and read the history.</p>
+    <textarea id="invite-ticket" rows="5" readonly></textarea>
+    <div class="row">
+      <button id="copy-invite">Copy</button>
+      <button class="ghost" data-close>Done</button>
+    </div>
+  </dialog>
+
+  <dialog id="name-dialog">
+    <form method="dialog" id="name-form">
+      <h2>Display name</h2>
+      <input id="name-input" maxlength="64" required />
+      <div class="row">
+        <button type="submit">Save</button>
+        <button type="button" class="ghost" data-close>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="leave-dialog">
+    <h2>Leave <span id="leave-name"></span>?</h2>
+    <p class="muted">Its history is deleted from this device. Friends keep their copies, and you can rejoin with an invite.</p>
+    <div class="row">
+      <button id="confirm-leave" class="danger">Leave</button>
+      <button class="ghost" data-close>Cancel</button>
+    </div>
+  </dialog>
+
   <script src="main.js"></script>
 </body>
 </html>
