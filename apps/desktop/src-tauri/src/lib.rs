@@ -2,20 +2,22 @@
 //!
 //! The UI talks to a [`beacon_net::Node`] through the commands below, and
 //! hears about new messages and peers through the `chat:message` and
-//! `chat:peers` events.
+//! `chat:peers` events. Calls are in [`call`], with `call:*` events.
+
+mod call;
 
 use beacon_core::{ChatMessage, Server, ServerId};
 use beacon_net::{DEFAULT_HISTORY, Event, NetMode, Node};
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 
-type CmdResult<T> = Result<T, String>;
+pub(crate) type CmdResult<T> = Result<T, String>;
 
-fn err(e: impl std::fmt::Display) -> String {
+pub(crate) fn err(e: impl std::fmt::Display) -> String {
     format!("{e:#}")
 }
 
-fn server_id(id: &str) -> CmdResult<ServerId> {
+pub(crate) fn server_id(id: &str) -> CmdResult<ServerId> {
     id.parse().map_err(err)
 }
 
@@ -151,6 +153,7 @@ async fn send_message(
 
 /// Forwards node events to the UI.
 fn forward_events(app: tauri::AppHandle, node: Node) {
+    use tauri::Manager as _;
     let mut rx = node.subscribe();
     tauri::async_runtime::spawn(async move {
         loop {
@@ -165,6 +168,7 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
             };
             let sent = match event {
                 Event::Message(m) => app.emit("chat:message", MessageDto::new(&node, m)),
+                Event::Call(e) => call::emit_event(&app, &app.state::<call::CallApp>(), e),
                 Event::Peers { server, online } => app.emit(
                     "chat:peers",
                     PeersDto {
@@ -199,10 +203,20 @@ pub fn run() {
                 .unwrap_or_else(|| dir.join("beacon.db"));
             let mode = if std::env::var_os("BEACON_LOCAL_ONLY").is_some() {
                 NetMode::LocalOnly
+            } else if let Ok(urls) = std::env::var("BEACON_RELAY_URL") {
+                // Comma-separated relay URLs, e.g. a self-hosted iroh-relay.
+                let urls = urls
+                    .split(',')
+                    .filter(|u| !u.trim().is_empty())
+                    .map(|u| u.trim().parse())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| anyhow::anyhow!("bad BEACON_RELAY_URL: {e}"))?;
+                NetMode::CustomRelays(urls)
             } else {
                 NetMode::Internet
             };
             let node = tauri::async_runtime::block_on(Node::spawn(db, mode))?;
+            app.manage(call::CallApp::default());
             forward_events(app.handle().clone(), node.clone());
             app.manage(node);
             Ok(())
@@ -218,11 +232,26 @@ pub fn run() {
             leave_server,
             messages,
             send_message,
+            call::call_media,
+            call::join_call,
+            call::leave_call,
+            call::current_call,
+            call::call_presence,
+            call::set_muted,
+            call::set_deafened,
+            call::set_noise_suppression,
+            call::set_peer_volume,
+            call::start_video,
+            call::stop_video,
+            call::video_frame,
+            call::watch,
+            call::request_keyframe,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Beacon")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                app.state::<call::CallApp>().inner().leave();
                 let node = app.state::<Node>().inner().clone();
                 tauri::async_runtime::block_on(async move {
                     let _ = node.shutdown().await;

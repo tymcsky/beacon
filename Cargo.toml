@@ -17,4 +17,14 @@ repository = "https://github.com/tymcsky/beacon"
 [workspace.dependencies]
 beacon-core = { path = "crates/beacon-core" }
 beacon-net = { path = "crates/beacon-net" }
+beacon-media = { path = "crates/beacon-media" }
 beacon-store = { path = "crates/beacon-store" }
+
+# Voice runs in real time on the audio thread: optimize the codec and noise
+# suppression even in dev builds (`cargo tauri dev`), or they can't keep up.
+[profile.dev.package.unsafe-libopus]
+opt-level = 3
+[profile.dev.package.nnnoiseless]
+opt-level = 3
+[profile.dev.package.beacon-media]
+opt-level = 3

@@ -14,7 +14,8 @@ group of friends: group video chat and screensharing first, text second.
 | Layer | Crates | Why |
 |---|---|---|
 | P2P networking | `iroh`, `iroh-gossip` | QUIC connections, hole-punching and pub/sub rooms out of the box |
-| Voice and video | `cpal`, `opus`, `webrtc` | Cross-platform audio I/O, low-latency voice codec, jitter buffers and P2P media streams |
+| Voice | `cpal`, Opus (`unsafe-libopus`), `nnnoiseless` | Native audio I/O, low-latency voice codec, RNNoise noise suppression; our own jitter buffer and mixer |
+| Video and screenshare | WebCodecs in the webview, iroh QUIC | Hardware H.264 encode/decode where available; frames ride the same iroh connections as everything else |
 | Storage and sync | `loro`, `rusqlite` | CRDTs merge offline edits without conflicts; SQLite for local persistence |
 | Desktop UI | Tauri v2 | Discord-style HTML/CSS/JS frontend in a native webview, backed by the Rust crates; no web hosting needed |
 
@@ -28,7 +29,7 @@ apps/
 crates/
   beacon-core   shared types (servers, members, messages)
   beacon-net    iroh connections and gossip topics
-  beacon-media  audio/video capture, encoding and transport
+  beacon-media  voice: capture, noise suppression, Opus, jitter buffer, mixer
   beacon-store  CRDT chat history and SQLite persistence
 ```
 
@@ -39,7 +40,7 @@ for your OS. On Debian/Ubuntu:
 
 ```sh
 sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev \
-  libayatana-appindicator3-dev libsoup-3.0-dev
+  libayatana-appindicator3-dev libsoup-3.0-dev libasound2-dev
 ```
 
 Then:
@@ -75,3 +76,65 @@ BEACON_DB=/tmp/bob.db   cargo run         # in another
 ```
 
 Set `BEACON_LOCAL_ONLY=1` to skip relays and address lookup (LAN only).
+
+## Voice and video calls
+
+Each server has one call. Joining it is announced on the server's gossip
+topic (signed, repeated every 15 s), so everyone sees who is in the call
+before joining. People in the call form a full mesh of direct iroh QUIC
+connections over the `beacon/call/0` ALPN: for a group of friends that is
+lower latency than routing through anyone, and iroh hole-punches each pair.
+
+Built for low latency and low bandwidth:
+
+- **Voice is native.** cpal captures the mic, RNNoise removes background
+  noise and detects speech, and between words the mic is gated to silence so
+  Opus DTX stops sending (a silent caller costs almost nothing). Speech is
+  20 ms Opus frames at 32 kbps with in-band FEC, sent as **QUIC datagrams**:
+  unreliable and unordered, so a lost packet never delays the next, and QUIC
+  sends datagrams ahead of video. Each speaker gets an adaptive jitter buffer
+  that holds only as much audio as measured jitter needs (from 20 ms),
+  repairs single losses from FEC, and drops frames when it holds too much.
+  Playback mixes straight into the sound card callback. Voice never goes
+  through the webview, so it keeps working smoothly while a game is in front.
+- **Video and screenshare** are captured and encoded in the webview with
+  WebCodecs, preferring the GPU's H.264 encoder (`latencyMode: realtime`),
+  so encoding a 1080p screen barely touches the CPU the game is using.
+  Screens are sent at up to 1080p60 (60 fps only when the encoder supports
+  two temporal layers, else 30), cameras at 640x360 30 fps.
+- **One QUIC stream per video frame.** A frame not acknowledged within its
+  deadline (300 ms, keyframes 800 ms) is reset instead of queueing behind
+  newer ones; frames that depended on it are cancelled and the next frame to
+  that peer is a keyframe. Receivers reorder briefly and ask for a keyframe
+  when they can't go on.
+- **Bitrate follows the link.** Per peer and track, the sender watches how
+  long frames take to be acknowledged; a rise over the fastest time seen
+  means a queue is building, and it backs off before packets are lost. The
+  encoder's bitrate follows the slowest watcher. Peers whose link is backed
+  up skip enhancement-layer frames (half frame rate, no keyframe needed).
+- **Nothing is sent that nobody watches.** Receivers subscribe per track;
+  when nobody watches a camera or screen, its encoder pauses. You can stop
+  watching a screenshare from its tile.
+- **BBR** congestion control on all iroh connections keeps network queues
+  short (Cubic would fill buffers until packets drop).
+
+### Relays
+
+iroh connects through a relay first and switches to a direct path once hole
+punching works, which is what usually happens. n0's public relays are rate
+limited, so while a peer is only reachable through a relay, its video is
+capped (camera 250 kbps, screen 1 Mbps) and its tile shows a "Relay" badge;
+the cap lifts as soon as a direct path is found. Voice is unaffected. If a
+friend's network never allows a direct path, run your own
+[`iroh-relay`](https://github.com/n0-computer/iroh/tree/main/iroh-relay) and
+point everyone at it:
+
+```sh
+BEACON_RELAY_URL=https://relay.example.com cargo tauri dev
+```
+
+### Checking audio
+
+`cargo run -p beacon-media --example loopback --release` plays your mic back
+through the whole voice path (noise suppression, Opus, jitter buffer) and
+prints the voice bitrate.

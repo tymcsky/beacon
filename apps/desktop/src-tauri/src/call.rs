@@ -1,0 +1,497 @@
+//! Call commands: joins the node's call machinery to the audio engine, and
+//! moves encoded video between the webview and the network.
+//!
+//! Video is captured and encoded in the webview with WebCodecs (hardware
+//! H.264 where available) and arrives here as raw IPC bodies; received
+//! frames go back to the webview through a binary [`Channel`] for decoding.
+//! Voice never touches the webview: the audio engine captures, encodes,
+//! decodes and plays it natively.
+
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use beacon_core::{PublicKey, ServerId};
+use beacon_media::AudioEngine;
+use beacon_net::{
+    Call, CallEvent, CallPeer, MediaSink, MediaState, Node, Track, TrackInfo, VideoFrame,
+};
+use bytes::Bytes;
+use serde::Serialize;
+use tauri::{
+    AppHandle, Emitter, State,
+    ipc::{Channel, InvokeBody, InvokeResponseBody, Request},
+};
+
+use crate::{CmdResult, err, server_id};
+
+/// Header of a video frame from the webview: track, flags, temporal layer,
+/// timestamp (µs, little endian).
+const OUT_HEADER: usize = 11;
+
+/// The call we are in, from the app's side.
+struct Active {
+    call: Call,
+    engine: Option<Arc<AudioEngine>>,
+    _speaking: tauri::async_runtime::JoinHandle<()>,
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self._speaking.abort();
+    }
+}
+
+#[derive(Default)]
+pub struct CallApp {
+    active: Mutex<Option<Active>>,
+    /// Where received video goes: the webview's decoders.
+    video_out: Arc<Mutex<Option<Channel<InvokeResponseBody>>>>,
+}
+
+struct Sink {
+    engine: Mutex<Option<Arc<AudioEngine>>>,
+    video_out: Arc<Mutex<Option<Channel<InvokeResponseBody>>>>,
+}
+
+impl MediaSink for Sink {
+    fn audio(&self, from: PublicKey, seq: u32, packet: &[u8]) {
+        if let Some(engine) = self.engine.lock().unwrap().as_ref() {
+            engine.push(from, seq, packet);
+        }
+    }
+
+    fn video(&self, from: PublicKey, frame: VideoFrame) {
+        let Some(channel) = self.video_out.lock().unwrap().clone() else {
+            return;
+        };
+        // peer id (32) | track | flags | timestamp (8, LE) | data
+        let mut buf = Vec::with_capacity(42 + frame.data.len());
+        buf.extend_from_slice(from.as_bytes());
+        buf.push(frame.track as u8);
+        buf.push(frame.keyframe as u8);
+        buf.extend_from_slice(&frame.timestamp_us.to_le_bytes());
+        buf.extend_from_slice(&frame.data);
+        let _ = channel.send(InvokeResponseBody::Raw(buf));
+    }
+}
+
+fn track(name: &str) -> CmdResult<Track> {
+    match name {
+        "camera" => Ok(Track::Camera),
+        "screen" => Ok(Track::Screen),
+        _ => Err(format!("unknown track {name:?}")),
+    }
+}
+
+fn track_name(t: Track) -> &'static str {
+    match t {
+        Track::Camera => "camera",
+        Track::Screen => "screen",
+    }
+}
+
+fn peer_id(id: &str) -> CmdResult<PublicKey> {
+    id.parse().map_err(err)
+}
+
+#[derive(Serialize, Clone)]
+pub struct PeerDto {
+    id: String,
+    name: String,
+}
+
+impl From<CallPeer> for PeerDto {
+    fn from(p: CallPeer) -> Self {
+        Self {
+            id: p.id.to_string(),
+            name: p.name,
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+pub struct CallPeerDto {
+    id: String,
+    name: String,
+    state: MediaState,
+    relayed: bool,
+}
+
+#[derive(Serialize, Clone)]
+pub struct CallDto {
+    server_id: String,
+    state: MediaState,
+    peers: Vec<CallPeerDto>,
+    /// Microphone and speakers in use, or why audio isn't working.
+    input: Option<String>,
+    output: Option<String>,
+    audio_error: Option<String>,
+}
+
+fn call_dto(
+    active: &Active,
+    input: Option<String>,
+    output: Option<String>,
+    audio_error: Option<String>,
+) -> CallDto {
+    CallDto {
+        server_id: active.call.server().to_string(),
+        state: active.call.state(),
+        peers: active
+            .call
+            .peers()
+            .into_iter()
+            .map(|(p, state, relayed)| CallPeerDto {
+                id: p.id.to_string(),
+                name: p.name,
+                state,
+                relayed,
+            })
+            .collect(),
+        input,
+        output,
+        audio_error,
+    }
+}
+
+fn with_call<T>(app: &CallApp, f: impl FnOnce(&Active) -> T) -> CmdResult<T> {
+    let active = app.active.lock().unwrap();
+    let active = active.as_ref().ok_or("not in a call")?;
+    Ok(f(active))
+}
+
+/// Registers the channel that receives remote video frames.
+#[tauri::command]
+pub fn call_media(app: State<'_, CallApp>, channel: Channel<InvokeResponseBody>) {
+    *app.video_out.lock().unwrap() = Some(channel);
+}
+
+#[tauri::command]
+pub async fn join_call(
+    handle: AppHandle,
+    node: State<'_, Node>,
+    app: State<'_, CallApp>,
+    server_id: String,
+) -> CmdResult<CallDto> {
+    let server: ServerId = self::server_id(&server_id)?;
+    // Leave any call first, so its audio devices are free.
+    app.active.lock().unwrap().take();
+    let sink = Arc::new(Sink {
+        engine: Mutex::new(None),
+        video_out: app.video_out.clone(),
+    });
+    let call = node.join_call(server, sink.clone()).await.map_err(err)?;
+    let sender = call.clone();
+    let started = tauri::async_runtime::spawn_blocking(move || {
+        AudioEngine::start(Box::new(move |seq, packet| sender.send_audio(seq, packet)))
+    })
+    .await
+    .map_err(err)?;
+    let (engine, input, output, audio_error) = match started {
+        Ok((engine, devices)) => (Some(Arc::new(engine)), devices.input, devices.output, None),
+        Err(e) => {
+            tracing::warn!("call without audio: {e:#}");
+            (None, None, None, Some(format!("{e:#}")))
+        }
+    };
+    *sink.engine.lock().unwrap() = engine.clone();
+    let speaking = tauri::async_runtime::spawn(speaking_loop(handle, engine.clone()));
+    let active = Active {
+        call,
+        engine,
+        _speaking: speaking,
+    };
+    let dto = call_dto(&active, input, output, audio_error);
+    *app.active.lock().unwrap() = Some(active);
+    Ok(dto)
+}
+
+/// Tells the UI who is speaking, when that changes.
+async fn speaking_loop(handle: AppHandle, engine: Option<Arc<AudioEngine>>) {
+    #[derive(Serialize, Clone, PartialEq)]
+    struct Speaking {
+        me: bool,
+        peers: Vec<String>,
+    }
+    let Some(engine) = engine else { return };
+    let mut last: Option<(bool, HashSet<PublicKey>)> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tick.tick().await;
+        let (mine, peers) = engine.speaking();
+        let peers: HashSet<_> = peers.into_iter().collect();
+        if last.as_ref() == Some(&(mine, peers.clone())) {
+            continue;
+        }
+        let _ = handle.emit(
+            "call:speaking",
+            Speaking {
+                me: mine,
+                peers: peers.iter().map(|p| p.to_string()).collect(),
+            },
+        );
+        last = Some((mine, peers));
+    }
+}
+
+#[tauri::command]
+pub async fn leave_call(node: State<'_, Node>, app: State<'_, CallApp>) -> CmdResult<()> {
+    node.leave_call();
+    app.active.lock().unwrap().take();
+    Ok(())
+}
+
+/// The call we are in, for a UI that (re)loads.
+#[tauri::command]
+pub fn current_call(app: State<'_, CallApp>) -> Option<CallDto> {
+    let active = app.active.lock().unwrap();
+    active.as_ref().map(|a| call_dto(a, None, None, None))
+}
+
+#[tauri::command]
+pub fn call_presence(node: State<'_, Node>, server_id: String) -> CmdResult<Vec<PeerDto>> {
+    let server = self::server_id(&server_id)?;
+    Ok(node
+        .call_presence(server)
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+
+fn update_state(active: &Active, f: impl FnOnce(&mut MediaState)) -> MediaState {
+    let mut state = active.call.state();
+    f(&mut state);
+    active.call.set_state(state.clone());
+    state
+}
+
+#[tauri::command]
+pub fn set_muted(app: State<'_, CallApp>, muted: bool) -> CmdResult<MediaState> {
+    with_call(&app, |a| {
+        if let Some(e) = &a.engine {
+            e.set_muted(muted);
+        }
+        update_state(a, |s| s.muted = muted)
+    })
+}
+
+#[tauri::command]
+pub fn set_deafened(app: State<'_, CallApp>, deafened: bool) -> CmdResult<MediaState> {
+    with_call(&app, |a| {
+        if let Some(e) = &a.engine {
+            e.set_deafened(deafened);
+        }
+        update_state(a, |s| s.deafened = deafened)
+    })
+}
+
+#[tauri::command]
+pub fn set_noise_suppression(app: State<'_, CallApp>, on: bool) -> CmdResult<()> {
+    with_call(&app, |a| {
+        if let Some(e) = &a.engine {
+            e.set_noise_suppression(on);
+        }
+    })
+}
+
+#[tauri::command]
+pub fn set_peer_volume(app: State<'_, CallApp>, peer_id: String, volume: f32) -> CmdResult<()> {
+    let peer = self::peer_id(&peer_id)?;
+    with_call(&app, |a| {
+        if let Some(e) = &a.engine {
+            e.set_volume(peer, volume);
+        }
+    })
+}
+
+/// The webview started encoding a track.
+#[tauri::command]
+pub fn start_video(
+    app: State<'_, CallApp>,
+    track: String,
+    codec: String,
+    width: u32,
+    height: u32,
+    max_bitrate: u32,
+) -> CmdResult<MediaState> {
+    let t = self::track(&track)?;
+    with_call(&app, |a| {
+        a.call.set_max_bitrate(t, max_bitrate);
+        let info = Some(TrackInfo {
+            codec,
+            width,
+            height,
+        });
+        update_state(a, |s| match t {
+            Track::Camera => s.camera = info,
+            Track::Screen => s.screen = info,
+        })
+    })
+}
+
+#[tauri::command]
+pub fn stop_video(app: State<'_, CallApp>, track: String) -> CmdResult<MediaState> {
+    let t = self::track(&track)?;
+    with_call(&app, |a| {
+        update_state(a, |s| match t {
+            Track::Camera => s.camera = None,
+            Track::Screen => s.screen = None,
+        })
+    })
+}
+
+/// One encoded frame from the webview, as a raw body.
+#[tauri::command]
+pub async fn video_frame(app: State<'_, CallApp>, request: Request<'_>) -> CmdResult<()> {
+    let InvokeBody::Raw(body) = request.body() else {
+        return Err("expected a binary body".into());
+    };
+    if body.len() <= OUT_HEADER {
+        return Err("frame too short".into());
+    }
+    let track = match body[0] {
+        0 => Track::Camera,
+        1 => Track::Screen,
+        _ => return Err("bad track".into()),
+    };
+    let frame = VideoFrame {
+        track,
+        keyframe: body[1] & 1 != 0,
+        layer: body[2],
+        timestamp_us: u64::from_le_bytes(body[3..11].try_into().unwrap()),
+        data: Bytes::copy_from_slice(&body[OUT_HEADER..]),
+    };
+    let call = with_call(&app, |a| a.call.clone())?;
+    call.send_video(frame);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn watch(app: State<'_, CallApp>, peer_id: String, track: String, on: bool) -> CmdResult<()> {
+    let peer = self::peer_id(&peer_id)?;
+    let t = self::track(&track)?;
+    with_call(&app, |a| a.call.set_watch(peer, t, on))
+}
+
+#[tauri::command]
+pub fn request_keyframe(app: State<'_, CallApp>, peer_id: String, track: String) -> CmdResult<()> {
+    let peer = self::peer_id(&peer_id)?;
+    let t = self::track(&track)?;
+    with_call(&app, |a| a.call.request_keyframe(peer, t))
+}
+
+#[derive(Serialize, Clone)]
+struct PresenceDto {
+    server_id: String,
+    peers: Vec<PeerDto>,
+}
+
+#[derive(Serialize, Clone)]
+struct PeerEventDto {
+    peer_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<MediaState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relayed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rtt_ms: Option<u32>,
+}
+
+impl PeerEventDto {
+    fn new(peer: PublicKey) -> Self {
+        Self {
+            peer_id: peer.to_string(),
+            name: None,
+            state: None,
+            relayed: None,
+            rtt_ms: None,
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+struct TrackEventDto {
+    track: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bps: Option<u32>,
+}
+
+/// Forwards a call event to the UI.
+pub fn emit_event(handle: &AppHandle, app: &CallApp, event: CallEvent) -> tauri::Result<()> {
+    match event {
+        CallEvent::Presence { server, peers } => handle.emit(
+            "call:presence",
+            PresenceDto {
+                server_id: server.to_string(),
+                peers: peers.into_iter().map(Into::into).collect(),
+            },
+        ),
+        CallEvent::PeerJoined { peer, name } => handle.emit(
+            "call:peer-joined",
+            PeerEventDto {
+                name: Some(name),
+                ..PeerEventDto::new(peer)
+            },
+        ),
+        CallEvent::PeerLeft { peer } => {
+            if let Some(active) = app.active.lock().unwrap().as_ref()
+                && let Some(engine) = &active.engine
+            {
+                engine.remove_peer(&peer);
+            }
+            handle.emit("call:peer-left", PeerEventDto::new(peer))
+        }
+        CallEvent::PeerState { peer, state } => handle.emit(
+            "call:peer-state",
+            PeerEventDto {
+                state: Some(state),
+                ..PeerEventDto::new(peer)
+            },
+        ),
+        CallEvent::PeerLink {
+            peer,
+            relayed,
+            rtt_ms,
+        } => handle.emit(
+            "call:peer-link",
+            PeerEventDto {
+                relayed: Some(relayed),
+                rtt_ms: Some(rtt_ms),
+                ..PeerEventDto::new(peer)
+            },
+        ),
+        CallEvent::KeyframeNeeded { track } => handle.emit(
+            "call:keyframe",
+            TrackEventDto {
+                track: track_name(track),
+                bps: None,
+            },
+        ),
+        CallEvent::Bitrate { track, bps } => handle.emit(
+            "call:bitrate",
+            TrackEventDto {
+                track: track_name(track),
+                bps: Some(bps),
+            },
+        ),
+        CallEvent::Ended { server } => {
+            let mut active = app.active.lock().unwrap();
+            if active.as_ref().is_some_and(|a| a.call.server() == server) {
+                active.take();
+            }
+            handle.emit("call:ended", server.to_string())
+        }
+    }
+}
+
+impl CallApp {
+    /// Drops the call (and its audio devices) on exit.
+    pub fn leave(&self) {
+        self.active.lock().unwrap().take();
+    }
+}
