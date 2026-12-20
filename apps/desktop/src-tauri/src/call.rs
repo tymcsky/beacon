@@ -11,7 +11,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -19,8 +19,8 @@ use std::{
 use beacon_core::{PublicKey, ServerId};
 use beacon_media::{AudioEngine, DeviceChoice};
 use beacon_net::{
-    Call, CallEvent, CallPeer, LinkQuality, MediaSink, MediaState, Node, Track, TrackInfo,
-    VideoFrame,
+    Call, CallEvent, CallPeer, LinkQuality, LowRendition, MediaSink, MediaState, Node, Rendition,
+    Track, TrackInfo, VideoFrame,
 };
 use bytes::Bytes;
 use serde::Serialize;
@@ -82,6 +82,9 @@ pub struct CallApp {
     /// Worst voice loss our listeners report plus one, for the encoder's
     /// FEC; 0 until someone reports.
     audio_loss: AtomicU8,
+    /// The most upload all our video may use, in bits per second (0: no
+    /// limit), for this and later calls.
+    upload_limit: AtomicU32,
     /// Per-person volume, heard only by us (0 mutes them for us).
     volumes: Mutex<HashMap<PublicKey, f32>>,
     /// Volume of each person's screenshare sound, heard only by us.
@@ -135,6 +138,13 @@ fn track_name(t: Track) -> &'static str {
     match t {
         Track::Camera => "camera",
         Track::Screen => "screen",
+    }
+}
+
+fn rendition_name(r: Rendition) -> &'static str {
+    match r {
+        Rendition::Full => "full",
+        Rendition::Low => "low",
     }
 }
 
@@ -230,6 +240,7 @@ pub async fn join_call(
         video_out: app.video_out.clone(),
     });
     let call = node.join_call(server, sink).await.map_err(err)?;
+    call.set_upload_limit(app.upload_limit.load(Ordering::Relaxed));
     let (input, output, audio_error) = start_engine(&app, &call, &slot).await?;
     let speaking = tauri::async_runtime::spawn(speaking_loop(handle, slot.clone()));
     let active = Active {
@@ -560,6 +571,43 @@ pub fn stop_video(app: State<'_, CallApp>, track: String) -> CmdResult<MediaStat
     })
 }
 
+/// The webview can make a small version of a track, `height` pixels tall, for
+/// friends with a small tile or a weak link (0: it can't).
+#[tauri::command]
+pub fn set_low_rendition(
+    app: State<'_, CallApp>,
+    track: String,
+    height: u32,
+    max_bitrate: u32,
+) -> CmdResult<()> {
+    let t = self::track(&track)?;
+    let low = (height > 0).then_some(LowRendition {
+        height,
+        max_bps: max_bitrate,
+    });
+    with_call(&app, |a| a.call.set_low_rendition(t, low))
+}
+
+/// Caps the upload of all our video together (0: no limit).
+#[tauri::command]
+pub fn set_upload_limit(app: State<'_, CallApp>, bps: u32) {
+    app.upload_limit.store(bps, Ordering::Relaxed);
+    let _ = with_call(&app, |a| a.call.set_upload_limit(bps));
+}
+
+/// How tall we show a friend's track, in pixels (0: not visible now).
+#[tauri::command]
+pub fn set_video_size(
+    app: State<'_, CallApp>,
+    peer_id: String,
+    track: String,
+    height: u16,
+) -> CmdResult<()> {
+    let peer = self::peer_id(&peer_id)?;
+    let t = self::track(&track)?;
+    with_call(&app, |a| a.call.set_video_size(peer, t, height))
+}
+
 /// One encoded frame from the webview, as a raw body.
 #[tauri::command]
 pub async fn video_frame(app: State<'_, CallApp>, request: Request<'_>) -> CmdResult<()> {
@@ -576,6 +624,11 @@ pub async fn video_frame(app: State<'_, CallApp>, request: Request<'_>) -> CmdRe
     };
     let frame = VideoFrame {
         track,
+        rendition: if body[1] & 2 != 0 {
+            Rendition::Low
+        } else {
+            Rendition::Full
+        },
         keyframe: body[1] & 1 != 0,
         layer: body[2],
         timestamp_us: u64::from_le_bytes(body[3..11].try_into().unwrap()),
@@ -653,6 +706,7 @@ struct QualityEventDto {
 #[derive(Serialize, Clone)]
 struct TrackEventDto {
     track: &'static str,
+    rendition: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     bps: Option<u32>,
 }
@@ -708,17 +762,23 @@ pub fn emit_event(handle: &AppHandle, app: &CallApp, event: CallEvent) -> tauri:
                 quality,
             },
         ),
-        CallEvent::KeyframeNeeded { track } => handle.emit(
+        CallEvent::KeyframeNeeded { track, rendition } => handle.emit(
             "call:keyframe",
             TrackEventDto {
                 track: track_name(track),
+                rendition: rendition_name(rendition),
                 bps: None,
             },
         ),
-        CallEvent::Bitrate { track, bps } => handle.emit(
+        CallEvent::Bitrate {
+            track,
+            rendition,
+            bps,
+        } => handle.emit(
             "call:bitrate",
             TrackEventDto {
                 track: track_name(track),
+                rendition: rendition_name(rendition),
                 bps: Some(bps),
             },
         ),

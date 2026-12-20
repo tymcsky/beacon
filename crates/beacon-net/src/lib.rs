@@ -50,6 +50,7 @@ use tracing::{debug, warn};
 pub mod avatar;
 pub mod call;
 pub mod chat;
+mod congestion;
 pub mod devices;
 pub mod dm;
 pub mod friends;
@@ -61,8 +62,8 @@ pub use beacon_store::{
 };
 pub mod status;
 pub use call::{
-    CALL_ALPN, Call, CallEvent, CallPeer, Grade, LinkQuality, MediaSink, MediaState, Track,
-    TrackInfo, VideoFrame,
+    CALL_ALPN, Call, CallEvent, CallPeer, Grade, LinkQuality, LowRendition, MediaSink, MediaState,
+    Rendition, Track, TrackInfo, VideoFrame,
 };
 pub use chat::{MAX_SEARCH_RESULTS, MentionReason};
 pub use dm::DM_ALPN;
@@ -368,7 +369,7 @@ struct Inner {
     presence: Mutex<HashMap<ServerId, HashMap<PublicKey, call::PresenceEntry>>>,
     presence_task: Mutex<Option<AbortOnDropHandle<()>>>,
     /// Conversations with a sync running, and whether to run another after.
-    dm_syncs: Mutex<HashMap<ServerId, bool>>,
+    dm_syncs: Mutex<HashMap<(ServerId, dm::With), bool>>,
     dm_task: Mutex<Option<AbortOnDropHandle<()>>>,
     /// Resends unanswered friend requests.
     friend_task: Mutex<Option<AbortOnDropHandle<()>>>,
@@ -438,8 +439,12 @@ impl Node {
         // streams. BBR keeps queues short, which is what calls need: Cubic fills
         // buffers until packets drop, adding latency.
         let transport = QuicTransportConfig::builder()
-            .congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()))
+            .congestion_controller_factory(Arc::new(congestion::CallBbrConfig::default()))
             .max_concurrent_uni_streams(512u32.into())
+            // Only calls send datagrams: voice, and a screenshare's sound.
+            // On a stalled link the oldest are dropped past this, about a
+            // third of a second of both, rather than played late.
+            .datagram_send_buffer_size(16 * 1024)
             .build();
         let endpoint = builder
             .transport_config(transport)
