@@ -13,7 +13,14 @@ const state = {
   seen: new Set(), // message ids shown in the current feed
   unread: new Set(), // server ids with messages not yet seen
   members: new Map(), // author id -> { name, last } for the current server
+  view: localStorage.getItem("beacon.view") === "call" ? "call" : "chat", // what the main area shows
+  // Servers whose text chat / call entries are shown in the sidebar.
+  expanded: new Set(JSON.parse(localStorage.getItem("beacon.expanded") || "[]")),
 };
+
+function saveExpanded() {
+  localStorage.setItem("beacon.expanded", JSON.stringify([...state.expanded]));
+}
 
 function showError(e) {
   const el = $("error");
@@ -59,25 +66,112 @@ function newAvatar(id, name, cls = "") {
   return avatar(el, id, name);
 }
 
+function svgIcon(name) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(ns, "use");
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
+}
+
+// Each server is a group: a header that expands or collapses it, then its
+// two entries, the text chat and the call. The main area shows whichever
+// entry is selected.
 function renderServers() {
   const list = $("server-list");
   list.replaceChildren();
+  const callServer = typeof CallUI !== "undefined" ? CallUI.serverId() : null;
   for (const s of state.servers) {
-    const b = document.createElement("button");
     const active = s.id === state.current;
-    const inCall = typeof CallUI !== "undefined" && CallUI.serverId() === s.id;
+    const open = state.expanded.has(s.id);
+    const unread = state.unread.has(s.id);
+    const group = document.createElement("div");
+    group.className = "server-group" + (open ? " open" : "");
+
+    const b = document.createElement("button");
     b.className =
-      "server" + (active ? " active" : "") + (state.unread.has(s.id) ? " unread" : "") + (inCall ? " in-call" : "");
+      "server" + (active ? " active" : "") + (unread && !open ? " unread" : "") + (callServer === s.id ? " in-call" : "");
     b.dataset.id = s.id;
-    if (active) b.setAttribute("aria-current", "true");
     b.title = s.name;
+    b.setAttribute("aria-expanded", String(open));
     const name = document.createElement("span");
     name.className = "server-name";
     name.textContent = s.name;
-    b.append(newAvatar(s.id, s.name), name);
-    b.addEventListener("click", () => selectServer(s.id));
-    list.append(b);
+    const chevron = svgIcon("chevron");
+    chevron.classList.add("sm", "chevron");
+    b.append(newAvatar(s.id, s.name), name, chevron);
+    b.addEventListener("click", () => {
+      if (active || !open) toggleExpanded(s.id, !open);
+      if (!active) selectServer(s.id);
+    });
+    group.append(b);
+
+    if (open) {
+      const items = document.createElement("div");
+      items.className = "channels";
+      const people = typeof CallUI !== "undefined" ? CallUI.presence(s.id) : [];
+      const entry = (view, icon, label) => {
+        const c = document.createElement("button");
+        const selected = active && state.view === view;
+        c.className = "channel" + (selected ? " selected" : "");
+        if (selected) c.setAttribute("aria-current", "page");
+        const text = document.createElement("span");
+        text.className = "channel-name";
+        text.textContent = label;
+        c.append(svgIcon(icon), text);
+        c.addEventListener("click", () => selectServer(s.id, view));
+        items.append(c);
+        return c;
+      };
+      const chat = entry("chat", "hash", "Text chat");
+      if (unread) chat.classList.add("unread");
+      const voice = entry("call", "volume", "Voice & video");
+      if (callServer === s.id) voice.classList.add("live");
+      if (people.length) {
+        const count = document.createElement("span");
+        count.className = "channel-count";
+        count.textContent = people.length;
+        count.title = `${people.length} in the call`;
+        voice.append(count);
+        // Who's in the call, so friends can see it without opening it.
+        const who = document.createElement("div");
+        who.className = "channel-people";
+        for (const p of people.slice(0, 6)) {
+          const row = document.createElement("div");
+          row.className = "channel-person";
+          const n = document.createElement("span");
+          n.textContent = p.id === state.me?.id ? `${p.name} (you)` : p.name;
+          row.append(newAvatar(p.id, p.name, "xs"), n);
+          who.append(row);
+        }
+        if (people.length > 6) {
+          const more = document.createElement("div");
+          more.className = "channel-person more";
+          more.textContent = `and ${people.length - 6} more`;
+          who.append(more);
+        }
+        items.append(who);
+      }
+      group.append(items);
+    }
+    list.append(group);
   }
+}
+
+function toggleExpanded(id, open) {
+  if (open) state.expanded.add(id);
+  else state.expanded.delete(id);
+  saveExpanded();
+  renderServers();
+}
+
+function renderView() {
+  const s = currentServer();
+  $("app").classList.toggle("view-call", !!s && state.view === "call");
+  $("app").classList.toggle("view-chat", !s || state.view === "chat");
 }
 
 function addServer(s) {
@@ -118,16 +212,31 @@ async function loadServers() {
   await selectServer(state.current);
 }
 
-async function selectServer(id) {
+// Shows a server, and optionally switches between its text chat and call.
+async function selectServer(id, view) {
   closeMenu();
+  const changed = id !== state.current;
   state.current = id;
-  if (id) state.unread.delete(id);
+  if (view) {
+    state.view = view;
+    localStorage.setItem("beacon.view", view);
+  }
+  if (id) {
+    state.expanded.add(id);
+    saveExpanded();
+  }
+  if (id && state.view === "chat") {
+    state.unread.delete(id);
+    // A new server's feed marks itself read once it has placed the divider.
+    if (!changed) markRead(id);
+  }
   localStorage.setItem("beacon.server", id ?? "");
   renderServers();
   renderHeader();
+  renderView();
   if (typeof CallUI !== "undefined") CallUI.onServer(id);
-  await loadMessages();
-  if (id) $("message-input").focus();
+  if (changed || !view) await loadMessages();
+  if (id && state.view === "chat") $("message-input").focus();
 }
 
 // ---- messages ----
@@ -230,7 +339,7 @@ async function loadMessages() {
     }
     appendMessage(m);
   }
-  markRead(id);
+  if (state.view === "chat") markRead(id);
   (firstNew ?? list.lastElementChild)?.scrollIntoView({ block: firstNew ? "center" : "end" });
 }
 
@@ -425,9 +534,15 @@ $("name-form").addEventListener("submit", safe(async (e) => {
 // ---- events from the node ----
 
 listen("chat:message", ({ payload: m }) => {
-  if (m.server_id === state.current) {
+  if (m.server_id === state.current && state.view === "chat") {
     appendMessage(m);
     if (document.hasFocus()) markRead(m.server_id);
+  } else if (m.server_id === state.current) {
+    appendMessage(m);
+    if (!m.mine && !state.unread.has(m.server_id)) {
+      state.unread.add(m.server_id);
+      renderServers();
+    }
   } else if (!m.mine && !state.unread.has(m.server_id)) {
     state.unread.add(m.server_id);
     renderServers();
@@ -442,7 +557,9 @@ listen("chat:peers", ({ payload }) => {
   if (s.id === state.current) renderHeader();
 });
 
-window.addEventListener("focus", () => markRead(state.current));
+window.addEventListener("focus", () => {
+  if (state.view === "chat") markRead(state.current);
+});
 
 listen("chat:reload", () => loadMessages());
 

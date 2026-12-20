@@ -629,7 +629,12 @@ const CallUI = (() => {
     }
   }
 
+  let shownCallServer = null;
   function render() {
+    if (shownCallServer !== st.server) {
+      shownCallServer = st.server;
+      renderServers(); // the call's entry in the sidebar turns green
+    }
     const here = !!st.server && st.server === state.current;
     $("app").classList.toggle("in-call", here);
     $("lobby").hidden = here;
@@ -719,7 +724,7 @@ const CallUI = (() => {
   $("join-call").addEventListener("click", safe(join));
   $("call-bar-leave").addEventListener("click", safe(leave));
   $("call-bar-mic").addEventListener("click", safe(toggleMute));
-  $("call-bar-go").addEventListener("click", () => st.server && selectServer(st.server));
+  $("call-bar-go").addEventListener("click", () => st.server && selectServer(st.server, "call"));
   document.querySelector(".call-controls").addEventListener(
     "click",
     safe(async (e) => {
@@ -821,6 +826,7 @@ const CallUI = (() => {
 
   listen("call:presence", ({ payload }) => {
     st.presence.set(payload.server_id, payload.peers);
+    renderServers();
     if (payload.server_id === state.current) render();
   });
   listen("call:peer-joined", ({ payload }) => {
@@ -867,6 +873,17 @@ const CallUI = (() => {
 
   // Called by main.js when the shown server changes.
   async function onServer(id) {
+    // Who's in each server's call, for the sidebar.
+    for (const s of state.servers) {
+      if (s.id === id || st.presence.has(s.id)) continue;
+      st.presence.set(s.id, []);
+      invoke("call_presence", { serverId: s.id })
+        .then((p) => {
+          st.presence.set(s.id, p);
+          renderServers();
+        })
+        .catch(() => {});
+    }
     if (id && !st.presence.has(id)) {
       try {
         st.presence.set(id, await invoke("call_presence", { serverId: id }));
@@ -874,6 +891,7 @@ const CallUI = (() => {
         // shown as empty
       }
     }
+    renderServers();
     render();
   }
 
@@ -902,6 +920,7 @@ const CallUI = (() => {
   return {
     onServer,
     render,
+    presence: (id) => st.presence.get(id) ?? [],
     serverId: () => st.server,
   };
 })();
