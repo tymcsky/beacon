@@ -65,6 +65,7 @@ fn ticket_roundtrip() {
         peers: vec![EndpointAddr::from(
             beacon_core::SecretKey::generate().public(),
         )],
+        expiry: None,
     };
     let text = ticket.to_string();
     assert!(text.starts_with("beacon"));
@@ -103,6 +104,7 @@ fn tickets_work_across_versions() {
     let new = Ticket {
         server: Server::create(beacon_core::SecretKey::generate().public(), "squad"),
         peers: vec![peer],
+        expiry: None,
     };
     let text = new.to_string();
     let bytes = data_encoding::BASE32_NOPAD
@@ -298,6 +300,170 @@ async fn leaving_reaches_everyone_and_rejoining_wins() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
     c.shutdown().await.unwrap();
+}
+
+#[test]
+fn invites_expire_and_the_expiry_cant_be_changed() {
+    let key = beacon_core::SecretKey::generate();
+    let server = Server::create(key.public(), "squad");
+    let mut ticket = Ticket {
+        server: server.clone(),
+        peers: vec![],
+        expiry: Some(beacon_core::InviteExpiry::new(&key, server.id, 1)),
+    };
+    let parsed: Ticket = ticket.to_string().parse().unwrap();
+    assert!(parsed.expired());
+    // Invites from the version before expiry still read fine, and that
+    // version can read new ones.
+    #[derive(Serialize, Deserialize)]
+    struct V2 {
+        server: (ServerId, String),
+        peers: Vec<EndpointAddr>,
+        owner: Option<ServerOwner>,
+    }
+    let decode = |t: &Ticket| {
+        let text = t.to_string();
+        data_encoding::BASE32_NOPAD
+            .decode(text["beacon".len()..].to_ascii_uppercase().as_bytes())
+            .unwrap()
+    };
+    let v2: V2 = postcard::from_bytes(&decode(&ticket)).unwrap();
+    assert_eq!(v2.owner, server.owner);
+    let mut text = data_encoding::BASE32_NOPAD.encode(&postcard::to_stdvec(&v2).unwrap());
+    text.make_ascii_lowercase();
+    let old: Ticket = format!("beacon{text}").parse().unwrap();
+    assert!(old.expiry.is_none() && !old.expired());
+    // Pushing the expiry out breaks the signature.
+    ticket.expiry.as_mut().unwrap().expires_at_ms = u64::MAX;
+    assert!(ticket.to_string().parse::<Ticket>().is_err());
+}
+
+async fn wait_removed(rx: &mut broadcast::Receiver<Event>, server: ServerId) -> bool {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::Removed {
+                server: s, banned, ..
+            } = rx.recv().await.unwrap()
+                && s == server
+            {
+                return banned;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting to be removed")
+}
+
+fn standing(node: &Node, server: ServerId, who: PublicKey) -> Option<beacon_store::Standing> {
+    node.roster(server)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.member == who)
+        .map(|e| e.standing)
+}
+
+async fn wait_standing(
+    node: &Node,
+    server: ServerId,
+    who: PublicKey,
+    want: beacon_store::Standing,
+) {
+    tokio::time::timeout(WAIT, async {
+        while standing(node, server, who) != Some(want) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {want:?}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kicks_and_bans_hold_across_peers() {
+    use beacon_store::Standing;
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let server = a.create_server("squad").await.unwrap();
+    let ticket = a.ticket(server.id).unwrap().to_string();
+    let b = node(&dir, "bob").await;
+    let sam = node(&dir, "sam").await;
+    let mut b_rx = b.subscribe();
+    let mut sam_rx = sam.subscribe();
+    b.join(&ticket).await.unwrap();
+    sam.join(&ticket).await.unwrap();
+    wait_online(&mut b_rx, server.id).await;
+    wait_online(&mut sam_rx, server.id).await;
+    sam.send(server.id, "hi from sam").await.unwrap();
+    recv_body(&mut b_rx, server.id, "hi from sam").await;
+    wait_standing(&a, server.id, sam.id(), Standing::Joined).await;
+
+    // Only the creator moderates, and not themselves.
+    assert!(
+        b.moderate(server.id, sam.id(), ModKind::Kick)
+            .await
+            .is_err()
+    );
+    assert!(a.moderate(server.id, a.id(), ModKind::Ban).await.is_err());
+
+    // A kick removes Sam, who can come back with an invite.
+    a.moderate(server.id, sam.id(), ModKind::Kick)
+        .await
+        .unwrap();
+    assert!(!wait_removed(&mut sam_rx, server.id).await);
+    assert!(sam.servers().unwrap().is_empty());
+    wait_standing(&b, server.id, sam.id(), Standing::Kicked).await;
+    sam.join(&ticket).await.unwrap();
+    wait_standing(&a, server.id, sam.id(), Standing::Joined).await;
+    wait_standing(&b, server.id, sam.id(), Standing::Joined).await;
+
+    // A ban removes Sam and hides what Sam wrote.
+    a.moderate(server.id, sam.id(), ModKind::Ban).await.unwrap();
+    assert!(wait_removed(&mut sam_rx, server.id).await);
+    wait_standing(&b, server.id, sam.id(), Standing::Banned).await;
+    assert!(!bodies(&b, server.id).contains(&"hi from sam".to_string()));
+
+    // A fresh invite from Bob doesn't get Sam back in: Bob refuses Sam's
+    // sync and tells Sam why.
+    let from_bob = b.ticket(server.id).unwrap().to_string();
+    sam.join(&from_bob).await.unwrap();
+    assert!(wait_removed(&mut sam_rx, server.id).await);
+    assert!(sam.servers().unwrap().is_empty());
+
+    // Unbanned, Sam can come back.
+    a.moderate(server.id, sam.id(), ModKind::Unban)
+        .await
+        .unwrap();
+    wait_standing(&b, server.id, sam.id(), Standing::Left).await;
+    sam.join(&b.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_standing(&b, server.id, sam.id(), Standing::Joined).await;
+    assert!(bodies(&b, server.id).contains(&"hi from sam".to_string()));
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    sam.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expired_invites_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let server = a.create_server("squad").await.unwrap();
+    let b = node(&dir, "bob").await;
+    let expired = a
+        .ticket_expiring(server.id, Some(Duration::ZERO))
+        .unwrap()
+        .to_string();
+    let err = b.join(&expired).await.unwrap_err().to_string();
+    assert!(err.contains("expired"), "{err}");
+    assert!(b.servers().unwrap().is_empty());
+    let fresh = a
+        .ticket_expiring(server.id, Some(Duration::from_secs(3600)))
+        .unwrap()
+        .to_string();
+    b.join(&fresh).await.unwrap();
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

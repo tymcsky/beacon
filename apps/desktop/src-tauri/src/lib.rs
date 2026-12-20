@@ -66,6 +66,13 @@ impl ServerDto {
 }
 
 #[derive(Serialize, Clone)]
+struct RemovedDto {
+    server_id: String,
+    name: String,
+    banned: bool,
+}
+
+#[derive(Serialize, Clone)]
 struct DeletedDto {
     server_id: String,
     name: String,
@@ -177,11 +184,40 @@ async fn join_server(node: State<'_, Node>, ticket: String) -> CmdResult<ServerD
 }
 
 #[tauri::command]
-async fn invite(node: State<'_, Node>, server_id: String) -> CmdResult<String> {
+async fn invite(
+    node: State<'_, Node>,
+    server_id: String,
+    expires_in_secs: Option<u64>,
+) -> CmdResult<String> {
     // Wait for a home relay so friends outside our network can reach us.
     node.online().await;
-    let ticket = node.ticket(self::server_id(&server_id)?).map_err(err)?;
+    let ticket = node
+        .ticket_expiring(
+            self::server_id(&server_id)?,
+            expires_in_secs.map(std::time::Duration::from_secs),
+        )
+        .map_err(err)?;
     Ok(ticket.to_string())
+}
+
+/// Kicks, bans or unbans someone. Only the server's creator can.
+#[tauri::command]
+async fn moderate(
+    node: State<'_, Node>,
+    server_id: String,
+    member_id: String,
+    action: String,
+) -> CmdResult<()> {
+    let kind = match action.as_str() {
+        "kick" => beacon_core::ModKind::Kick,
+        "ban" => beacon_core::ModKind::Ban,
+        "unban" => beacon_core::ModKind::Unban,
+        _ => return Err(format!("unknown action {action}")),
+    };
+    let target: beacon_core::PublicKey = member_id.parse().map_err(err)?;
+    node.moderate(self::server_id(&server_id)?, target, kind)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -193,8 +229,10 @@ async fn leave_server(node: State<'_, Node>, server_id: String) -> CmdResult<()>
 struct MemberDto {
     id: String,
     name: String,
-    /// False once they left (until they rejoin).
+    /// True while they're in the server.
     joined: bool,
+    /// "joined", "left", "kicked" or "banned".
+    standing: &'static str,
     at_ms: u64,
 }
 
@@ -223,14 +261,23 @@ fn server_info(node: State<'_, Node>, server_id: String) -> CmdResult<ServerInfo
         .find(|s| s.id == id)
         .ok_or_else(|| "unknown server".to_string())?;
     let members = node
-        .members(id)
+        .roster(id)
         .map_err(err)?
         .into_iter()
-        .map(|m| MemberDto {
-            id: m.member.to_string(),
-            name: beacon_core::display_safe(&m.name, beacon_core::MAX_NAME_CHARS),
-            joined: m.joined,
-            at_ms: m.at_ms,
+        .map(|m| {
+            use beacon_net::Standing;
+            MemberDto {
+                id: m.member.to_string(),
+                name: beacon_core::display_safe(&m.name, beacon_core::MAX_NAME_CHARS),
+                joined: m.standing == Standing::Joined,
+                standing: match m.standing {
+                    Standing::Joined => "joined",
+                    Standing::Left => "left",
+                    Standing::Kicked => "kicked",
+                    Standing::Banned => "banned",
+                },
+                at_ms: m.at_ms,
+            }
         })
         .collect();
     Ok(ServerInfoDto {
@@ -319,6 +366,18 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
                     PeersDto {
                         server_id: server.to_string(),
                         online: node.online_peers(server),
+                    },
+                ),
+                Event::Removed {
+                    server,
+                    name,
+                    banned,
+                } => app.emit(
+                    "server:removed",
+                    RemovedDto {
+                        server_id: server.to_string(),
+                        name: beacon_core::display_safe(&name, beacon_net::MAX_SERVER_NAME_CHARS),
+                        banned,
                     },
                 ),
                 Event::ServerDeleted { server, name } => app.emit(
@@ -456,6 +515,7 @@ pub fn run() {
             delete_server,
             can_delete_server,
             server_info,
+            moderate,
             messages,
             send_message,
             media::add_media,

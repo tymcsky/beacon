@@ -559,13 +559,30 @@ $("join-form").addEventListener("submit", safe(async (e) => {
   await selectServer(s.id);
 }));
 
-const openInvite = safe(async () => {
+// Makes an invite that stops working after the chosen time.
+async function makeInvite() {
   const ta = $("invite-ticket");
   ta.value = "Getting an address friends can reach…";
-  $("invite-dialog").showModal();
-  ta.value = await call("invite", { serverId: state.current });
+  const secs = $("invite-expiry").value;
+  const id = state.current;
+  const ticket = await call("invite", {
+    serverId: id,
+    expiresInSecs: secs ? Number(secs) : null,
+  });
+  if (state.current !== id) return;
+  ta.value = ticket;
   ta.select();
+}
+
+const openInvite = safe(async () => {
+  $("invite-expiry").value = localStorage.getItem("beacon.inviteExpiry") ?? "604800";
+  $("invite-dialog").showModal();
+  await makeInvite();
 });
+$("invite-expiry").addEventListener("change", safe(async () => {
+  localStorage.setItem("beacon.inviteExpiry", $("invite-expiry").value);
+  await makeInvite();
+}));
 $("invite").addEventListener("click", openInvite);
 
 $("copy-invite").addEventListener("click", safe(async () => {
@@ -648,19 +665,20 @@ function renderSettings(info) {
     : info.creator_id === state.me?.id
       ? "You made this server"
       : `Made by ${creator?.name ?? `#${info.creator_id.slice(0, 6)}`}`;
-  const joined = info.members.filter((m) => m.joined);
-  const left = info.members.filter((m) => !m.joined);
+  const joined = info.members.filter((m) => m.standing === "joined");
+  const gone = info.members.filter((m) => m.standing === "left" || m.standing === "kicked");
+  const banned = info.members.filter((m) => m.standing === "banned");
   $("ss-count").textContent = String(joined.length);
-  const list = $("ss-members");
-  list.replaceChildren();
-  for (const m of [...joined, ...left]) {
+  const mod = info.can_delete;
+  const row = (m) => {
+    const me = m.id === state.me?.id;
     const li = document.createElement("li");
-    li.className = "member" + (m.id === state.me?.id ? " me" : "") + (m.joined ? "" : " left");
+    li.className = "member" + (me ? " me" : "") + (m.standing === "joined" ? "" : " left");
     const text = document.createElement("div");
     text.className = "member-text";
     const name = document.createElement("div");
     name.className = "member-name";
-    name.textContent = m.name;
+    name.textContent = m.name || `#${m.id.slice(0, 6)}`;
     name.title = m.id;
     if (m.id === info.creator_id) {
       const badge = document.createElement("span");
@@ -670,12 +688,41 @@ function renderSettings(info) {
     }
     const sub = document.createElement("div");
     sub.className = "member-sub";
-    sub.textContent = m.joined
-      ? (m.id === state.me?.id ? "You · " : "") + `joined ${fmtTime(m.at_ms)}`
-      : `Left ${fmtTime(m.at_ms)}`;
+    sub.textContent = {
+      joined: (me ? "You · " : "") + `joined ${fmtTime(m.at_ms)}`,
+      left: `Left ${fmtTime(m.at_ms)}`,
+      kicked: `Removed ${fmtTime(m.at_ms)}`,
+      banned: `Banned ${fmtTime(m.at_ms)}`,
+    }[m.standing];
     text.append(name, sub);
     li.append(newAvatar(m.id, m.name, "sm"), text);
-    list.append(li);
+    // The creator can remove anyone but themselves.
+    if (mod && !me) {
+      const actions = document.createElement("div");
+      actions.className = "member-actions";
+      const button = (label, action, cls) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn sm " + cls;
+        b.textContent = label;
+        b.addEventListener("click", () => confirmModerate(info, m, action));
+        actions.append(b);
+      };
+      if (m.standing === "joined") button("Remove", "kick", "ghost");
+      if (m.standing === "banned") button("Unban", "unban", "ghost");
+      else button("Ban", "ban", "danger-outline");
+      li.append(actions);
+    }
+    return li;
+  };
+  $("ss-members").replaceChildren(...[...joined, ...gone].map(row));
+  $("ss-banned").replaceChildren(...banned.map(row));
+  $("ss-banned-count").textContent = String(banned.length);
+  $("ss-banned-wrap").hidden = banned.length === 0;
+  // What banned people wrote disappears from the feed too.
+  const hidden = new Set(banned.map((m) => m.id));
+  for (const el of $("messages").querySelectorAll(".message")) {
+    if (hidden.has(el.dataset.author)) el.remove();
   }
   $("ss-delete-row").hidden = !info.can_delete;
   $("ss-delete-why").textContent = info.legacy
@@ -700,6 +747,45 @@ async function loadRoster() {
     // The server may have just been left or deleted.
   }
 }
+
+// Asks before kicking, banning or unbanning someone.
+function confirmModerate(info, m, action) {
+  const who = m.name || "them";
+  const text = {
+    kick: [
+      `Remove ${who}?`,
+      `${who} is removed from ${info.name} for everyone. They can come back if someone sends them an invite.`,
+      "Remove",
+    ],
+    ban: [
+      `Ban ${who}?`,
+      `${who} is removed from ${info.name} and can't rejoin, even with an invite. What they wrote is hidden. Friends who are offline catch up when they connect.`,
+      "Ban",
+    ],
+    unban: [
+      `Unban ${who}?`,
+      `${who} can rejoin ${info.name} if someone sends them an invite. What they wrote shows again.`,
+      "Unban",
+    ],
+  }[action];
+  $("confirm-title").textContent = text[0];
+  $("confirm-text").textContent = text[1];
+  $("confirm-ok").textContent = text[2];
+  $("confirm-ok").className = "btn " + (action === "unban" ? "primary" : "danger");
+  confirmModerate.pending = async () => {
+    await call("moderate", { serverId: info.id, memberId: m.id, action });
+    await loadRoster();
+    if (action === "unban") await loadMessages();
+  };
+  $("confirm-dialog").showModal();
+}
+
+$("confirm-ok").addEventListener("click", safe(async () => {
+  $("confirm-dialog").close();
+  const run = confirmModerate.pending;
+  confirmModerate.pending = null;
+  if (run) await run();
+}));
 
 $("ss-invite").addEventListener("click", () => {
   $("server-settings").close();
@@ -857,6 +943,17 @@ listen("chat:reload", () => loadMessages());
 
 listen("server:members", ({ payload }) => {
   if (payload.server_id === state.current) loadRoster();
+});
+
+listen("server:removed", async ({ payload }) => {
+  if (!state.servers.some((s) => s.id === payload.server_id)) return;
+  await removeServer(payload.server_id);
+  const name = payload.name || "a server";
+  showError(
+    payload.banned
+      ? `You were banned from ${name}.`
+      : `You were removed from ${name}. You can come back if someone sends you an invite.`,
+  );
 });
 
 listen("server:deleted", async ({ payload }) => {
