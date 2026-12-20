@@ -18,7 +18,7 @@ call. Only the selected one is shown.
   Your profile card sits at the bottom, with the call bar above it while
   you're in a call.
 - **Top bar**: server avatar and name. The name opens the server menu
-  (invite, leave). Invite, and in text chat the members toggle, sit on the
+  (invite, leave, and delete for the server's creator). Invite, and in text chat the members toggle, sit on the
   right.
 - **Text chat** (`.app.view-chat`): the feed (avatars, grouping within
   5 minutes, a "New messages" divider, the composer) and the members panel.

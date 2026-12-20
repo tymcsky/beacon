@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 beacon-core.workspace = true
 loro = "1.21"
+postcard = { version = "1", features = ["use-std"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 thiserror = "2"
 
