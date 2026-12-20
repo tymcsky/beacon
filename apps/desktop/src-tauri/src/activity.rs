@@ -67,6 +67,8 @@ pub struct Prefs {
     pub notify_messages: bool,
     pub notify_calls: bool,
     pub notify_dms: bool,
+    /// Closing the window hides Beacon to the tray instead of quitting.
+    pub close_to_tray: bool,
 }
 
 impl Default for Prefs {
@@ -78,6 +80,7 @@ impl Default for Prefs {
             notify_messages: false,
             notify_calls: true,
             notify_dms: true,
+            close_to_tray: true,
         }
     }
 }
@@ -436,8 +439,11 @@ impl Activity {
 
 /// True when Beacon's window is in front and not minimized.
 fn window_in_front(app: &AppHandle) -> bool {
-    app.get_webview_window("main")
-        .is_some_and(|w| w.is_focused().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
+    app.get_webview_window("main").is_some_and(|w| {
+        w.is_visible().unwrap_or(true)
+            && w.is_focused().unwrap_or(false)
+            && !w.is_minimized().unwrap_or(false)
+    })
 }
 
 /// A message's text for a notification: display-safe, on one line, cut
