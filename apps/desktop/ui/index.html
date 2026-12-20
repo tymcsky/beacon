@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Beacon</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="themes.css" />
+  <script src="themes.js"></script>
 </head>
 <body>
   <!-- Icons, used with <svg><use href="#i-name"/></svg>. -->
@@ -203,6 +205,8 @@
       <label class="field">Display name
         <input id="name-input" maxlength="64" required />
       </label>
+      <div class="settings-section">Theme</div>
+      <div class="theme-picker" id="theme-picker" role="radiogroup" aria-label="Theme"></div>
       <div class="settings-section">Voice</div>
       <label class="field">Microphone
         <select id="mic-select"></select>
@@ -218,7 +222,7 @@
       <label class="field">Camera
         <select id="camera-select"></select>
       </label>
-      <p class="muted small">Device changes apply right away, also during a call.</p>
+      <p class="muted small">Theme and device changes apply right away, also during a call.</p>
       <div class="row">
         <button type="submit" class="btn primary">Save</button>
         <button type="button" class="btn ghost" data-close>Close</button>

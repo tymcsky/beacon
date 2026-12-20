@@ -23,6 +23,13 @@
   --accent-lo: #b86d3a;
   --accent-soft: rgba(212, 135, 79, 0.14);
   --accent-grad: linear-gradient(180deg, #d98f5a, #c97a45);
+  --on-accent: #1c1209; /* text and icons on an accent fill */
+
+  --bg-deep: #09090b;   /* call stage, me card: a step below --bg-0 */
+  --body-text: #dcdce1; /* chat message bodies */
+  --hover-wash: rgba(255, 255, 255, 0.025);
+  --danger-soft: #3a1f1f;
+  --danger-text: #f28b8a;
 
   --green: #4fb873;
   --amber: #d9a441;
@@ -74,7 +81,7 @@ button:disabled { cursor: default; }
 .btn:hover:not(:disabled) { background: var(--bg-4); }
 .btn:active:not(:disabled) { transform: translateY(1px); }
 .btn:disabled { opacity: 0.45; }
-.btn.primary { background: var(--accent-grad); color: #1c1209; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12); }
+.btn.primary { background: var(--accent-grad); color: var(--on-accent); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12); }
 .btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
 .btn.primary:disabled { box-shadow: none; }
 .btn.ghost { background: transparent; color: var(--text-2); }
@@ -161,7 +168,7 @@ button:disabled { cursor: default; }
 .me-card {
   display: flex; align-items: center; gap: 10px;
   margin: 0 -16px -12px; padding: 12px 12px 12px 16px;
-  border-top: 1px solid var(--line); background: #09090b;
+  border-top: 1px solid var(--line); background: var(--bg-deep);
 }
 .me-text { flex: 1; min-width: 0; }
 .me-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -221,8 +228,8 @@ button:disabled { cursor: default; }
   color: var(--text-2); text-align: left;
 }
 .menu button:hover { background: var(--bg-3); color: var(--text); }
-.menu button.danger { color: #f28b8a; }
-.menu button.danger:hover { background: rgba(239, 83, 80, 0.14); }
+.menu button.danger { color: var(--danger-text); }
+.menu button.danger:hover { background: color-mix(in srgb, var(--red) 14%, transparent); }
 .menu .icon { width: 18px; height: 18px; }
 
 /* ---- stage: the server's call ---- */
@@ -237,11 +244,11 @@ button:disabled { cursor: default; }
   border: 1px solid var(--line);
   background:
     radial-gradient(60% 70% at 50% 110%, hsl(var(--hue) 55% 50% / 0.18), transparent 70%),
-    linear-gradient(180deg, #17171b, #111114);
+    linear-gradient(180deg, color-mix(in srgb, var(--bg-1) 50%, var(--bg-2)), color-mix(in srgb, var(--bg-1) 60%, var(--bg-0)));
 }
 .lobby::after { /* faint grid, like light through a window */
   content: ""; position: absolute; inset: 0; pointer-events: none; opacity: 0.5;
-  background-image: linear-gradient(rgba(255, 255, 255, 0.025) 1px, transparent 1px), linear-gradient(90deg, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+  background-image: linear-gradient(var(--hover-wash) 1px, transparent 1px), linear-gradient(90deg, var(--hover-wash) 1px, transparent 1px);
   background-size: 28px 28px;
   mask-image: radial-gradient(closest-side, #000, transparent);
 }
@@ -259,11 +266,11 @@ button:disabled { cursor: default; }
 .lobby-actions { display: flex; flex-direction: column; align-items: center; gap: 16px; margin-top: 22px; }
 .lobby-actions .btn { height: 44px; padding: 0 22px; font-size: 15px; }
 .lobby-people { display: flex; align-items: center; }
-.lobby-people .avatar { width: 30px; height: 30px; font-size: 11px; border: 2px solid #141417; margin-left: -8px; }
+.lobby-people .avatar { width: 30px; height: 30px; font-size: 11px; border: 2px solid var(--bg-1); margin-left: -8px; }
 .lobby-people .avatar:first-child { margin-left: 0; }
 .lobby-people .more { margin-left: 8px; font-size: 12.5px; color: var(--text-2); }
 
-.call { height: 100%; display: flex; flex-direction: column; gap: 14px; padding: 16px; background: #09090b; }
+.call { height: 100%; display: flex; flex-direction: column; gap: 14px; padding: 16px; background: var(--bg-deep); }
 /* Tiles: video or avatar per person. A .tile.screen (a screenshare) spans
    the whole first row so the game is what everyone sees. */
 .tiles {
@@ -346,8 +353,8 @@ dialog .check { margin: 4px 0; }
   background: var(--bg-3); color: var(--text); transition: background 0.15s, filter 0.15s;
 }
 .ctrl:hover { background: var(--bg-4); }
-.ctrl.on { background: var(--accent-grad); color: #1c1209; }
-.ctrl.off { background: #3a1f1f; color: #f28b8a; }
+.ctrl.on { background: var(--accent-grad); color: var(--on-accent); }
+.ctrl.off { background: var(--danger-soft); color: var(--danger-text); }
 .ctrl.hangup { width: 68px; border-radius: 26px; background: var(--red); color: #fff; }
 .ctrl.hangup:hover { filter: brightness(1.1); }
 
@@ -365,7 +372,7 @@ dialog .check { margin: 4px 0; }
   position: relative; display: grid; grid-template-columns: 40px minmax(0, 1fr); column-gap: 14px;
   padding: 2px 10px; border-radius: var(--r-sm);
 }
-.message:hover { background: rgba(255, 255, 255, 0.025); }
+.message:hover { background: var(--hover-wash); }
 .message:not(.grouped) { margin-top: 14px; padding-top: 4px; }
 .message:first-child { margin-top: 0; }
 .message .avatar { width: 40px; height: 40px; margin-top: 2px; }
@@ -379,20 +386,20 @@ dialog .check { margin: 4px 0; }
 .author { font-weight: 650; color: var(--text); }
 .mine .author { color: var(--accent); }
 .meta time { font-size: 12px; color: var(--text-3); }
-.body { white-space: pre-wrap; overflow-wrap: anywhere; color: #dcdce1; font-size: 15px; line-height: 1.45; }
+.body { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--body-text); font-size: 15px; line-height: 1.45; }
 
 .divider {
   display: flex; align-items: center; gap: 12px; margin: 18px 10px 4px;
   color: var(--accent); font-size: 12px; font-weight: 600;
 }
-.divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: rgba(212, 135, 79, 0.5); }
+.divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: color-mix(in srgb, var(--accent) 50%, transparent); }
 
 .composer {
   display: flex; align-items: center; gap: 6px; margin: 8px 16px 16px; padding: 6px 6px 6px 16px;
   background: var(--bg-2); border: 1px solid var(--bg-3); border-radius: var(--r-lg);
   transition: border-color 0.15s;
 }
-.composer:focus-within { border-color: rgba(212, 135, 79, 0.45); }
+.composer:focus-within { border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
 .composer input { flex: 1; min-width: 0; height: 36px; border: 0; outline: 0; background: none; color: inherit; font: inherit; font-size: 15px; }
 .composer input::placeholder { color: var(--text-3); }
 .send { display: grid; place-items: center; width: 38px; height: 38px; border-radius: var(--r-md); color: var(--accent); transition: background 0.15s; }
@@ -577,7 +584,7 @@ dialog.lightbox::backdrop { background: transparent; backdrop-filter: none; }
 .toast {
   position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 20;
   max-width: min(560px, 90vw); padding: 10px 16px; border-radius: var(--r-md);
-  background: #2a1616; border: 1px solid #5c2626; color: #ffb4b2; box-shadow: var(--shadow);
+  background: color-mix(in srgb, var(--red) 14%, var(--bg-1)); border: 1px solid color-mix(in srgb, var(--red) 45%, var(--bg-1)); color: var(--danger-text); box-shadow: var(--shadow);
 }
 
 /* ---- dialogs ---- */
@@ -598,14 +605,14 @@ dialog select {
   font: inherit; color: inherit; background: var(--bg-0); border: 1px solid var(--bg-3);
   border-radius: var(--r-md); padding: 9px 10px; width: 100%; outline: 0;
 }
-dialog select:focus { border-color: rgba(212, 135, 79, 0.6); }
+dialog select:focus { border-color: color-mix(in srgb, var(--accent) 60%, transparent); }
 dialog.settings { width: min(460px, 92vw); }
 .settings-section {
   margin-top: 8px; font-size: 11.5px; font-weight: 600; letter-spacing: 0.08em;
   text-transform: uppercase; color: var(--text-3);
 }
 .small { font-size: 12.5px; }
-dialog input:focus, dialog textarea:focus { border-color: rgba(212, 135, 79, 0.6); }
+dialog input:focus, dialog textarea:focus { border-color: color-mix(in srgb, var(--accent) 60%, transparent); }
 dialog textarea { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12px; word-break: break-all; }
 dialog .row { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
 dialog .close { margin-top: 12px; width: 100%; }
