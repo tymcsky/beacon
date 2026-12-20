@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+blake3 = "1"
 data-encoding = "2"
 iroh-base = { version = "1.7", default-features = false, features = ["key"] }
 postcard = { version = "1", features = ["use-std"] }

@@ -480,6 +480,11 @@ $("copy-invite").addEventListener("click", safe(async () => {
   setTimeout(() => ($("copy-invite").textContent = "Copy"), 1500);
 }));
 
+function openDelete() {
+  $("delete-name").textContent = currentServer()?.name ?? "";
+  $("delete-dialog").showModal();
+}
+
 function openLeave() {
   $("leave-name").textContent = currentServer()?.name ?? "";
   $("leave-dialog").showModal();
@@ -495,6 +500,8 @@ function closeMenu() {
 $("server-menu-btn").addEventListener("click", (e) => {
   e.stopPropagation();
   const open = $("server-menu").hidden;
+  // Only the person who made a server can delete it.
+  $("server-menu").querySelector('[data-action="delete"]').hidden = !currentServer()?.owned;
   $("server-menu").hidden = !open;
   $("server-menu-btn").setAttribute("aria-expanded", String(open));
   if (open) $("server-menu").querySelector("button").focus();
@@ -504,6 +511,7 @@ $("server-menu").addEventListener("click", (e) => {
   closeMenu();
   if (action === "invite") openInvite();
   if (action === "leave") openLeave();
+  if (action === "delete") openDelete();
 });
 document.addEventListener("click", (e) => {
   if (!e.target.closest("#server-menu")) closeMenu();
@@ -522,6 +530,25 @@ $("confirm-leave").addEventListener("click", safe(async () => {
   state.servers = state.servers.filter((s) => s.id !== id);
   state.current = state.servers[0]?.id ?? null;
   await selectServer(state.current);
+}));
+
+// Drops a server from the list, moving to another if it was showing.
+async function removeServer(id) {
+  state.servers = state.servers.filter((s) => s.id !== id);
+  state.unread.delete(id);
+  if (state.current === id) {
+    state.current = state.servers[0]?.id ?? null;
+    await selectServer(state.current);
+  } else {
+    renderServers();
+  }
+}
+
+$("confirm-delete").addEventListener("click", safe(async () => {
+  const id = state.current;
+  $("delete-dialog").close();
+  await call("delete_server", { serverId: id });
+  await removeServer(id);
 }));
 
 function renderMe() {
@@ -579,6 +606,12 @@ window.addEventListener("focus", () => {
 });
 
 listen("chat:reload", () => loadMessages());
+
+listen("server:deleted", async ({ payload }) => {
+  if (!state.servers.some((s) => s.id === payload.server_id)) return;
+  await removeServer(payload.server_id);
+  showError(`${payload.name || "A server"} was deleted by the person who made it.`);
+});
 
 // ---- start ----
 
