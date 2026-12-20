@@ -20,7 +20,9 @@ call. Only the selected one is shown.
 - **Top bar**: server avatar and name. The name, or right-clicking a server in the
   sidebar, opens the server menu (invite, settings, leave, and delete for
   the server's creator). The gear on the right opens **Server settings**: who
-  made it, members (with who left), invite, leave and delete. Invite, and in text chat the members toggle, sit on the
+  made it, members (with who left), invite, leave and delete. Its creator
+  also gets Remove and Ban on each member, and a Banned list with Unban.
+  The invite dialog picks when the invite stops working (default 7 days). Invite, and in text chat the members toggle, sit on the
   right.
 - **Text chat** (`.app.view-chat`): the feed (avatars, grouping within
   5 minutes, a "New messages" divider, the composer) and the members panel.

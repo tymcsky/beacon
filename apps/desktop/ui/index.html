@@ -212,6 +212,14 @@
   <dialog id="invite-dialog">
     <h2>Invite friends</h2>
     <p class="muted">Send this to friends. Anyone with it can join and read the history.</p>
+    <label class="field invite-expiry">Stops working after
+      <select id="invite-expiry">
+        <option value="3600">1 hour</option>
+        <option value="86400">1 day</option>
+        <option value="604800" selected>7 days</option>
+        <option value="">Never</option>
+      </select>
+    </label>
     <textarea id="invite-ticket" rows="5" readonly></textarea>
     <div class="row">
       <button id="copy-invite" class="btn primary">Copy</button>
@@ -309,6 +317,11 @@
     </div>
     <div class="settings-section">Members — <span id="ss-count"></span></div>
     <ul id="ss-members" class="ss-members"></ul>
+    <div id="ss-banned-wrap" hidden>
+      <div class="settings-section">Banned — <span id="ss-banned-count"></span></div>
+      <p class="muted small ss-hint">Banned people can't rejoin, even with an invite, and what they wrote is hidden.</p>
+      <ul id="ss-banned" class="ss-members"></ul>
+    </div>
     <div class="settings-section">Leave or delete</div>
     <div class="ss-action">
       <div>
@@ -327,6 +340,15 @@
     <p class="muted small" id="ss-no-delete" hidden></p>
     <div class="row">
       <button type="button" class="btn ghost" data-close>Close</button>
+    </div>
+  </dialog>
+
+  <dialog id="confirm-dialog">
+    <h2 id="confirm-title"></h2>
+    <p class="muted" id="confirm-text"></p>
+    <div class="row">
+      <button id="confirm-ok" class="btn danger"></button>
+      <button class="btn ghost" data-close>Cancel</button>
     </div>
   </dialog>
 
