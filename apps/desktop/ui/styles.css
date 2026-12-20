@@ -235,6 +235,10 @@ button:disabled { cursor: default; }
 .ss-members { list-style: none; margin: 0; padding: 0; max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
 .ss-members .member { padding: 5px 6px; }
 .ss-members .member.left { opacity: 0.55; }
+.ss-members .member-actions { margin-left: auto; display: flex; gap: 6px; flex: none; position: static; transform: none; }
+.ss-members .member-text { flex: 1; }
+.ss-hint { margin: 2px 0 4px; }
+.invite-expiry { margin: 10px 0; }
 .ss-badge { font-size: 11px; font-weight: 600; color: var(--accent); margin-left: 6px; }
 .ss-action { display: flex; align-items: center; gap: 16px; padding: 10px 12px; border: 1px solid var(--bg-3); border-radius: var(--r-md); }
 .ss-action p { margin: 2px 0 0; }

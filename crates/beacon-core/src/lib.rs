@@ -384,6 +384,145 @@ impl Membership {
     }
 }
 
+/// What a moderator did to a member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModKind {
+    /// Removed from the server. They can come back with an invite.
+    Kick,
+    /// Removed, and refused from then on until unbanned.
+    Ban,
+    /// Lifts a ban. They still need an invite to come back.
+    Unban,
+}
+
+/// A moderator kicking, banning or unbanning someone, signed by the
+/// moderator. Records live in the server's shared feed, so they sync like
+/// messages and reach friends who were offline. Each peer accepts one only
+/// if its signer may moderate the server (its creator); a person's newest
+/// record decides their standing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModAction {
+    pub server: ServerId,
+    pub target: PublicKey,
+    /// The target's name, to show them in the ban list.
+    pub target_name: String,
+    pub by: PublicKey,
+    pub kind: ModKind,
+    pub at_ms: u64,
+    signature: Signature,
+}
+
+impl ModAction {
+    pub fn new(
+        key: &SecretKey,
+        server: ServerId,
+        target: PublicKey,
+        target_name: &str,
+        kind: ModKind,
+        at_ms: u64,
+    ) -> Result<Self, Error> {
+        if target_name.chars().count() > MAX_NAME_CHARS {
+            return Err(Error::NameTooLong);
+        }
+        let mut a = Self {
+            server,
+            target,
+            target_name: target_name.to_string(),
+            by: key.public(),
+            kind,
+            at_ms,
+            signature: Signature::from_bytes(&[0; Signature::LENGTH]),
+        };
+        a.signature = key.sign(&a.signed_bytes());
+        Ok(a)
+    }
+
+    /// The key this record is stored under in the feed: one per target and
+    /// time, so records are only ever added.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.target, self.at_ms)
+    }
+
+    pub fn verify(&self) -> Result<(), Error> {
+        if self.target_name.chars().count() > MAX_NAME_CHARS {
+            return Err(Error::NameTooLong);
+        }
+        self.by
+            .verify(&self.signed_bytes(), &self.signature)
+            .map_err(|_| Error::BadSignature)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("postcard encoding to a Vec cannot fail")
+    }
+
+    /// Decodes a record and checks its signature (not whether its signer
+    /// may moderate: that depends on the server).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let a: Self = postcard::from_bytes(bytes)?;
+        a.verify()?;
+        Ok(a)
+    }
+
+    /// True when this record replaces `other` as its target's standing:
+    /// newer, or as new and harsher (ban over kick over unban).
+    pub fn supersedes(&self, other: &ModAction) -> bool {
+        let rank = |k: ModKind| match k {
+            ModKind::Unban => 0,
+            ModKind::Kick => 1,
+            ModKind::Ban => 2,
+        };
+        (self.at_ms, rank(self.kind)) > (other.at_ms, rank(other.kind))
+    }
+
+    fn signed_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(&(
+            "beacon-mod-action-v1",
+            self.server,
+            self.target.as_bytes(),
+            &self.target_name,
+            self.by.as_bytes(),
+            self.kind,
+            self.at_ms,
+        ))
+        .expect("postcard encoding to a Vec cannot fail")
+    }
+}
+
+/// When an invite stops working, signed by whoever made it so the time
+/// can't be changed without breaking the invite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteExpiry {
+    pub server: ServerId,
+    pub expires_at_ms: u64,
+    pub by: PublicKey,
+    signature: Signature,
+}
+
+impl InviteExpiry {
+    pub fn new(key: &SecretKey, server: ServerId, expires_at_ms: u64) -> Self {
+        let mut e = Self {
+            server,
+            expires_at_ms,
+            by: key.public(),
+            signature: Signature::from_bytes(&[0; Signature::LENGTH]),
+        };
+        e.signature = key.sign(&e.signed_bytes());
+        e
+    }
+
+    pub fn verify(&self) -> Result<(), Error> {
+        self.by
+            .verify(&self.signed_bytes(), &self.signature)
+            .map_err(|_| Error::BadSignature)
+    }
+
+    fn signed_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(&("beacon-invite-expiry-v1", self.server, self.expires_at_ms))
+            .expect("postcard encoding to a Vec cannot fail")
+    }
+}
+
 /// Deletion of a server made before servers recorded their creator. There
 /// is no proof of who made such a server, so peers accept it from whoever
 /// wrote the server's first message, which is almost always its creator.
@@ -1023,6 +1162,40 @@ mod tests {
         assert!(tie.supersedes(&rejoin));
         assert!(!rejoin.supersedes(&tie));
         assert_ne!(join.key(), leave.key());
+    }
+
+    #[test]
+    fn mod_actions_are_signed_and_newest_wins() {
+        let (owner, target) = (SecretKey::generate(), SecretKey::generate());
+        let s = ServerId::random();
+        let t = target.public();
+        let kick = ModAction::new(&owner, s, t, "sam", ModKind::Kick, 5).unwrap();
+        assert_eq!(ModAction::from_bytes(&kick.to_bytes()).unwrap(), kick);
+        let mut forged = kick.clone();
+        forged.kind = ModKind::Ban;
+        assert!(forged.verify().is_err());
+        let mut retargeted = kick.clone();
+        retargeted.target = owner.public();
+        assert!(retargeted.verify().is_err());
+        let ban = ModAction::new(&owner, s, t, "sam", ModKind::Ban, 6).unwrap();
+        assert!(ban.supersedes(&kick));
+        let unban = ModAction::new(&owner, s, t, "sam", ModKind::Unban, 7).unwrap();
+        assert!(unban.supersedes(&ban));
+        // At the same time, the harsher one wins.
+        let tie = ModAction::new(&owner, s, t, "sam", ModKind::Ban, 7).unwrap();
+        assert!(tie.supersedes(&unban));
+        assert!(!unban.supersedes(&tie));
+    }
+
+    #[test]
+    fn invite_expiry_is_signed() {
+        let key = SecretKey::generate();
+        let s = ServerId::random();
+        let e = InviteExpiry::new(&key, s, 100);
+        assert!(e.verify().is_ok());
+        let mut longer = e.clone();
+        longer.expires_at_ms = u64::MAX;
+        assert!(longer.verify().is_err());
     }
 
     #[test]
