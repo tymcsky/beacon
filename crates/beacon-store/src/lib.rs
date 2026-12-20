@@ -18,7 +18,9 @@ use std::{
     path::Path,
 };
 
-use beacon_core::{ChatMessage, MessageId, PublicKey, SecretKey, Server, ServerId};
+use beacon_core::{
+    ChatMessage, MessageId, PublicKey, SecretKey, Server, ServerDeletion, ServerId, ServerOwner,
+};
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -155,8 +157,19 @@ impl Store {
                  server_id  BLOB NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
                  data       BLOB NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS feed_updates_server ON feed_updates(server_id, seq);",
+             CREATE INDEX IF NOT EXISTS feed_updates_server ON feed_updates(server_id, seq);
+             CREATE TABLE IF NOT EXISTS deleted_servers (
+                 id         BLOB PRIMARY KEY,
+                 deletion   BLOB NOT NULL
+             );",
         )?;
+        // Added after the first release: who created each server.
+        let has_owner: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('servers') WHERE name = 'owner'")?
+            .exists([])?;
+        if !has_owner {
+            conn.execute("ALTER TABLE servers ADD COLUMN owner BLOB", [])?;
+        }
         let mut store = Self {
             conn,
             feeds: HashMap::new(),
@@ -217,35 +230,83 @@ impl Store {
     pub fn servers(&self) -> Result<Vec<Server>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, name FROM servers ORDER BY joined_at, rowid")?;
+            .prepare("SELECT id, name, owner FROM servers ORDER BY joined_at, rowid")?;
         let rows = stmt.query_map([], |r| {
             let id: Vec<u8> = r.get(0)?;
             let name: String = r.get(1)?;
-            Ok((id, name))
+            let owner: Option<Vec<u8>> = r.get(2)?;
+            Ok((id, name, owner))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, name) = row?;
+            let (id, name, owner) = row?;
             if let Ok(id) = <[u8; 32]>::try_from(id.as_slice()) {
-                out.push(Server {
-                    id: ServerId(id),
-                    name,
-                });
+                let id = ServerId(id);
+                let owner = owner
+                    .and_then(|b| postcard::from_bytes::<ServerOwner>(&b).ok())
+                    .filter(|o| o.owns(id));
+                out.push(Server { id, name, owner });
             }
         }
         Ok(out)
     }
 
     /// Adds a server, or keeps the existing one. Returns true if it is new.
+    /// An owner that doesn't match the server id is dropped. A server we
+    /// already have but didn't know the owner of learns it.
     pub fn add_server(&mut self, server: &Server) -> Result<bool> {
+        let owner = server
+            .owner
+            .filter(|o| o.owns(server.id))
+            .map(|o| postcard::to_stdvec(&o).expect("postcard encoding to a Vec cannot fail"));
         let added = self.conn.execute(
-            "INSERT OR IGNORE INTO servers (id, name, joined_at) VALUES (?1, ?2, ?3)",
-            params![&server.id.0[..], server.name, beacon_core::now_ms() as i64],
+            "INSERT OR IGNORE INTO servers (id, name, joined_at, owner) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                &server.id.0[..],
+                server.name,
+                beacon_core::now_ms() as i64,
+                owner
+            ],
         )? > 0;
         if added {
             self.feeds.insert(server.id, Feed::new(server.id));
+        } else if owner.is_some() {
+            self.conn.execute(
+                "UPDATE servers SET owner = ?2 WHERE id = ?1 AND owner IS NULL",
+                params![&server.id.0[..], owner],
+            )?;
         }
         Ok(added)
+    }
+
+    /// Records a server's deletion by its owner and removes the server and
+    /// its history. Returns true if this device had the server.
+    pub fn delete_server(&mut self, deletion: &ServerDeletion) -> Result<bool> {
+        deletion.verify()?;
+        let server = deletion.server();
+        self.conn.execute(
+            "INSERT OR IGNORE INTO deleted_servers (id, deletion) VALUES (?1, ?2)",
+            params![&server.0[..], deletion.to_bytes()],
+        )?;
+        let had = self
+            .conn
+            .execute("DELETE FROM servers WHERE id = ?1", [&server.0[..]])?
+            > 0;
+        self.feeds.remove(&server);
+        Ok(had)
+    }
+
+    /// The owner's deletion of a server, if it was deleted.
+    pub fn deletion(&self, server: ServerId) -> Result<Option<ServerDeletion>> {
+        let bytes: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT deletion FROM deleted_servers WHERE id = ?1",
+                [&server.0[..]],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(bytes.and_then(|b| ServerDeletion::from_bytes(&b).ok()))
     }
 
     /// Leaves a server and deletes its history from this device.
@@ -429,10 +490,7 @@ mod tests {
     use super::*;
 
     fn server(store: &mut Store) -> Server {
-        let s = Server {
-            id: ServerId::random(),
-            name: "squad".into(),
-        };
+        let s = Server::create(store.secret_key().unwrap().public(), "squad");
         store.add_server(&s).unwrap();
         s
     }
@@ -536,6 +594,7 @@ mod tests {
         let other = Server {
             id: ServerId::random(),
             name: "x".into(),
+            owner: None,
         };
         let key = SecretKey::generate();
         let wrong = ChatMessage::new(&key, other.id, "e", "spoof", 1).unwrap();
@@ -547,6 +606,51 @@ mod tests {
         let update = a.export_since(s.id, &b.version(s.id).unwrap()).unwrap();
         assert!(b.import(s.id, &update).unwrap().new_messages.is_empty());
         assert!(b.messages(s.id, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleting_a_server_leaves_a_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("beacon.db");
+        let key;
+        let (s, kept);
+        {
+            let mut store = Store::open(&path).unwrap();
+            key = store.secret_key().unwrap();
+            s = server(&mut store);
+            kept = server(&mut store);
+            store.append(&msg(&key, &s, "hi", 1)).unwrap();
+            assert!(store.servers().unwrap()[0].is_owned_by(&key.public()));
+            let d = ServerDeletion::new(&key, s.owner.unwrap(), 5).unwrap();
+            assert!(store.delete_server(&d).unwrap());
+            // Hearing about it again changes nothing.
+            assert!(!store.delete_server(&d).unwrap());
+        }
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.servers().unwrap(), vec![kept]);
+        assert!(store.messages(s.id, 10).is_err());
+        assert_eq!(store.deletion(s.id).unwrap().unwrap().server(), s.id);
+    }
+
+    #[test]
+    fn owner_is_learned_but_never_forged() {
+        let mut store = Store::open_in_memory().unwrap();
+        let owner = SecretKey::generate().public();
+        let real = Server::create(owner, "squad");
+        // Joined from an invite that didn't carry the owner.
+        let bare = Server {
+            owner: None,
+            ..real.clone()
+        };
+        store.add_server(&bare).unwrap();
+        assert_eq!(store.servers().unwrap()[0].owner, None);
+        // Someone else claims it: dropped.
+        let mut forged = real.clone();
+        forged.owner.as_mut().unwrap().key = SecretKey::generate().public();
+        store.add_server(&forged).unwrap();
+        assert_eq!(store.servers().unwrap()[0].owner, None);
+        store.add_server(&real).unwrap();
+        assert!(store.servers().unwrap()[0].is_owned_by(&owner));
     }
 
     #[test]
