@@ -14,11 +14,12 @@
         "width": 1200,
         "height": 780,
         "minWidth": 800,
-        "minHeight": 500
+        "minHeight": 500,
+        "dragDropEnabled": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' beacon-media: http://beacon-media.localhost blob: data:; media-src 'self' beacon-media: http://beacon-media.localhost blob:"
     }
   },
   "bundle": {

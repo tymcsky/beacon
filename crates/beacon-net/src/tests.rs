@@ -303,3 +303,219 @@ async fn call_audio_video_and_presence() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+
+/// Waits for the next message in `server` from `author`.
+async fn recv_from(
+    rx: &mut broadcast::Receiver<Event>,
+    server: ServerId,
+    author: PublicKey,
+) -> ChatMessage {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::Message(m) = rx.recv().await.unwrap()
+                && m.server == server
+                && m.author == author
+            {
+                return m;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for a message")
+}
+
+/// Deterministic bytes that don't compress, standing in for a video.
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn media_travels_peer_to_peer_and_spreads() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let server = a.create_server("squad").await.unwrap();
+    let b = node(&dir, "bob").await;
+    let (mut a_rx, mut b_rx) = (a.subscribe(), b.subscribe());
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut a_rx, server.id).await;
+    wait_online(&mut b_rx, server.id).await;
+
+    // Alice shares a "video" with a thumbnail. Only hashes go in the message.
+    let video = noise(3 * 1024 * 1024 + 123, 1);
+    let thumb = noise(20_000, 2);
+    let (vh, vsize) = a.add_media(server.id, video.clone().into()).await.unwrap();
+    let (th, tsize) = a.add_media(server.id, thumb.clone().into()).await.unwrap();
+    let attachment = beacon_core::Attachment {
+        hash: vh,
+        size: vsize,
+        name: "clutch.mp4".into(),
+        mime: "video/mp4".into(),
+        width: 1280,
+        height: 720,
+        duration_ms: 12_000,
+        thumbnail: Some(beacon_core::Thumbnail {
+            hash: th,
+            size: tsize,
+            mime: "image/jpeg".into(),
+            width: 480,
+            height: 270,
+        }),
+    };
+    let sent = a
+        .send_with_media(server.id, "watch this", vec![attachment.clone()], &[])
+        .await
+        .unwrap();
+    assert!(
+        sent.to_bytes().len() < 1024,
+        "media must not ride in gossip"
+    );
+
+    let got = recv_body(&mut b_rx, server.id, "watch this").await;
+    assert_eq!(got.attachments, vec![attachment]);
+    assert_eq!(b.media_size(vh).await.unwrap(), None);
+    b.fetch_media(server.id, th, tsize, Some(got.author))
+        .await
+        .unwrap();
+    assert_eq!(b.read_media(th, (0, u64::MAX)).await.unwrap().1, thumb);
+    // Two fetches of the same video at once share one transfer.
+    let (r1, r2) = tokio::join!(
+        b.fetch_media(server.id, vh, vsize, Some(got.author)),
+        b.fetch_media(server.id, vh, vsize, Some(got.author)),
+    );
+    r1.unwrap();
+    r2.unwrap();
+    let (size, part) = b.read_media(vh, (1000, 2000)).await.unwrap();
+    assert_eq!(size, vsize);
+    assert_eq!(part, video[1000..2000]);
+
+    // Alice leaves. Carol joins through Bob and still gets the video, from
+    // Bob, because everyone who fetched media also serves it.
+    a.shutdown().await.unwrap();
+    let c = node(&dir, "carol").await;
+    let mut c_rx = c.subscribe();
+    c.join(&b.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    let got = recv_body(&mut c_rx, server.id, "watch this").await;
+    c.fetch_media(server.id, vh, vsize, Some(got.author))
+        .await
+        .unwrap();
+    assert_eq!(c.read_media(vh, (0, u64::MAX)).await.unwrap().1, video);
+
+    // Unknown media that nobody has fails instead of hanging.
+    let missing = beacon_core::BlobHash([3; 32]);
+    assert!(c.fetch_media(server.id, missing, 10, None).await.is_err());
+
+    b.shutdown().await.unwrap();
+    c.shutdown().await.unwrap();
+}
+
+/// Serves a page with OpenGraph tags and its image on localhost.
+async fn preview_site() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (mime, body): (&str, Vec<u8>) = match path.as_str() {
+                    "/patch" => (
+                        "text/html; charset=utf-8",
+                        br#"<html><head><title>x</title>
+                        <meta property="og:title" content="Patch 1.2 is out">
+                        <meta property="og:description" content="New map &amp; balance changes">
+                        <meta property="og:site_name" content="Game News">
+                        <meta property="og:image" content="/hero.gif">
+                        <meta name="twitter:card" content="summary_large_image">
+                        </head><body>hi</body></html>"#
+                            .to_vec(),
+                    ),
+                    "/hero.gif" | "/dance.gif" => {
+                        let mut gif = b"GIF89a\x40\x01\xf0\x00".to_vec();
+                        gif.extend(noise(5000, 9));
+                        ("image/gif", gif)
+                    }
+                    _ => ("text/plain", b"nope".to_vec()),
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn link_previews_travel_with_the_message() {
+    let site = preview_site().await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let server = a.create_server("squad").await.unwrap();
+    let b = node(&dir, "bob").await;
+    let (mut a_rx, mut b_rx) = (a.subscribe(), b.subscribe());
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut a_rx, server.id).await;
+
+    let page = format!("{site}/patch");
+    let gif = format!("{site}/dance.gif");
+    let p = a.link_preview(server.id, &page).await.unwrap();
+    assert_eq!(p.title, "Patch 1.2 is out");
+    assert_eq!(p.description, "New map & balance changes");
+    assert_eq!(p.site_name, "Game News");
+    assert!(p.large_image && !p.direct);
+    let img = p.image.clone().unwrap();
+    assert_eq!(
+        (img.mime.as_str(), img.width, img.height),
+        ("image/gif", 320, 240)
+    );
+    // A link straight to a GIF previews as the GIF itself.
+    let g = a.link_preview(server.id, &gif).await.unwrap();
+    assert!(g.direct);
+    assert!(
+        a.link_preview(server.id, &format!("{site}/other"))
+            .await
+            .is_err()
+    );
+
+    a.send_with_media(
+        server.id,
+        &format!("{page} and {gif}"),
+        vec![],
+        &[page.clone(), gif.clone()],
+    )
+    .await
+    .unwrap();
+    let got = recv_from(&mut b_rx, server.id, a.id()).await;
+    assert_eq!(got.previews, vec![p, g]);
+    // Bob gets the preview image from Alice, without visiting the site.
+    b.fetch_media(server.id, img.hash, img.size, Some(a.id()))
+        .await
+        .unwrap();
+    assert!(b.media_size(img.hash).await.unwrap().is_some());
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
