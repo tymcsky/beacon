@@ -3,6 +3,17 @@ const { listen } = window.__TAURI__.event;
 
 const $ = (id) => document.getElementById(id);
 
+// Turn off the webview's own right-click menu (back, refresh, inspect, print).
+// Text boxes keep it so cut, copy and paste still work there; our own menus
+// (like right-clicking a server) call preventDefault themselves and still open.
+document.addEventListener("contextmenu", (e) => {
+  const t = e.target instanceof Element ? e.target : null;
+  const field = t?.closest("input, textarea, [contenteditable]:not([contenteditable='false'])");
+  const typing =
+    field && (field.tagName !== "INPUT" || ["text", "search", "url", "email", "password", "number", ""].includes(field.type));
+  if (!typing) e.preventDefault();
+});
+
 // Wraps an async handler: call() already shows the error, so swallow it here.
 const safe = (fn) => (...args) => fn(...args).catch(() => {});
 
