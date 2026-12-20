@@ -46,13 +46,11 @@ use tracing::{debug, warn};
 
 pub mod avatar;
 pub mod call;
-pub mod gifs;
 pub mod media;
 mod preview;
 pub use call::{
     CALL_ALPN, Call, CallEvent, CallPeer, MediaSink, MediaState, Track, TrackInfo, VideoFrame,
 };
-pub use gifs::SharedGif;
 pub use media::{MEDIA_ALPN, MediaProgress};
 
 /// ALPN of the history sync protocol.
