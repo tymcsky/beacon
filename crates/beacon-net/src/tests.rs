@@ -665,7 +665,34 @@ async fn one_account_on_two_pcs_at_once() {
     laptop.send(dm.id, "bob's away").await.unwrap();
     recv_body(&mut a_rx, dm.id, "bob's away").await;
 
+    // With Alice's first PC off, Bob still reaches the laptop quickly.
     a.shutdown().await.unwrap();
+    let b = Node::spawn(dir.path().join("bob.db"), NetMode::LocalOnly)
+        .await
+        .unwrap();
+    let mut b_rx = b.subscribe();
+    b.join(&laptop.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut b_rx, server.id).await;
+    // Known, but nobody answers there.
+    let gone = iroh::EndpointAddr::new(alice).with_ip_addr("127.0.0.1:9".parse().unwrap());
+    b.inner.lookup.add_endpoint_info(gone);
+    let _l_call = laptop
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    let b_call = b
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    let start = std::time::Instant::now();
+    wait_until("the call link", || b_call.peers().len() == 1).await;
+    let took = start.elapsed();
+    println!("linked in {took:?}");
+    assert!(took < Duration::from_millis(2500), "took {took:?}");
+
+    b.shutdown().await.unwrap();
     laptop.shutdown().await.unwrap();
 }
 
@@ -726,6 +753,7 @@ async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
 fn video(track: Track, keyframe: bool, ts: u64) -> VideoFrame {
     VideoFrame {
         track,
+        rendition: Rendition::Full,
         keyframe,
         layer: 0,
         timestamp_us: ts,
@@ -797,7 +825,7 @@ async fn call_audio_video_and_presence() {
     wait_call_event(
         &mut a_rx,
         "bitrate for the camera",
-        |e| matches!(e, CallEvent::Bitrate { track: Track::Camera, bps } if *bps > 0),
+        |e| matches!(e, CallEvent::Bitrate { track: Track::Camera, rendition: Rendition::Full, bps } if *bps > 0),
     )
     .await;
     // A delta before any keyframe is not sent; then a keyframe and deltas
@@ -833,6 +861,7 @@ async fn call_audio_video_and_presence() {
             e,
             CallEvent::Bitrate {
                 track: Track::Camera,
+                rendition: Rendition::Full,
                 bps: 0
             }
         )
@@ -855,7 +884,7 @@ async fn call_audio_video_and_presence() {
     wait_call_event(
         &mut a_rx,
         "bitrate for the screen",
-        |e| matches!(e, CallEvent::Bitrate { track: Track::Screen, bps } if *bps > 0),
+        |e| matches!(e, CallEvent::Bitrate { track: Track::Screen, rendition: Rendition::Full, bps } if *bps > 0),
     )
     .await;
     wait_until("screen audio a->b", || {
@@ -878,6 +907,7 @@ async fn call_audio_video_and_presence() {
             e,
             CallEvent::Bitrate {
                 track: Track::Screen,
+                rendition: Rendition::Full,
                 bps: 0
             }
         )
@@ -946,6 +976,166 @@ async fn restarted_caller_gets_back_in() {
 
     stays.shutdown().await.unwrap();
     crashes.shutdown().await.unwrap();
+}
+
+/// A camera turned on after minutes of only voice shows at once. Congestion
+/// control used to take the little that voice needs for all the link can
+/// carry, and then paced the video out at that.
+#[tokio::test(flavor = "multi_thread")]
+async fn video_starts_fast_after_only_voice() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mut rx = a.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut rx, server.id).await;
+    let sink = Arc::new(Collect::default());
+    let call = a
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    let b_call = b.join_call(server.id, sink.clone()).await.unwrap();
+    wait_until("the link", || {
+        call.peers().len() == 1 && b_call.peers().len() == 1
+    })
+    .await;
+    for seq in 0..400 {
+        call.send_audio(seq, &[0; 160]);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    call.set_state(MediaState {
+        camera: Some(TrackInfo {
+            codec: "vp8".into(),
+            width: 1280,
+            height: 720,
+        }),
+        ..Default::default()
+    });
+    // 1.5 Mbps at 30 fps, with a keyframe when one is asked for.
+    let mut tick = tokio::time::interval(Duration::from_millis(33));
+    for ts in 0..90u64 {
+        tick.tick().await;
+        call.send_video(VideoFrame {
+            data: Bytes::from(vec![0; if ts % 15 == 3 { 30_000 } else { 6000 }]),
+            ..video(Track::Camera, ts % 15 == 3, ts)
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let got = sink.video.lock().unwrap().len();
+    println!("{got} of 90 frames arrived");
+    assert!(got > 80, "only {got} of 90 frames arrived");
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+/// Three in a call: who shows a camera small gets the small encoding, who
+/// shows it large the full one, and who shows nothing no video, though a
+/// screen's sound still comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn watchers_get_the_size_they_show() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let c = node(&dir, "carol").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mut rx = a.subscribe();
+    let ticket = a.ticket(server.id).unwrap().to_string();
+    b.join(&ticket).await.unwrap();
+    c.join(&ticket).await.unwrap();
+    wait_online(&mut rx, server.id).await;
+    let (b_sink, c_sink) = (Arc::new(Collect::default()), Arc::new(Collect::default()));
+    let call = a
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    let b_call = b.join_call(server.id, b_sink.clone()).await.unwrap();
+    let c_call = c.join_call(server.id, c_sink.clone()).await.unwrap();
+    wait_until("both links", || {
+        call.peers().len() == 2 && b_call.peers().len() == 2 && c_call.peers().len() == 2
+    })
+    .await;
+    // Said before the track exists: it must hold from its first frame on.
+    for track in Track::ALL {
+        b_call.set_video_size(a.id(), track, 720);
+        c_call.set_video_size(a.id(), track, 200);
+    }
+    for track in Track::ALL {
+        call.set_low_rendition(
+            track,
+            Some(LowRendition {
+                height: 360,
+                max_bps: 400_000,
+            }),
+        );
+    }
+    let info = Some(TrackInfo {
+        codec: "vp8".into(),
+        width: 1280,
+        height: 720,
+    });
+    call.set_state(MediaState {
+        camera: info.clone(),
+        screen: info,
+        ..Default::default()
+    });
+    let send = |ts: u64| {
+        for track in Track::ALL {
+            for (rendition, size) in [(Rendition::Full, 3000), (Rendition::Low, 500)] {
+                call.send_video(VideoFrame {
+                    rendition,
+                    data: Bytes::from(vec![0; size]),
+                    ..video(track, ts.is_multiple_of(10), ts)
+                });
+            }
+        }
+    };
+    let sizes = |sink: &Collect| -> Vec<usize> {
+        let v = sink.video.lock().unwrap();
+        v.iter().map(|(_, f)| f.data.len()).collect()
+    };
+    for ts in 0..60 {
+        send(ts);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    wait_until("video", || {
+        sizes(&b_sink).len() > 20 && sizes(&c_sink).len() > 20
+    })
+    .await;
+    assert!(sizes(&b_sink).iter().all(|s| *s == 3000));
+    assert!(sizes(&c_sink).iter().all(|s| *s == 500));
+
+    // Carol minimizes the window.
+    for track in Track::ALL {
+        c_call.set_video_size(a.id(), track, 0);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let shown = sizes(&c_sink).len();
+    for ts in 60..80 {
+        send(ts);
+        call.send_screen_audio(ts as u32, b"game");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(sizes(&c_sink).len(), shown, "video while hidden");
+    assert!(!c_sink.screen_audio.lock().unwrap().is_empty());
+
+    // And opens it again, large: the full one, from a keyframe.
+    c_call.set_video_size(a.id(), Track::Camera, 700);
+    let mut ts = 80;
+    wait_until("the full camera", || {
+        send(ts);
+        ts += 1;
+        sizes(&c_sink)[shown..].contains(&3000)
+    })
+    .await;
+    assert!(c_sink.video.lock().unwrap()[shown].1.keyframe);
+
+    for n in [a, b, c] {
+        n.shutdown().await.unwrap();
+    }
 }
 
 /// Waits for the next message in `server` from `author`.

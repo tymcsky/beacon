@@ -137,6 +137,23 @@ const CallUI = (() => {
     throw new Error("This system can't encode video (no WebCodecs encoder).");
   }
 
+  // The small version of a track, made beside the full one when some friend
+  // shows it in a small tile or has a weak link (Rust decides who gets which),
+  // so neither slows down or costs upload for everybody. None for text, which
+  // is unreadable small, or for video that is small already.
+  const LOW_RENDITION = {
+    camera: { width: 640, height: 360, fps: 30, bps: 400_000 },
+    screen: { width: 960, height: 540, fps: 30, bps: 900_000 },
+  };
+
+  function lowSize(kind, scalable, width, height, fps, maxBitrate) {
+    const low = LOW_RENDITION[kind];
+    if (!scalable || height < low.height * 1.3 || maxBitrate < low.bps * 1.5) return null;
+    const [w, h] = fit(width, height, low.width, low.height);
+    const rate = Math.min(fps, low.fps);
+    return { w, h, fps: rate, bps: low.bps };
+  }
+
   // Even dimensions no larger than max, keeping the aspect ratio.
   function fit(w, h, maxW, maxH) {
     const scale = Math.min(1, maxW / w, maxH / h);
@@ -243,6 +260,7 @@ const CallUI = (() => {
       forceKey: true,
       bitrate: 0,
       lastTs: -Infinity,
+      low: null,
       inflight: 0,
       chain: Promise.resolve(),
       stopped: false,
@@ -258,6 +276,7 @@ const CallUI = (() => {
       },
     });
     t.encoder.configure(config);
+    await startLow(t);
     local[kind] = t;
     track.addEventListener("ended", () => stopTrack(kind)); // e.g. "Stop sharing"
 
@@ -269,23 +288,72 @@ const CallUI = (() => {
       maxBitrate,
     });
     st.local = state;
+    await offerLow(t);
     pump(t);
     render();
   }
 
+  // Sets up the encoder for a track's small version. Going without is fine.
+  async function startLow(t) {
+    const size = lowSize(t.kind, t.scalable, t.width, t.height, t.fps, t.maxBitrate);
+    if (!size) return;
+    // The codec friends were told about must do for both.
+    const { scalabilityMode, ...base } = t.config;
+    const config = { ...base, width: size.w, height: size.h, framerate: size.fps, bitrate: size.bps };
+    try {
+      if (!(await VideoEncoder.isConfigSupported(config)).supported) return;
+      const low = {
+        config,
+        fps: size.fps,
+        width: size.w,
+        height: size.h,
+        maxBitrate: size.bps,
+        scalable: true,
+        scale: 1,
+        paused: true,
+        forceKey: true,
+        bitrate: 0,
+        lastTs: -Infinity,
+        encoder: null,
+      };
+      low.encoder = new VideoEncoder({
+        output: (chunk, meta) => sendChunk(t, chunk, meta, true),
+        error: (e) => {
+          // E.g. the GPU has no room for another encoder: the full one
+          // serves everyone, as it does without this.
+          uiLog("warn", `${t.kind} small encoder stopped: ${e?.message || e}`);
+          t.low = null;
+          offerLow(t);
+        },
+      });
+      low.encoder.configure(config);
+      t.low = low;
+    } catch (e) {
+      uiLog("warn", `no small ${t.kind} encoder: ${e?.message || e}`);
+    }
+  }
+
+  function offerLow(t) {
+    if (t.stopped || !st.server) return Promise.resolve();
+    const { height, maxBitrate } = t.low ?? { height: 0, maxBitrate: 0 };
+    return invoke("set_low_rendition", { track: t.kind, height, maxBitrate }).catch(() => {});
+  }
+
   async function pump(t) {
-    const minGap = 1e6 / t.fps - 4000; // µs, with slack for capture jitter
+    const encodeWith = (e, frame) => {
+      const minGap = 1e6 / e.fps - 4000; // µs, with slack for capture jitter
+      const late = e.paused || t.stopped || e.encoder.state !== "configured";
+      const behind = e.encoder.encodeQueueSize > 1 || t.inflight > 4;
+      // Dropping before the encoder keeps the stream decodable.
+      if (late || behind || frame.timestamp - e.lastTs < minGap) return;
+      e.lastTs = frame.timestamp;
+      const keyFrame = e.forceKey;
+      e.forceKey = false;
+      e.encoder.encode(frame, { keyFrame });
+    };
     const encode = (frame) => {
-      const late = t.paused || t.stopped || t.encoder.state !== "configured";
-      const behind = t.encoder.encodeQueueSize > 1 || t.inflight > 3;
-      if (late || behind || frame.timestamp - t.lastTs < minGap) {
-        frame.close(); // dropping before the encoder keeps the stream decodable
-        return;
-      }
-      t.lastTs = frame.timestamp;
-      const keyFrame = t.forceKey;
-      t.forceKey = false;
-      t.encoder.encode(frame, { keyFrame });
+      encodeWith(t, frame);
+      if (t.low) encodeWith(t.low, frame);
       frame.close();
     };
     if (typeof MediaStreamTrackProcessor !== "undefined") {
@@ -315,11 +383,11 @@ const CallUI = (() => {
     }
   }
 
-  function sendChunk(t, chunk, meta) {
+  function sendChunk(t, chunk, meta, low = false) {
     if (t.stopped) return;
     const buf = new Uint8Array(11 + chunk.byteLength);
     buf[0] = TRACK_ID[t.kind];
-    buf[1] = chunk.type === "key" ? 1 : 0;
+    buf[1] = (chunk.type === "key" ? 1 : 0) | (low ? 2 : 0);
     buf[2] = meta?.svc?.temporalLayerId ?? 0;
     new DataView(buf.buffer).setBigUint64(3, BigInt(Math.max(0, Math.round(chunk.timestamp))), true);
     chunk.copyTo(buf.subarray(11));
@@ -345,7 +413,7 @@ const CallUI = (() => {
     t.stopped = true;
     t.reader?.cancel().catch(() => {});
     t.stream.getTracks().forEach((x) => x.stop());
-    if (t.encoder.state !== "closed") t.encoder.close();
+    for (const e of [t.encoder, t.low?.encoder]) if (e && e.state !== "closed") e.close();
     if (kind === "screen" && st.server) call("set_screen_audio", { on: false }).catch(() => {});
     if (st.server) {
       try {
@@ -357,8 +425,8 @@ const CallUI = (() => {
     render();
   }
 
-  function setBitrate(kind, bps) {
-    const t = local[kind];
+  function setBitrate(kind, rendition, bps) {
+    const t = rendition === "low" ? local[kind]?.low : local[kind];
     if (!t) return;
     if (bps === 0) {
       t.paused = true;
@@ -378,7 +446,7 @@ const CallUI = (() => {
         // The encoder scales our frames to the new size; a new size starts
         // with a keyframe.
         t.forceKey = true;
-        uiLog("info", `${t.kind} now ${width}x${height} at ${bps} bps`);
+        uiLog("info", `${kind} now ${width}x${height} at ${bps} bps`);
       }
     }
   }
@@ -891,6 +959,7 @@ const CallUI = (() => {
     return out.concat(people);
   }
 
+  let shownShape = ""; // who is shown how, to notice when tiles change size
   let strip = null; // the column of other tiles while one is focused
 
   function renderTiles() {
@@ -971,11 +1040,70 @@ const CallUI = (() => {
         } else paused?.remove();
       }
     });
+    const shape = `${focus}|${[...tiles.keys()].join()}|${want.map((w) => (w.peer ? w.peer.state[w.screen ? "screen" : "camera"]?.height : "")).join()}`;
+    if (shape !== shownShape) {
+      shownShape = shape;
+      sizesChanged();
+    }
     if (focus) {
       if (box.children[1] !== strip) box.insertBefore(strip, box.children[1] ?? null);
       strip.hidden = inStrip === 0;
     } else strip?.remove();
   }
+
+  // ---- telling friends how large we show them ----
+  //
+  // Their app sends a small picture for a small tile, and none while we can't
+  // see it (Beacon is minimized, or shows text chat or another server).
+
+  const askedSize = new Map(); // "peer:track" -> pixels
+  let minimized = false;
+
+  // The height their picture fills on this screen, in device pixels.
+  function shownHeight(peer, track, info) {
+    const visible = !document.hidden && !minimized && st.server === state.current;
+    const el = visible && tiles.get(`${peer}:${track === "screen" ? "screen" : "person"}`);
+    const box = el && el.getBoundingClientRect();
+    if (!box || box.width < 1 || box.height < 1) return 0;
+    if (document.fullscreenElement && !document.fullscreenElement.contains(el)) return 0;
+    const height = Math.min(box.height, (box.width * info.height) / info.width);
+    return Math.min(65535, Math.max(1, Math.round(height * devicePixelRatio)));
+  }
+
+  function reportSizes() {
+    if (!st.server) return askedSize.clear();
+    for (const [peer, p] of st.peers) {
+      for (const track of TRACKS) {
+        const key = `${peer}:${track}`;
+        const info = p.state[track];
+        if (!info?.height || !info.width) continue;
+        const height = shownHeight(peer, track, info);
+        const was = askedSize.get(key);
+        // Only changes that matter.
+        if (was !== undefined && (was === 0) === (height === 0) && Math.abs(height - was) <= was * 0.1) continue;
+        askedSize.set(key, height);
+        invoke("set_video_size", { peerId: peer, track, height }).catch(() => askedSize.delete(key));
+      }
+    }
+  }
+
+  // Soon after things change. Hiding waits longer, so a quick look at the chat
+  // doesn't stop the video.
+  let sizeTimer = null;
+  function sizesChanged() {
+    clearTimeout(sizeTimer);
+    const seen = !document.hidden && !minimized && !$("call").hidden && $("call").offsetParent !== null;
+    sizeTimer = setTimeout(reportSizes, seen ? 150 : 3000);
+  }
+
+  new ResizeObserver(sizesChanged).observe($("tiles"));
+  document.addEventListener("visibilitychange", sizesChanged);
+  document.addEventListener("fullscreenchange", sizesChanged);
+  // The webview doesn't count as hidden when the window is minimized.
+  window.__TAURI__.event.listen("tauri://resize", async () => {
+    minimized = await window.__TAURI__.window.getCurrentWindow().isMinimized().catch(() => false);
+    sizesChanged();
+  });
 
   // ---- lobby, controls, sidebar bar ----
 
@@ -1110,6 +1238,8 @@ const CallUI = (() => {
   function enterCall(info) {
     st.server = info.server_id;
     st.local = info.state;
+    askedSize.clear();
+    sizesChanged();
     for (const p of info.peers) {
       applyPeerVolume(p.id);
       applyPeerVolume(p.id, "screen");
@@ -1134,6 +1264,7 @@ const CallUI = (() => {
     const was = st.server;
     st.server = null;
     st.peers.clear();
+    askedSize.clear();
     st.local = { muted: false, deafened: false, camera: null, screen: null };
     if (was) await call("leave_call").catch(() => {});
     render();
@@ -1353,6 +1484,15 @@ const CallUI = (() => {
     );
   }
   updateCameraNote();
+
+  const uploadLimit = $("upload-limit");
+  uploadLimit.value = localStorage.getItem("beacon.video.upload") ?? "0";
+  if (!uploadLimit.value) uploadLimit.value = "0";
+  const applyUploadLimit = () => invoke("set_upload_limit", { bps: Number(uploadLimit.value) }).catch(() => {});
+  uploadLimit.addEventListener("change", () => {
+    localStorage.setItem("beacon.video.upload", uploadLimit.value);
+    applyUploadLimit();
+  });
 
   $("me").addEventListener("click", () => loadDeviceSettings());
 
@@ -1601,6 +1741,7 @@ const CallUI = (() => {
   });
   listen("call:peer-left", ({ payload }) => {
     st.peers.delete(payload.peer_id);
+    for (const t of TRACKS) askedSize.delete(`${payload.peer_id}:${t}`);
     for (const t of TRACKS) closeDecoder(`${payload.peer_id}:${t}`);
     render();
   });
@@ -1627,9 +1768,11 @@ const CallUI = (() => {
     if (st.server === state.current) renderTiles();
   });
   listen("call:keyframe", ({ payload }) => {
-    if (local[payload.track]) local[payload.track].forceKey = true;
+    const t = local[payload.track];
+    const e = payload.rendition === "low" ? t?.low : t;
+    if (e) e.forceKey = true;
   });
-  listen("call:bitrate", ({ payload }) => setBitrate(payload.track, payload.bps));
+  listen("call:bitrate", ({ payload }) => setBitrate(payload.track, payload.rendition, payload.bps));
   listen("call:speaking", ({ payload }) => {
     st.speaking = { me: payload.me, peers: new Set(payload.peers) };
     if (st.server === state.current) renderTiles();
@@ -1674,6 +1817,7 @@ const CallUI = (() => {
     if (!nsInput.checked) await call("set_noise_suppression", { on: false }).catch(() => {});
     if (!aecInput.checked) await call("set_echo_cancellation", { on: false }).catch(() => {});
     await call("set_push_to_talk", { config: ptt }).catch(() => {});
+    await applyUploadLimit();
     if (overlay.on) applyOverlay();
     // After a reload while in a call, pick it up again. Our encoders are
     // gone, so turn our video off.

@@ -115,6 +115,13 @@ async fn read_frame(recv: &mut RecvStream, max: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Who a conversation is synced with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum With {
+    Them,
+    OurPcs,
+}
+
 impl Node {
     /// Every open conversation, most recently active first.
     pub fn dms(&self) -> Result<Vec<Dm>> {
@@ -172,25 +179,39 @@ impl Node {
     /// one runs, further requests make it run once more afterwards, so a
     /// message sent mid-sync still goes out.
     pub(crate) fn spawn_dm_sync(&self, id: ServerId) {
+        // Apart: our other PCs needn't wait for someone who can't be reached.
+        self.spawn_dm_sync_with(id, With::Them);
+        if self.endpoints_of(&self.id()).is_empty() {
+            return;
+        }
+        self.spawn_dm_sync_with(id, With::OurPcs);
+    }
+
+    fn spawn_dm_sync_with(&self, id: ServerId, with: With) {
+        let key = (id, with);
         {
             let mut running = self.inner.dm_syncs.lock().unwrap();
-            if let Some(again) = running.get_mut(&id) {
+            if let Some(again) = running.get_mut(&key) {
                 *again = true;
                 return;
             }
-            running.insert(id, false);
+            running.insert(key, false);
         }
         let node = self.clone();
         self.inner.rt.spawn(async move {
             loop {
-                if let Err(err) = node.dm_sync(id).await {
+                let result = match with {
+                    With::Them => node.dm_sync(id).await,
+                    With::OurPcs => node.dm_sync_our_pcs(id).await,
+                };
+                if let Err(err) = result {
                     debug!(dm = %id, "direct message sync failed: {err:#}");
                 }
                 let mut running = node.inner.dm_syncs.lock().unwrap();
-                match running.get_mut(&id) {
+                match running.get_mut(&key) {
                     Some(again) if *again => *again = false,
                     _ => {
-                        running.remove(&id);
+                        running.remove(&key);
                         return;
                     }
                 }
@@ -223,21 +244,9 @@ impl Node {
         let Some(dm) = self.dm(id)? else {
             return Ok(());
         };
-        // Our own other PCs get a copy too, so a conversation shows up on
-        // every PC we use. They don't count towards "delivered".
-        let mine = self.endpoints_of(&self.id());
-        let own = n0_future::join_all(
-            mine.iter()
-                .map(|e| self.dm_sync_with(id, *e, Some(dm.peer))),
-        );
         let endpoints = self.endpoints_of(&dm.peer);
-        let theirs = n0_future::join_all(endpoints.iter().map(|e| self.dm_sync_with(id, *e, None)));
-        let (results, own) = tokio::join!(theirs, own);
-        for r in own {
-            if let Err(err) = r {
-                debug!(dm = %id, "sync with our other PC failed: {err:#}");
-            }
-        }
+        let results =
+            n0_future::join_all(endpoints.iter().map(|e| self.dm_sync_with(id, *e, None))).await;
         let mut sent_upto = None;
         let mut last_err = None;
         for r in results {
@@ -252,6 +261,24 @@ impl Node {
         if sent_upto > dm.delivered_ms {
             self.store(|s| s.set_dm_delivered(id, sent_upto))?;
             let _ = self.inner.events.send(Event::DmDelivered { dm: id });
+        }
+        Ok(())
+    }
+
+    /// One sync with each of our own other PCs, so a conversation shows up on
+    /// every PC we use. They don't count towards "delivered".
+    async fn dm_sync_our_pcs(&self, id: ServerId) -> Result<()> {
+        let Some(dm) = self.dm(id)? else {
+            return Ok(());
+        };
+        let mine = self.endpoints_of(&self.id());
+        let syncs = mine
+            .iter()
+            .map(|e| self.dm_sync_with(id, *e, Some(dm.peer)));
+        for r in n0_future::join_all(syncs).await {
+            if let Err(err) = r {
+                debug!(dm = %id, "sync with our other PC failed: {err:#}");
+            }
         }
         Ok(())
     }
