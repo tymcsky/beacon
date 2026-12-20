@@ -289,9 +289,29 @@ impl AudioEngine {
         self.shared.mixer.lock().unwrap().push(peer, seq, packet);
     }
 
+    /// Queues a packet of a peer's screenshare audio for playback.
+    pub fn push_screen(&self, peer: PublicKey, seq: u32, packet: &[u8]) {
+        let mut mixer = self.shared.mixer.lock().unwrap();
+        Mixer::push_to(&mut mixer.screens, peer, seq, packet);
+    }
+
+    /// Forgets a peer's screenshare audio (they stopped sharing, or we
+    /// stopped watching).
+    pub fn remove_screen(&self, peer: &PublicKey) {
+        self.shared.mixer.lock().unwrap().screens.remove(peer);
+    }
+
+    /// Sets the volume of one peer's screenshare audio, 0.0 to 2.0.
+    pub fn set_screen_volume(&self, peer: PublicKey, volume: f32) {
+        let mut mixer = self.shared.mixer.lock().unwrap();
+        mixer.screen_volumes.insert(peer, volume.clamp(0.0, 2.0));
+    }
+
     /// Forgets a speaker who left.
     pub fn remove_peer(&self, peer: &PublicKey) {
-        self.shared.mixer.lock().unwrap().peers.remove(peer);
+        let mut mixer = self.shared.mixer.lock().unwrap();
+        mixer.peers.remove(peer);
+        mixer.screens.remove(peer);
     }
 
     /// Sets one speaker's volume, 0.0 to 2.0.
@@ -877,14 +897,27 @@ struct Mixer {
     echo: Option<(Arc<Mutex<EchoCanceller>>, Arc<AtomicBool>)>,
     peers: HashMap<PublicKey, PeerAudio>,
     volumes: HashMap<PublicKey, f32>,
+    /// Screenshare audio, apart from voice: its own jitter buffers and
+    /// volumes, and it never counts as speaking.
+    screens: HashMap<PublicKey, PeerAudio>,
+    screen_volumes: HashMap<PublicKey, f32>,
     frame: Vec<f32>,
     pos: usize,
 }
 
 impl Mixer {
     fn push(&mut self, peer: PublicKey, seq: u32, packet: &[u8]) {
+        Self::push_to(&mut self.peers, peer, seq, packet);
+    }
+
+    fn push_to(
+        streams: &mut HashMap<PublicKey, PeerAudio>,
+        peer: PublicKey,
+        seq: u32,
+        packet: &[u8],
+    ) {
         let now = Instant::now();
-        let entry = match self.peers.entry(peer) {
+        let entry = match streams.entry(peer) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => match JitterBuffer::new() {
                 Ok(jitter) => e.insert(PeerAudio {
@@ -914,6 +947,15 @@ impl Mixer {
                 p.loud_at = Some(now);
             }
             let gain = self.volumes.get(peer).copied().unwrap_or(1.0) / 32768.0;
+            for (o, &s) in self.frame.iter_mut().zip(pcm.iter()) {
+                *o += s as f32 * gain;
+            }
+        }
+        for (peer, p) in self.screens.iter_mut() {
+            if p.jitter.pop(&mut pcm, now) == Frame::Silent {
+                continue;
+            }
+            let gain = self.screen_volumes.get(peer).copied().unwrap_or(1.0) / 32768.0;
             for (o, &s) in self.frame.iter_mut().zip(pcm.iter()) {
                 *o += s as f32 * gain;
             }
@@ -1282,5 +1324,36 @@ mod tests {
         }
         assert!(peak > 0.3, "peak {peak}");
         assert!(peak <= 1.0);
+    }
+
+    #[test]
+    fn screen_audio_plays_but_isnt_speaking_and_has_its_own_volume() {
+        let a = beacon_core::SecretKey::generate().public();
+        let mut enc = Encoder::new(64_000, 0).unwrap();
+        enc.set_music();
+        let mut mixer = Mixer::default();
+        let mut buf = [0u8; MAX_PACKET];
+        let mut run = |mixer: &mut Mixer, from: u32| {
+            let mut peak = 0f32;
+            for f in from..from + 30 {
+                let mut pcm = [0i16; FRAME_SAMPLES];
+                for (i, s) in pcm.iter_mut().enumerate() {
+                    let t = (f as usize * FRAME_SAMPLES + i) as f32 / 48_000.0;
+                    *s = ((t * 330.0 * std::f32::consts::TAU).sin() * 9000.0) as i16;
+                }
+                let n = enc.encode(&pcm, &mut buf).unwrap().unwrap();
+                Mixer::push_to(&mut mixer.screens, a, f, &buf[..n]);
+                for _ in 0..FRAME_SAMPLES {
+                    peak = peak.max(mixer.next_sample().abs());
+                }
+            }
+            peak
+        };
+        let peak = run(&mut mixer, 0);
+        assert!(peak > 0.15, "peak {peak}");
+        assert!(mixer.peers.is_empty(), "screen audio isn't a speaker");
+        mixer.screen_volumes.insert(a, 0.0);
+        let muted = run(&mut mixer, 30);
+        assert!(muted < 0.01, "muted peak {muted}");
     }
 }

@@ -502,6 +502,8 @@ dependencies = [
  "sonora",
  "tracing",
  "unsafe-libopus",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

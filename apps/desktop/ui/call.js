@@ -323,6 +323,7 @@ const CallUI = (() => {
     t.reader?.cancel().catch(() => {});
     t.stream.getTracks().forEach((x) => x.stop());
     if (t.encoder.state !== "closed") t.encoder.close();
+    if (kind === "screen" && st.server) call("set_screen_audio", { on: false }).catch(() => {});
     if (st.server) {
       try {
         st.local = await call("stop_video", { track: kind });
@@ -507,8 +508,10 @@ const CallUI = (() => {
     full.append(icon("expand"));
     full.addEventListener("click", () => toggleFullscreen(el));
     actions.append(full);
-    if (!screen && !mine) {
-      // How loud this person is, for us only.
+    if (!mine) {
+      // How loud this person (or the sound of their screen) is, for us only.
+      const kind = screen ? "screen" : "voice";
+      const what = screen ? `${name}'s screen sound` : name;
       const wrap = document.createElement("span");
       wrap.className = "vol-wrap";
       const vol = document.createElement("input");
@@ -517,15 +520,15 @@ const CallUI = (() => {
       vol.min = "0";
       vol.max = "200";
       vol.step = "5";
-      vol.title = "Volume (only for you)";
-      vol.setAttribute("aria-label", `Volume of ${name} (only for you)`);
-      vol.value = String(Math.round(peerVolume(id).volume * 100));
-      vol.addEventListener("input", () => setPeerVolume(id, { volume: Number(vol.value) / 100, muted: false }));
+      vol.title = screen ? "Screen sound volume (only for you)" : "Volume (only for you)";
+      vol.setAttribute("aria-label", `Volume of ${what} (only for you)`);
+      vol.value = String(Math.round(peerVolume(id, kind).volume * 100));
+      vol.addEventListener("input", () => setPeerVolume(id, { volume: Number(vol.value) / 100, muted: false }, kind));
       wrap.append(vol);
       const mute = document.createElement("button");
       mute.className = "local-mute";
       mute.append(icon("volume"));
-      mute.addEventListener("click", () => setPeerVolume(id, { muted: !peerVolume(id).muted }));
+      mute.addEventListener("click", () => setPeerVolume(id, { muted: !peerVolume(id, kind).muted }, kind));
       actions.append(wrap, mute);
     }
     if (screen && !mine) {
@@ -744,11 +747,12 @@ const CallUI = (() => {
 
   // ---- per-person volume, only for us ----
 
-  const volKey = (id) => `beacon.vol.${id}`;
+  // kind: "voice" for the person, "screen" for the sound of their screenshare.
+  const volKey = (id, kind = "voice") => (kind === "screen" ? `beacon.svol.${id}` : `beacon.vol.${id}`);
 
-  function peerVolume(id) {
+  function peerVolume(id, kind = "voice") {
     try {
-      const v = JSON.parse(localStorage.getItem(volKey(id)));
+      const v = JSON.parse(localStorage.getItem(volKey(id, kind)));
       if (v && typeof v.volume === "number") return { volume: v.volume, muted: !!v.muted };
     } catch {
       // unset or damaged: defaults
@@ -756,16 +760,17 @@ const CallUI = (() => {
     return { volume: 1, muted: false };
   }
 
-  function applyPeerVolume(id) {
-    const v = peerVolume(id);
-    call("set_peer_volume", { peerId: id, volume: v.muted ? 0 : v.volume }).catch(() => {});
+  function applyPeerVolume(id, kind = "voice") {
+    const v = peerVolume(id, kind);
+    const cmd = kind === "screen" ? "set_screen_volume" : "set_peer_volume";
+    call(cmd, { peerId: id, volume: v.muted ? 0 : v.volume }).catch(() => {});
   }
 
-  function setPeerVolume(id, change) {
-    const v = { ...peerVolume(id), ...change };
-    if (v.volume === 1 && !v.muted) localStorage.removeItem(volKey(id));
-    else localStorage.setItem(volKey(id), JSON.stringify(v));
-    applyPeerVolume(id);
+  function setPeerVolume(id, change, kind = "voice") {
+    const v = { ...peerVolume(id, kind), ...change };
+    if (v.volume === 1 && !v.muted) localStorage.removeItem(volKey(id, kind));
+    else localStorage.setItem(volKey(id, kind), JSON.stringify(v));
+    applyPeerVolume(id, kind);
     render();
   }
 
@@ -860,12 +865,13 @@ const CallUI = (() => {
         const on = !!p.state[track] && !p.unwatched.has(track);
         if (!on) el.classList.remove("has-video");
         el.classList.toggle("speaking", !w.screen && st.speaking.peers.has(w.id));
-        const vol = peerVolume(w.id);
+        const vol = peerVolume(w.id, w.screen ? "screen" : "voice");
         const mute = el.querySelector(".local-mute");
         if (mute) {
           mute.classList.toggle("on", vol.muted);
           setIcon(mute, vol.muted ? "volume-off" : "volume");
-          mute.title = vol.muted ? `Unmute ${p.name} for you` : `Mute ${p.name} for you (others still hear them)`;
+          if (w.screen) mute.title = vol.muted ? `Unmute ${p.name}'s screen sound` : `Mute ${p.name}'s screen sound for you`;
+          else mute.title = vol.muted ? `Unmute ${p.name} for you` : `Mute ${p.name} for you (others still hear them)`;
           mute.setAttribute("aria-label", mute.title);
           mute.setAttribute("aria-pressed", String(vol.muted));
         }
@@ -1017,6 +1023,7 @@ const CallUI = (() => {
     st.local = info.state;
     for (const p of info.peers) {
       applyPeerVolume(p.id);
+      applyPeerVolume(p.id, "screen");
       const known = st.peers.get(p.id);
       st.peers.set(p.id, {
         name: p.name,
@@ -1085,7 +1092,16 @@ const CallUI = (() => {
     $("share-note").textContent = note;
   }
 
+  let screenAudioSupported = false;
+  invoke("screen_audio_supported")
+    .then((ok) => {
+      screenAudioSupported = !!ok;
+    })
+    .catch(() => {});
+
   function openShareDialog() {
+    $("share-audio-row").hidden = !screenAudioSupported;
+    $("share-audio").checked = localStorage.getItem("beacon.share.audio") !== "0";
     const choice = shareChoice();
     $("share-quality").value = choice.quality;
     $("share-bitrate").value = choice.bitrate;
@@ -1100,12 +1116,22 @@ const CallUI = (() => {
     e.preventDefault();
     localStorage.setItem("beacon.share.quality", $("share-quality").value);
     localStorage.setItem("beacon.share.bitrate", $("share-bitrate").value);
+    localStorage.setItem("beacon.share.audio", $("share-audio").checked ? "1" : "0");
+    const withAudio = screenAudioSupported && $("share-audio").checked;
     $("share-dialog").close();
     // Still inside the click, so the screen picker is allowed to open.
-    startTrack("screen").catch((err) => {
-      if (err?.name === "NotAllowedError" || err?.name === "AbortError") return; // picker cancelled
-      showError(err?.message || String(err));
-    });
+    startTrack("screen")
+      .then(() => {
+        if (!withAudio || !local.screen) return;
+        call("set_screen_audio", { on: true }).catch((err) => {
+          uiLog("warn", `screen audio: ${err}`);
+          showError(`Sharing your screen without sound: ${err}`);
+        });
+      })
+      .catch((err) => {
+        if (err?.name === "NotAllowedError" || err?.name === "AbortError") return; // picker cancelled
+        showError(err?.message || String(err));
+      });
   });
 
   $("join-call").addEventListener("click", safe(join));
@@ -1431,6 +1457,7 @@ const CallUI = (() => {
   listen("call:peer-joined", ({ payload }) => {
     if (!st.server) return;
     applyPeerVolume(payload.peer_id);
+    applyPeerVolume(payload.peer_id, "screen");
     if (!st.peers.has(payload.peer_id)) {
       st.peers.set(payload.peer_id, {
         name: payload.name,
