@@ -265,6 +265,7 @@ pub fn run() {
             media::fetch_media,
             media::has_media,
             media::link_preview,
+            media::gif_library,
             media::open_link,
             call::call_media,
             call::join_call,
