@@ -1149,12 +1149,61 @@ listen("server:deleted", async ({ payload }) => {
   showError(`${payload.name || "A server"} was deleted by the person who made it.`);
 });
 
+// ---- updates ----
+
+// Beacon downloads new versions in the background (see updater.rs); this
+// shows the card that installs one with a restart.
+function showUpdate(u) {
+  if (!u) return;
+  $("update-version").textContent = `Beacon ${u.version}`;
+  $("update-card").hidden = false;
+}
+
+listen("update:ready", ({ payload }) => showUpdate(payload));
+
+$("update-restart").addEventListener("click", async () => {
+  const inCall = !$("call-bar").hidden;
+  $("update-restart").title = "";
+  if (inCall && $("update-restart").dataset.confirm !== "1") {
+    // Ask once by changing the button, instead of a dialog.
+    $("update-restart").dataset.confirm = "1";
+    $("update-restart").textContent = "Leave call?";
+    $("update-restart").title = "Restarting ends your call";
+    return;
+  }
+  $("update-restart").disabled = true;
+  $("update-restart").textContent = "Restarting…";
+  try {
+    await call("install_update");
+  } catch {
+    $("update-restart").disabled = false;
+    $("update-restart").textContent = "Restart";
+    delete $("update-restart").dataset.confirm;
+  }
+});
+
+$("update-check").addEventListener("click", async () => {
+  const btn = $("update-check");
+  btn.disabled = true;
+  btn.textContent = "Checking…";
+  try {
+    const u = await call("check_for_update");
+    if (u) showUpdate(u);
+    btn.textContent = u ? `Beacon ${u.version} is ready, restart to update` : "You're up to date";
+  } catch {
+    btn.textContent = "Check for updates";
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 // ---- start ----
 
 // Starts once every script has loaded, so media.js and call.js are ready
 // when the first messages render.
 window.addEventListener("DOMContentLoaded", async () => {
   invoke("app_version").then((v) => ($("version").textContent = `v${v}`));
+  invoke("update_ready").then(showUpdate).catch(() => {});
   if (localStorage.getItem("beacon.members") === "0") {
     $("app").classList.add("no-members");
     $("toggle-members").setAttribute("aria-pressed", "false");
