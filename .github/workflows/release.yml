@@ -207,9 +207,14 @@ jobs:
           projectPath: apps/desktop
           # Empty for test builds: tauri-action then builds without uploading.
           releaseId: ${{ needs.prepare.outputs.release_id }}
-          args: --target ${{ matrix.target }} ${{ matrix.bundles }}
+          args: --target ${{ matrix.target }} ${{ matrix.bundles }} -- --timings
           # The publish job writes latest.json once every platform is up.
           uploadUpdaterJson: false
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: timings-${{ matrix.target }}
+          path: target/cargo-timings/cargo-timing.html
 
   publish:
     needs: [prepare, build]
