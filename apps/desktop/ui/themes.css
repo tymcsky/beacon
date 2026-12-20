@@ -1,0 +1,104 @@
+/* Color themes. Each one overrides the design tokens in styles.css :root,
+   which is Ember, the default. themes.js sets <html data-theme> from the
+   saved choice before the page paints, and builds the picker in Settings. */
+
+:root[data-theme="midnight"] {
+  --bg-0: #0a0d14; --bg-1: #0f1320; --bg-2: #161b2b; --bg-3: #1e2437; --bg-4: #283047;
+  --line: #1c2233; --bg-deep: #070a10;
+  --text: #e6eaf5; --text-2: #9aa3bb; --text-3: #646d86; --body-text: #d5dbea;
+  --accent: #5b8def; --accent-hi: #78a2f4; --accent-lo: #4373d6;
+  --accent-soft: rgba(91, 141, 239, 0.16);
+  --accent-grad: linear-gradient(180deg, #6597f2, #4f80e6);
+  --on-accent: #0a1226;
+}
+
+:root[data-theme="lagoon"] {
+  --bg-0: #0a1012; --bg-1: #0e1618; --bg-2: #142022; --bg-3: #1b2a2d; --bg-4: #243639;
+  --line: #18262a; --bg-deep: #070c0d;
+  --text: #e4f0ef; --text-2: #95aaa8; --text-3: #5f7573; --body-text: #d3e2e0;
+  --accent: #3cc0b0; --accent-hi: #5bd0c2; --accent-lo: #2a9e90;
+  --accent-soft: rgba(60, 192, 176, 0.14);
+  --accent-grad: linear-gradient(180deg, #48c8b8, #33ae9f);
+  --on-accent: #062320;
+}
+
+:root[data-theme="grape"] {
+  --bg-0: #0e0b14; --bg-1: #14101c; --bg-2: #1c1626; --bg-3: #251e33; --bg-4: #302740;
+  --line: #221b2e; --bg-deep: #0a080f;
+  --text: #ece8f5; --text-2: #a59cb8; --text-3: #6c6480; --body-text: #ddd7ea;
+  --accent: #a07ef0; --accent-hi: #b496f5; --accent-lo: #8564d6;
+  --accent-soft: rgba(160, 126, 240, 0.16);
+  --accent-grad: linear-gradient(180deg, #a986f2, #9170e4);
+  --on-accent: #170d2b;
+}
+
+:root[data-theme="rose"] {
+  --bg-0: #120c0e; --bg-1: #191114; --bg-2: #22171b; --bg-3: #2d1f24; --bg-4: #39282e;
+  --line: #281c20; --bg-deep: #0c0809;
+  --text: #f3e9ec; --text-2: #b49fa6; --text-3: #7a666d; --body-text: #e6d9dd;
+  --accent: #e9799b; --accent-hi: #f093af; --accent-lo: #cf5f82;
+  --accent-soft: rgba(233, 121, 155, 0.15);
+  --accent-grad: linear-gradient(180deg, #ec84a4, #db6a8d);
+  --on-accent: #2a0c16;
+}
+
+/* True black for OLED screens, with a plain white accent. */
+:root[data-theme="mono"] {
+  --bg-0: #000000; --bg-1: #0a0a0a; --bg-2: #141414; --bg-3: #1f1f1f; --bg-4: #2a2a2a;
+  --line: #1c1c1c; --bg-deep: #000000;
+  --text: #f0f0f0; --text-2: #a0a0a0; --text-3: #666666; --body-text: #dedede;
+  --accent: #e8e8e8; --accent-hi: #ffffff; --accent-lo: #c4c4c4;
+  --accent-soft: rgba(255, 255, 255, 0.1);
+  --accent-grad: linear-gradient(180deg, #f2f2f2, #d6d6d6);
+  --on-accent: #111111;
+}
+
+:root[data-theme="daylight"] {
+  color-scheme: light;
+  --bg-0: #ebebef; --bg-1: #f7f7f9; --bg-2: #ffffff; --bg-3: #e6e6ec; --bg-4: #d9d9e1;
+  --line: #dcdce3; --bg-deep: #e2e2e8;
+  --text: #1a1a1f; --text-2: #55555f; --text-3: #8a8a94; --body-text: #26262c;
+  --accent: #c2622a; --accent-hi: #d0743c; --accent-lo: #a5501d;
+  --accent-soft: rgba(194, 98, 42, 0.12);
+  --accent-grad: linear-gradient(180deg, #cc6d33, #b85b24);
+  --on-accent: #ffffff;
+  --green: #2f9a57; --amber: #b98613; --red: #d0453f;
+  --hover-wash: rgba(0, 0, 0, 0.035);
+  --danger-soft: #f6dcdb; --danger-text: #b8312d;
+  --shadow: 0 12px 40px rgba(0, 0, 0, 0.18);
+}
+
+/* Video stays on a dark stage in the light theme, and text over photos and
+   videos stays light, so both read the same as in the dark themes. */
+:root[data-theme="daylight"] :is(.call, dialog.lightbox) {
+  color-scheme: dark;
+  --bg-0: #0c0c0e; --bg-1: #131316; --bg-2: #1b1b1f; --bg-3: #24242a; --bg-4: #2e2e35;
+  --line: #222227; --bg-deep: #101013;
+  --text: #ededf0; --text-2: #a4a4ad; --text-3: #6d6d77;
+  --danger-soft: #3a1f1f; --danger-text: #f28b8a;
+  color: var(--text);
+}
+:root[data-theme="daylight"] :is(.media-item, .pending-item, .gif-star) {
+  --text: #ededf0; --text-2: #a4a4ad;
+  color: var(--text);
+}
+
+/* ---- picker in Settings ---- */
+
+.theme-picker { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 4px 0 6px; }
+.theme-swatch {
+  display: flex; flex-direction: column; gap: 6px; padding: 6px 6px 7px;
+  border-radius: var(--r-md); border: 2px solid var(--line); background: var(--bg-1);
+  font-size: 12px; font-weight: 600; color: var(--text-2); text-align: left;
+  transition: border-color 0.15s, color 0.15s;
+}
+.theme-swatch:hover { border-color: var(--bg-4); color: var(--text); }
+.theme-swatch[aria-checked="true"] { border-color: var(--accent); color: var(--text); }
+.theme-swatch .preview {
+  display: grid; grid-template-columns: 30% 1fr; height: 40px; overflow: hidden;
+  border-radius: 6px; box-shadow: inset 0 0 0 1px rgba(127, 127, 127, 0.18);
+}
+.theme-swatch .preview i { display: block; }
+.theme-swatch .preview .main { display: flex; flex-direction: column; justify-content: flex-end; gap: 4px; padding: 6px; }
+.theme-swatch .preview .line { height: 4px; border-radius: 2px; width: 80%; opacity: 0.55; }
+.theme-swatch .preview .dot { height: 8px; width: 42%; border-radius: 4px; }
