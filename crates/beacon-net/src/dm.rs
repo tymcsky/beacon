@@ -209,6 +209,7 @@ impl Node {
             }
             return;
         }
+        self.ask_again(peer);
         let id = beacon_core::dm_id(&self.id(), &peer);
         if self.is_dm(id) {
             self.spawn_dm_sync(id);
