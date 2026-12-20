@@ -49,16 +49,61 @@ const CallUI = (() => {
 
   const local = { camera: null, screen: null };
 
-  const CODECS = [
-    { codec: "avc1.64002A", avc: { format: "annexb" } }, // H.264 High 4.2
-    { codec: "avc1.4D002A", avc: { format: "annexb" } }, // Main
-    { codec: "avc1.42E02A", avc: { format: "annexb" } }, // Constrained Baseline
-    { codec: "vp8" },
-  ];
+  // Screen share presets. Bitrates are the "auto" ceilings: enough for clean
+  // H.264 at that pixel rate with realtime/VBR encoding, without spending upload
+  // on bits that barely show. Every watcher costs the sharer one copy (mesh), and
+  // the per-peer estimator in Rust lowers each copy further when a link can't
+  // take it, so these are upper bounds, not targets.
+  const SHARE_PRESETS = {
+    "720p30": { label: "720p30", width: 1280, height: 720, fps: 30, bps: 1_500_000, hint: "motion" },
+    "720p60": { label: "720p60", width: 1280, height: 720, fps: 60, bps: 2_500_000, hint: "motion" },
+    "1080p30": { label: "1080p30", width: 1920, height: 1080, fps: 30, bps: 3_000_000, hint: "motion" },
+    "1080p60": { label: "1080p60", width: 1920, height: 1080, fps: 60, bps: 4_500_000, hint: "motion" },
+    "1440p60": { label: "1440p60", width: 2560, height: 1440, fps: 60, bps: 8_000_000, hint: "motion" },
+    // Slides, code, documents: full detail, few frames. Static content costs
+    // almost nothing between changes, so a low ceiling still looks sharp.
+    text: { label: "1080p15 text", width: 1920, height: 1080, fps: 15, bps: 1_200_000, hint: "detail" },
+  };
+  const DEFAULT_SHARE = "1080p60";
 
-  async function pickEncoderConfig(width, height, framerate, bitrate, wantLayers) {
+  function shareChoice() {
+    const q = localStorage.getItem("beacon.share.quality");
+    const b = localStorage.getItem("beacon.share.bitrate");
+    return {
+      quality: SHARE_PRESETS[q] ? q : DEFAULT_SHARE,
+      bitrate: b && (b === "auto" || Number(b) > 0) ? b : "auto",
+    };
+  }
+
+  // The ceiling for a preset at the size actually captured: a 4:3 or smaller
+  // screen has fewer pixels than the preset, so it gets fewer bits.
+  function shareBitrate(preset, choice, width, height) {
+    if (choice !== "auto") return Number(choice);
+    const share = Math.min(1, (width * height) / (preset.width * preset.height));
+    return Math.max(500_000, Math.round(preset.bps * share));
+  }
+
+  // H.264 level by pixel rate: 4.0 to 1080p30, 4.2 to 1080p60, 5.1 above.
+  function avcLevel(width, height, fps) {
+    const mbs = Math.ceil(width / 16) * Math.ceil(height / 16);
+    if (mbs <= 8192 && mbs * fps <= 245_760) return "28";
+    if (mbs <= 8704 && mbs * fps <= 522_240) return "2A";
+    return "33";
+  }
+
+  function codecsFor(width, height, fps) {
+    const level = avcLevel(width, height, fps);
+    return [
+      { codec: `avc1.6400${level}`, avc: { format: "annexb" } }, // High
+      { codec: `avc1.4D00${level}`, avc: { format: "annexb" } }, // Main
+      { codec: `avc1.42E0${level}`, avc: { format: "annexb" } }, // Constrained Baseline
+      { codec: "vp8" },
+    ];
+  }
+
+  async function pickEncoderConfig(width, height, framerate, bitrate, wantLayers, contentHint) {
     for (const hw of ["prefer-hardware", "no-preference"]) {
-      for (const base of CODECS) {
+      for (const base of codecsFor(width, height, framerate)) {
         for (const scalabilityMode of wantLayers ? ["L1T2", undefined] : [undefined]) {
           const config = {
             ...base,
@@ -71,6 +116,8 @@ const CallUI = (() => {
             hardwareAcceleration: hw,
           };
           if (scalabilityMode) config.scalabilityMode = scalabilityMode;
+          // Newer encoders tune rate control for text vs motion; others ignore it.
+          if (contentHint) config.contentHint = contentHint;
           try {
             const res = await VideoEncoder.isConfigSupported(config);
             if (res.supported) return { ...config, ...res.config };
@@ -106,35 +153,40 @@ const CallUI = (() => {
   async function startTrack(kind) {
     if (!videoSupported) throw new Error("Video isn't supported in this webview.");
     const camera = kind === "camera";
+    const choice = shareChoice();
+    const preset = SHARE_PRESETS[choice.quality];
     const stream = camera
       ? await openCamera()
       : await navigator.mediaDevices.getDisplayMedia({
           audio: false,
-          video: { frameRate: { ideal: 60, max: 60 }, width: { max: 1920 }, height: { max: 1080 } },
+          // Ask the capturer for the preset size and rate so it does the
+          // downscale (cheaper than scaling every frame in the encoder).
+          video: {
+            frameRate: { ideal: preset.fps, max: preset.fps },
+            width: { max: preset.width },
+            height: { max: preset.height },
+          },
         });
     const track = stream.getVideoTracks()[0];
-    // Games: keep the frame rate up and let detail drop under pressure.
-    if (!camera) track.contentHint = "motion";
+    // Games keep the frame rate up and shed detail under pressure; text keeps
+    // detail and sheds frames.
+    if (!camera) track.contentHint = preset.hint;
     const s = track.getSettings();
+    // Never upscale: a 1080p screen shared at "1440p" stays 1080p.
     const [width, height] = camera
       ? fit(s.width || 640, s.height || 360, 640, 360)
-      : fit(s.width || 1920, s.height || 1080, 1920, 1080);
-    const wantFps = camera ? 30 : Math.min(60, Math.round(s.frameRate || 60));
-    // Bitrate ceilings, scaled by pixel rate from 1080p60 = 6 Mbps.
-    const pixelRate = width * height * wantFps;
-    const maxBitrate = camera
-      ? 700_000
-      : Math.round(Math.min(6_000_000, Math.max(1_000_000, (pixelRate / (1920 * 1080 * 60)) * 6_000_000)));
+      : fit(s.width || preset.width, s.height || preset.height, preset.width, preset.height);
+    const fps = camera ? 30 : Math.max(1, Math.min(preset.fps, Math.round(s.frameRate || preset.fps)));
+    const maxBitrate = camera ? 700_000 : shareBitrate(preset, choice.bitrate, width, height);
     let config;
     try {
-      config = await pickEncoderConfig(width, height, wantFps, maxBitrate, !camera && wantFps > 30);
+      // Temporal layers let a weak link get half the frames instead of a
+      // stalled stream, at no cost to the others.
+      config = await pickEncoderConfig(width, height, fps, maxBitrate, !camera && fps > 30, camera ? undefined : preset.hint);
     } catch (e) {
       stream.getTracks().forEach((t) => t.stop());
       throw e;
     }
-    // Without temporal layers, 60 fps doubles the bitrate a weak link needs:
-    // send screens at 30 then.
-    const fps = config.scalabilityMode ? wantFps : Math.min(wantFps, 30);
     config.framerate = fps;
 
     const t = {
@@ -143,6 +195,9 @@ const CallUI = (() => {
       track,
       config,
       fps,
+      width,
+      height,
+      maxBitrate,
       paused: true, // until Rust says someone is watching
       forceKey: true,
       bitrate: 0,
@@ -483,7 +538,11 @@ const CallUI = (() => {
     const me = state.me;
     const out = [];
     const people = [];
-    if (local.screen) out.push({ key: `${me.id}:screen`, id: me.id, name: "Your screen", screen: true, mine: true });
+    if (local.screen) {
+      const t = local.screen;
+      const name = `Your screen · ${t.height}p${t.fps} · up to ${mbps(t.maxBitrate)}`;
+      out.push({ key: `${me.id}:screen`, id: me.id, name, screen: true, mine: true });
+    }
     for (const [id, p] of st.peers) {
       if (p.state.screen) out.push({ key: `${id}:screen`, id, name: `${p.name}'s screen`, screen: true, peer: p });
       people.push({ key: `${id}:person`, id, name: p.name, peer: p });
@@ -713,6 +772,7 @@ const CallUI = (() => {
 
   async function toggleTrack(kind) {
     if (local[kind]) return stopTrack(kind);
+    if (kind === "screen") return openShareDialog();
     try {
       await startTrack(kind);
     } catch (e) {
@@ -720,6 +780,49 @@ const CallUI = (() => {
       showError(e?.message || String(e));
     }
   }
+
+  // ---- screen share quality ----
+
+  const mbps = (bps) => `${(bps / 1e6).toFixed(bps % 1e6 ? 1 : 0)} Mbps`;
+
+  function updateShareNote() {
+    const preset = SHARE_PRESETS[$("share-quality").value] || SHARE_PRESETS[DEFAULT_SHARE];
+    const choice = $("share-bitrate").value;
+    const bps = choice === "auto" ? preset.bps : Number(choice);
+    const watchers = st.peers.size;
+    let note = `Up to ${mbps(bps)} of upload per friend watching. Peer-to-peer means each watcher gets their own copy`;
+    note += watchers > 1 ? `, so ${watchers} watching can use up to ${mbps(bps * watchers)}.` : ".";
+    note += " Beacon lowers it for anyone whose connection can't keep up, and sends nothing to people who aren't watching.";
+    if (choice !== "auto" && bps > preset.bps * 1.5) {
+      note += ` That's well above the ${mbps(preset.bps)} this quality needs, so most of it buys little.`;
+    } else if (choice !== "auto" && bps < preset.bps * 0.5) {
+      note += ` That's tight for this quality: expect blur in fast motion.`;
+    }
+    $("share-note").textContent = note;
+  }
+
+  function openShareDialog() {
+    const choice = shareChoice();
+    $("share-quality").value = choice.quality;
+    $("share-bitrate").value = choice.bitrate;
+    if ($("share-bitrate").value !== choice.bitrate) $("share-bitrate").value = "auto";
+    updateShareNote();
+    $("share-dialog").showModal();
+  }
+
+  $("share-quality").addEventListener("change", updateShareNote);
+  $("share-bitrate").addEventListener("change", updateShareNote);
+  $("share-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    localStorage.setItem("beacon.share.quality", $("share-quality").value);
+    localStorage.setItem("beacon.share.bitrate", $("share-bitrate").value);
+    $("share-dialog").close();
+    // Still inside the click, so the screen picker is allowed to open.
+    startTrack("screen").catch((err) => {
+      if (err?.name === "NotAllowedError" || err?.name === "AbortError") return; // picker cancelled
+      showError(err?.message || String(err));
+    });
+  });
 
   $("join-call").addEventListener("click", safe(join));
   $("call-bar-leave").addEventListener("click", safe(leave));
