@@ -7,7 +7,7 @@
 //! progress arrives as `media:progress` events.
 
 use beacon_core::{Attachment, BlobHash, LinkPreview, Thumbnail};
-use beacon_net::{MediaProgress, Node};
+use beacon_net::{MediaProgress, Node, SharedGif};
 use serde::{Deserialize, Serialize};
 use tauri::{
     Manager, Runtime, State, UriSchemeContext, UriSchemeResponder,
@@ -126,6 +126,34 @@ impl From<LinkPreview> for PreviewDto {
     }
 }
 
+/// A GIF in the picker's library. `mine` marks GIFs this device sent.
+#[derive(Serialize, Clone)]
+pub struct SharedGifDto {
+    attachment: AttachmentDto,
+    server_id: String,
+    author_id: String,
+    author_name: String,
+    sent_at_ms: u64,
+    times: u32,
+    text: String,
+    mine: bool,
+}
+
+impl SharedGifDto {
+    fn new(node: &Node, g: SharedGif) -> Self {
+        Self {
+            mine: g.author == node.id(),
+            attachment: g.attachment.into(),
+            server_id: g.server.to_string(),
+            author_id: g.author.to_string(),
+            author_name: g.author_name,
+            sent_at_ms: g.sent_at_ms,
+            times: g.times,
+            text: g.text,
+        }
+    }
+}
+
 #[derive(Serialize, Clone)]
 pub struct AddedDto {
     hash: String,
@@ -217,6 +245,22 @@ pub async fn link_preview(
         .await
         .map_err(err)?;
     Ok(p.into())
+}
+
+/// Every GIF shared in this device's servers, newest first, for the GIF
+/// picker. Reads local history only: no outside service is involved.
+#[tauri::command]
+pub async fn gif_library(node: State<'_, Node>) -> CmdResult<Vec<SharedGifDto>> {
+    let node = node.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let gifs = node.gif_library().map_err(err)?;
+        Ok(gifs
+            .into_iter()
+            .map(|g| SharedGifDto::new(&node, g))
+            .collect())
+    })
+    .await
+    .map_err(err)?
 }
 
 /// Opens a link from the chat in the default browser.
