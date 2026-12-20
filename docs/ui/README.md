@@ -71,6 +71,8 @@ Fill `#tiles` with one `.tile` per person, and show `#call` instead of
   its label shows the quality and bitrate ceiling you picked.
 - `#share-dialog` (a `dialog.settings`) opens from the share button and
   asks for quality and bitrate before the system picker opens.
+- `.tile.has-photo` (camera off, person has a profile photo) shows the
+  photo larger over a dimmed, blurred copy of it (`--photo`).
 - `.tile.has-video` shows the tile's `<video>` (yours) or `<canvas>`
   (decoded remote video) instead of the avatar.
 - `.tile-actions` holds hover buttons (back to grid, full screen, stop watching);
@@ -101,10 +103,12 @@ Fill `#tiles` with one `.tile` per person, and show `#call` instead of
 
 The call logic lives in `call.js`, loaded after `main.js`.
 
+![Call tiles with profile photos](call-photos.png)
+
 ### Settings
 
 The gear on your profile card (and in the call controls) opens Settings:
-display name, microphone, speakers, noise suppression and camera. Device
+profile photo (applies at once), display name, microphone, speakers, noise suppression and camera. Device
 choices apply at once, also mid-call, and are remembered on this device.
 
 ## Tokens
@@ -118,6 +122,10 @@ Reuse them instead of adding one-off values.
   red only for leaving and errors.
 - Avatars are initials on a gradient whose hue comes from the id, so a
   person or server keeps the same color everywhere.
+  A person with a profile photo gets `.avatar.photo` instead, everywhere
+  `avatar()` draws them; `refreshAvatars(id)` repaints them all when it
+  changes. Photos are JPEGs this device re-encoded itself, never the
+  sender's bytes.
 
 ## Components
 

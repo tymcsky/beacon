@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
+pub mod avatar;
 pub mod call;
 pub mod gifs;
 pub mod media;
@@ -93,6 +94,12 @@ pub enum Event {
     MediaProgress(MediaProgress),
     /// A server's owner deleted it, so it is gone from this device too.
     ServerDeleted { server: ServerId, name: String },
+    /// Someone's profile photo changed, ours included: the checked copy in
+    /// the media store, or `None` when they removed it.
+    Avatar {
+        peer: PublicKey,
+        photo: Option<beacon_core::BlobHash>,
+    },
 }
 
 /// How the node reaches other peers.
@@ -120,6 +127,9 @@ enum Wire {
     Presence(call::Presence),
     /// The owner deleted the server (an encoded [`ServerDeletion`]).
     Delete(Vec<u8>),
+    /// Someone's profile (an encoded [`beacon_core::Profile`]). Versions
+    /// from before profiles can't decode this and ignore it.
+    Profile(Vec<u8>),
 }
 
 /// A sync request. Older peers send only the server and version and ignore
@@ -251,6 +261,7 @@ struct Inner {
     call: Mutex<Option<Arc<call::CallState>>>,
     presence: Mutex<HashMap<ServerId, HashMap<PublicKey, call::PresenceEntry>>>,
     presence_task: Mutex<Option<AbortOnDropHandle<()>>>,
+    avatar_fetches: avatar::Fetching,
     /// The runtime the node started on, for work started from other
     /// threads (UI commands, audio callbacks).
     rt: tokio::runtime::Handle,
@@ -340,6 +351,7 @@ impl Node {
                 call: Mutex::new(None),
                 presence: Mutex::new(HashMap::new()),
                 presence_task: Mutex::new(None),
+                avatar_fetches: Default::default(),
                 rt: tokio::runtime::Handle::current(),
             }),
         };
@@ -705,6 +717,7 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
                 for peer in peers {
                     spawn_sync(node.clone(), server, peer);
                 }
+                node.announce_profile(server).await;
                 continue;
             }
         };
@@ -743,6 +756,7 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
                 },
                 Ok(Wire::Presence(presence)) => node.on_presence(server, presence),
                 Ok(Wire::Delete(bytes)) => node.on_deletion(server, &bytes),
+                Ok(Wire::Profile(bytes)) => node.on_profile(server, &bytes),
                 Err(_) => debug!(%server, "ignoring undecodable gossip message"),
             },
             GossipEvent::Lagged => {
