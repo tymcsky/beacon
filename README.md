@@ -181,6 +181,14 @@ Built for low latency and low bandwidth:
   per watcher, so the dialog shows the upload cost, and the per-peer
   estimator still lowers each copy when a link can't keep up. Manual limits
   go up to 12 Mbps; Rust clamps any encoder target to 20 Mbps.
+- **Screenshares can carry the computer's sound** (Windows 10 2004 and
+  later). "Share computer audio" in the share dialog captures everything the
+  PC plays except Beacon itself, using WASAPI process loopback in exclude
+  mode, so watchers hear the game but never the call echoed back. It goes
+  out as 20 ms mono fullband Opus tuned for music at 80 kbps, as its own
+  datagram type, only to people watching the screen and only while
+  something is playing. Watchers get a separate volume and mute for it on
+  the screen tile. Older versions ignore the new datagram type.
 - **One QUIC stream per video frame.** A frame not acknowledged within its
   deadline (300 ms, keyframes 800 ms) is reset instead of queueing behind
   newer ones; frames that depended on it are cancelled and the next frame to
