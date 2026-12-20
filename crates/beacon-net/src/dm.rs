@@ -61,6 +61,28 @@ const ACK: &[u8] = b"ok";
 #[derive(Debug, Serialize, Deserialize)]
 struct Hello {
     version: Vec<u8>,
+    /// The caller's [`beacon_core::DeviceCert`], when it calls from a PC
+    /// whose endpoint isn't its account. Older versions don't send it.
+    cert: Option<Vec<u8>>,
+}
+
+/// A hello from a version from before multi-device.
+#[derive(Debug, Deserialize)]
+struct HelloV1 {
+    version: Vec<u8>,
+}
+
+fn decode_hello(bytes: &[u8]) -> Result<Hello> {
+    Ok(match postcard::from_bytes::<Hello>(bytes) {
+        Ok(h) => h,
+        Err(_) => {
+            let old: HelloV1 = postcard::from_bytes(bytes)?;
+            Hello {
+                version: old.version,
+                cert: None,
+            }
+        }
+    })
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -181,15 +203,41 @@ impl Node {
         }
     }
 
-    /// One sync with the other person; see the module docs.
+    /// One sync with the other person, on each of their PCs we can reach;
+    /// see the module docs. Their PCs don't share direct messages among
+    /// themselves, so each one needs its own copy.
     pub(crate) async fn dm_sync(&self, id: ServerId) -> Result<()> {
         let Some(dm) = self.dm(id)? else {
             return Ok(());
         };
+        let endpoints = self.endpoints_of(&dm.peer);
+        let results =
+            n0_future::join_all(endpoints.iter().map(|e| self.dm_sync_with(id, *e))).await;
+        let mut sent_upto = None;
+        let mut last_err = None;
+        for r in results {
+            match r {
+                Ok(upto) => sent_upto = sent_upto.max(Some(upto)),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let Some(sent_upto) = sent_upto else {
+            return Err(last_err.unwrap_or_else(|| anyhow!("they are not reachable right now")));
+        };
+        if sent_upto > dm.delivered_ms {
+            self.store(|s| s.set_dm_delivered(id, sent_upto))?;
+            let _ = self.inner.events.send(Event::DmDelivered { dm: id });
+        }
+        Ok(())
+    }
+
+    /// One sync with one of the other person's PCs. Returns the time of our
+    /// newest message it now has.
+    async fn dm_sync_with(&self, id: ServerId, endpoint: iroh::EndpointId) -> Result<u64> {
         let me = self.id();
         let conn = tokio::time::timeout(
             CONNECT_TIMEOUT,
-            self.inner.endpoint.connect(dm.peer, DM_ALPN),
+            self.inner.endpoint.connect(endpoint, DM_ALPN),
         )
         .await
         .map_err(|_| anyhow!("they are not reachable right now"))??;
@@ -197,6 +245,7 @@ impl Node {
             let (mut send, mut recv) = conn.open_bi().await?;
             let hello = Hello {
                 version: self.store(|s| s.version(id))?,
+                cert: self.my_cert(),
             };
             write_frame(&mut send, &postcard::to_stdvec(&hello)?).await?;
             let reply: Reply = postcard::from_bytes(&read_frame(&mut recv, MAX_HISTORY).await?)?;
@@ -217,12 +266,7 @@ impl Node {
         .await
         .map_err(|_| anyhow!("sync timed out"));
         conn.close(0u32.into(), b"done");
-        let sent_upto = result??;
-        if sent_upto > dm.delivered_ms {
-            self.store(|s| s.set_dm_delivered(id, sent_upto))?;
-            let _ = self.inner.events.send(Event::DmDelivered { dm: id });
-        }
-        Ok(())
+        result?
     }
 
     /// Imports history of a conversation and announces new messages.
@@ -237,16 +281,18 @@ impl Node {
         Ok(())
     }
 
-    /// Answers a sync from `peer`: the other half of [`Node::dm_sync`].
-    async fn answer_dm(&self, conn: &Connection, peer: PublicKey) -> Result<()> {
+    /// Answers a sync: the other half of [`Node::dm_sync`].
+    async fn answer_dm(&self, conn: &Connection) -> Result<()> {
+        let (mut send, mut recv) = conn.accept_bi().await?;
+        let hello = decode_hello(&read_frame(&mut recv, MAX_HELLO).await?)?;
+        // Who it is: their endpoint, or the account its certificate names.
+        let peer = self.account_of_conn(conn, hello.cert.as_deref());
         let me = self.id();
         let id = beacon_core::dm_id(&me, &peer);
         let existed = self.is_dm(id);
         if !existed && !self.may_message_us(&peer)? {
             bail!("not a friend or in a server with us");
         }
-        let (mut send, mut recv) = conn.accept_bi().await?;
-        let hello: Hello = postcard::from_bytes(&read_frame(&mut recv, MAX_HELLO).await?)?;
         let reply = if existed {
             Reply {
                 history: self.store(|s| s.export_since(id, &hello.version))?,
@@ -316,7 +362,7 @@ impl ProtocolHandler for DmHandler {
         let node = inner.node();
         drop(inner);
         let peer = conn.remote_id();
-        let result = tokio::time::timeout(SYNC_TIMEOUT, node.answer_dm(&conn, peer)).await;
+        let result = tokio::time::timeout(SYNC_TIMEOUT, node.answer_dm(&conn)).await;
         match result {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {

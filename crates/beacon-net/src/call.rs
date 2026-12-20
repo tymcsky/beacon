@@ -56,6 +56,10 @@ use tracing::info;
 
 /// ALPN of call connections.
 pub const CALL_ALPN: &[u8] = b"beacon/call/0";
+/// ALPN of call connections whose hello can carry a
+/// [`beacon_core::DeviceCert`], for callers on a linked PC. Tried first;
+/// older versions only speak [`CALL_ALPN`].
+pub const CALL_ALPN_V1: &[u8] = b"beacon/call/1";
 
 /// How often a caller re-announces that it is in a call.
 const PRESENCE_EVERY: Duration = Duration::from_secs(15);
@@ -416,6 +420,13 @@ enum Control {
     AudioLoss {
         percent: u8,
     },
+    /// [`Control::Hello`] with the caller's device certificate, when its
+    /// endpoint isn't its account. Only sent on [`CALL_ALPN_V1`].
+    HelloV1 {
+        server: ServerId,
+        name: String,
+        cert: Option<Vec<u8>>,
+    },
 }
 
 // ---- node API ----
@@ -530,7 +541,7 @@ impl Node {
     /// Broadcasts our presence in `server`'s call.
     pub(crate) async fn announce(&self, server: ServerId, in_call: bool) {
         let name = self.display_name().unwrap_or_default();
-        let presence = Presence::new(self.inner.endpoint.secret_key(), server, in_call, &name);
+        let presence = Presence::new(&self.inner.account, server, in_call, &name);
         let sender = self
             .inner
             .topics
@@ -1581,18 +1592,56 @@ async fn dial(
     call: Weak<CallState>,
     peer: PublicKey,
 ) -> Result<(String, Connection, SendStream, RecvStream)> {
-    let (endpoint, server, name) = {
+    let (node, server, name) = {
         let call = call.upgrade().context("call ended")?;
         let inner = call.inner.upgrade().context("node stopped")?;
-        let name = inner.node().display_name()?;
-        (inner.endpoint.clone(), call.server, name)
+        let node = inner.node();
+        let name = node.display_name()?;
+        (node, call.server, name)
     };
-    let conn = endpoint.connect(peer, CALL_ALPN).await?;
+    // `peer` is an account: try each of its PCs. Only the one in the call
+    // takes it; the others refuse at once.
+    let mut last = anyhow!("no address for them");
+    for endpoint in node.endpoints_of(&peer) {
+        match dial_endpoint(&node, endpoint, server, &name).await {
+            Ok(r) => return Ok(r),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+async fn dial_endpoint(
+    node: &Node,
+    endpoint: EndpointId,
+    server: ServerId,
+    name: &str,
+) -> Result<(String, Connection, SendStream, RecvStream)> {
+    let ep = &node.inner.endpoint;
+    // Newer peers take a hello with our device certificate; older ones only
+    // the original protocol.
+    let (conn, v1) = match ep.connect(endpoint, CALL_ALPN_V1).await {
+        Ok(c) => (c, true),
+        Err(_) => (ep.connect(endpoint, CALL_ALPN).await?, false),
+    };
     let (mut send, mut recv) = conn.open_bi().await?;
     let _ = send.set_priority(i32::MAX);
-    write_control(&mut send, &Control::Hello { server, name }).await?;
+    let name = name.to_string();
+    let hello = if v1 {
+        Control::HelloV1 {
+            server,
+            name,
+            cert: node.my_cert(),
+        }
+    } else {
+        Control::Hello { server, name }
+    };
+    write_control(&mut send, &hello).await?;
     match read_control(&mut recv).await? {
-        Control::Hello { server: s, name } if s == server => Ok((name, conn, send, recv)),
+        Control::Hello { server: s, name }
+        | Control::HelloV1 {
+            server: s, name, ..
+        } if s == server => Ok((name, conn, send, recv)),
         _ => bail!("unexpected hello"),
     }
 }
@@ -1603,20 +1652,26 @@ pub(crate) struct CallHandler(pub(crate) Weak<Inner>);
 
 impl ProtocolHandler for CallHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let peer = conn.remote_id();
         let (mut send, mut recv) = conn.accept_bi().await?;
         let hello = tokio::time::timeout(Duration::from_secs(10), read_control(&mut recv))
             .await
             .map_err(AcceptError::from_err)?
             .map_err(|e| AcceptError::from_err(std::io::Error::other(e)))?;
-        let Control::Hello { server, name } = hello else {
-            conn.close(CLOSE_REFUSED.into(), b"no hello");
-            return Ok(());
+        let (server, name, cert) = match hello {
+            Control::Hello { server, name } => (server, name, None),
+            Control::HelloV1 { server, name, cert } => (server, name, cert),
+            _ => {
+                conn.close(CLOSE_REFUSED.into(), b"no hello");
+                return Ok(());
+            }
         };
         let Some(inner) = self.0.upgrade() else {
             return Ok(());
         };
         let node = inner.node();
+        // The account calling: its endpoint's, or the one its certificate
+        // names.
+        let peer = node.account_of_conn(&conn, cert.as_deref());
         let call = inner.call.lock().unwrap().clone();
         drop(inner);
         let Some(call) = call.filter(|c| c.server == server) else {
@@ -1709,7 +1764,9 @@ async fn control_reader(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: 
         };
         let Some(call) = call.upgrade() else { return };
         match msg {
-            Control::Hello { name, .. } => *link.name.lock().unwrap() = safe_name(&name),
+            Control::Hello { name, .. } | Control::HelloV1 { name, .. } => {
+                *link.name.lock().unwrap() = safe_name(&name)
+            }
             Control::State(state) => {
                 let Some(state) = state.checked() else {
                     debug!(peer = %link.id.fmt_short(), "ignoring invalid media state");
