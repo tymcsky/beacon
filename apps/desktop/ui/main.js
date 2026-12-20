@@ -196,7 +196,7 @@ function renderHeader() {
     online.append(dot, n === 0 ? "Only you right now" : `${n} friend${n === 1 ? "" : "s"} online`);
   }
   online.classList.toggle("live", !!s && s.online > 0);
-  for (const id of ["invite", "server-menu-btn", "message-input", "send", "attach", "gif-btn"]) $(id).disabled = !s;
+  for (const id of ["invite", "server-menu-btn", "message-input", "send", "attach"]) $(id).disabled = !s;
   $("message-input").placeholder = s ? `Message ${s.name}` : "Message";
   $("stage").hidden = !s;
   $("empty").hidden = !!s;
@@ -236,7 +236,6 @@ async function selectServer(id, view) {
   renderView();
   if (typeof CallUI !== "undefined") CallUI.onServer(id);
   if (typeof MediaUI !== "undefined") MediaUI.onServer(id);
-  if (typeof GifPicker !== "undefined") GifPicker.close();
   if (changed || !view) await loadMessages();
   if (id && state.view === "chat") $("message-input").focus();
 }
