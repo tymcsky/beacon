@@ -278,8 +278,12 @@ impl Activity {
                 u.mentions = u.mentions.saturating_add(1);
             }
         });
-        // Direct messages notify through on_direct_message.
-        let Some(server) = server else { return };
+        let Some(server) = server else {
+            if node.is_dm(m.server) {
+                self.on_direct_message(app, m, &id);
+            }
+            return;
+        };
         let prefs = self.prefs();
         let wanted = prefs.notify_messages || (mention && prefs.notify_mentions);
         if !wanted || prefs.status == StatusMode::Dnd || window_in_front(app) {
@@ -298,7 +302,6 @@ impl Activity {
     /// conversation, notifications for them are off, or you're in Do Not
     /// Disturb. Call it for each incoming direct message (not your own).
     /// Its unread count comes from [`Activity::on_message`].
-    #[allow(dead_code)]
     pub fn on_direct_message(&self, app: &AppHandle, m: &ChatMessage, conversation_id: &str) {
         let prefs = self.prefs();
         if !prefs.notify_dms || prefs.status == StatusMode::Dnd || window_in_front(app) {
