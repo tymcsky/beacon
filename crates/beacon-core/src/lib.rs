@@ -746,6 +746,161 @@ impl Profile {
     }
 }
 
+/// Longest reaction, in bytes. Room for any single emoji, including flags
+/// and skin-tone or family sequences.
+pub const MAX_REACTION_BYTES: usize = 32;
+/// Most people one message or edit can mention.
+pub const MAX_MENTIONS: usize = 50;
+
+hex_id!(
+    /// Unique id of one [`MessageAction`].
+    ActionId,
+    16
+);
+
+/// What a [`MessageAction`] does to its message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionKind {
+    /// Parts of a new message that the message formats older versions read
+    /// can't carry: what it replies to and who it mentions. Written by the
+    /// message's author together with it, so older versions still show the
+    /// message itself.
+    Extras {
+        reply_to: Option<MessageId>,
+        mentions: Vec<PublicKey>,
+    },
+    /// The author changed the message's text. The newest edit wins.
+    Edit {
+        body: String,
+        mentions: Vec<PublicKey>,
+    },
+    /// Someone added (`on`) or took back a reaction. Each person's newest
+    /// record for an emoji wins.
+    React { emoji: String, on: bool },
+    /// Someone pinned or unpinned the message. The newest record wins.
+    Pin { pinned: bool },
+}
+
+/// Something a member did to a message after sending it, or to someone
+/// else's message: an edit, a reaction, a pin. Signed by whoever did it.
+///
+/// Actions are only ever added to a feed, never changed, each under its own
+/// id, so peers that were offline merge them without conflicts. What a
+/// message looks like is worked out from all of its actions the same way on
+/// every peer: the newest record wins, with ties broken by id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageAction {
+    pub id: ActionId,
+    pub server: ServerId,
+    /// The message it acts on.
+    pub target: MessageId,
+    pub by: PublicKey,
+    pub at_ms: u64,
+    pub kind: ActionKind,
+    signature: Signature,
+}
+
+impl MessageAction {
+    pub fn new(
+        key: &SecretKey,
+        server: ServerId,
+        target: MessageId,
+        kind: ActionKind,
+        at_ms: u64,
+    ) -> Result<Self, Error> {
+        let kind = match kind {
+            ActionKind::Edit { body, mentions } => ActionKind::Edit {
+                body: body.trim().to_string(),
+                mentions,
+            },
+            other => other,
+        };
+        let mut a = Self {
+            id: ActionId::random(),
+            server,
+            target,
+            by: key.public(),
+            at_ms,
+            kind,
+            signature: Signature::from_bytes(&[0; Signature::LENGTH]),
+        };
+        a.check()?;
+        a.signature = key.sign(&a.signed_bytes());
+        Ok(a)
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        match &self.kind {
+            ActionKind::Extras { mentions, .. } if mentions.len() > MAX_MENTIONS => {
+                Err(Error::BadMedia("too many mentions"))
+            }
+            ActionKind::Edit { body, mentions } => {
+                if mentions.len() > MAX_MENTIONS {
+                    return Err(Error::BadMedia("too many mentions"));
+                }
+                // May be empty: a photo's caption can be removed.
+                if body.chars().count() > MAX_BODY_CHARS {
+                    return Err(Error::BodyTooLong);
+                }
+                Ok(())
+            }
+            ActionKind::React { emoji, .. } => {
+                if emoji.is_empty()
+                    || emoji.len() > MAX_REACTION_BYTES
+                    || emoji.chars().any(|c| c.is_control() || c.is_whitespace())
+                    || emoji.chars().any(is_hidden_format)
+                {
+                    return Err(Error::BadMedia("not a reaction"));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The key this action is stored under in the feed.
+    pub fn key(&self) -> String {
+        self.id.to_string()
+    }
+
+    /// Checks the signature and the limits.
+    pub fn verify(&self) -> Result<(), Error> {
+        self.check()?;
+        self.by
+            .verify(&self.signed_bytes(), &self.signature)
+            .map_err(|_| Error::BadSignature)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("postcard encoding to a Vec cannot fail")
+    }
+
+    /// Decodes an action and checks its signature.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let a: Self = postcard::from_bytes(bytes)?;
+        a.verify()?;
+        Ok(a)
+    }
+
+    /// Orders actions of the same kind: the greater one wins.
+    pub fn order(&self) -> (u64, ActionId) {
+        (self.at_ms, self.id)
+    }
+
+    fn signed_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(&(
+            "beacon-message-action-v1",
+            self.id,
+            self.server,
+            self.target,
+            self.by.as_bytes(),
+            self.at_ms,
+            &self.kind,
+        ))
+        .expect("postcard encoding to a Vec cannot fail")
+    }
+}
+
 /// Milliseconds since the Unix epoch, for message timestamps.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -1017,5 +1172,52 @@ mod tests {
         let id = ServerId::random();
         assert_eq!(id.to_string().parse::<ServerId>().unwrap(), id);
         assert!("abc".parse::<ServerId>().is_err());
+    }
+
+    #[test]
+    fn actions_are_signed_and_checked() {
+        let key = SecretKey::generate();
+        let (server, target) = (ServerId::random(), MessageId::random());
+        let edit = ActionKind::Edit {
+            body: "  fixed  ".into(),
+            mentions: vec![SecretKey::generate().public()],
+        };
+        let a = MessageAction::new(&key, server, target, edit, 5).unwrap();
+        assert!(matches!(&a.kind, ActionKind::Edit { body, .. } if body == "fixed"));
+        assert_eq!(MessageAction::from_bytes(&a.to_bytes()).unwrap(), a);
+        // Nobody can change what it says or claim someone else did it.
+        let mut forged = a.clone();
+        forged.kind = ActionKind::Pin { pinned: true };
+        assert!(forged.verify().is_err());
+        let mut forged = a.clone();
+        forged.by = SecretKey::generate().public();
+        assert!(forged.verify().is_err());
+        let mut forged = a;
+        forged.target = MessageId::random();
+        assert!(forged.verify().is_err());
+        // Reactions are one short emoji-like token.
+        let react = |e: &str| {
+            MessageAction::new(
+                &key,
+                server,
+                target,
+                ActionKind::React {
+                    emoji: e.into(),
+                    on: true,
+                },
+                1,
+            )
+        };
+        assert!(react("🔥").is_ok());
+        assert!(react("👨‍👩‍👧‍👦").is_ok());
+        assert!(react("").is_err());
+        assert!(react("a b").is_err());
+        assert!(react("\u{202E}x").is_err());
+        assert!(react(&"x".repeat(MAX_REACTION_BYTES + 1)).is_err());
+        let long = ActionKind::Edit {
+            body: "x".repeat(MAX_BODY_CHARS + 1),
+            mentions: vec![],
+        };
+        assert!(MessageAction::new(&key, server, target, long, 1).is_err());
     }
 }
