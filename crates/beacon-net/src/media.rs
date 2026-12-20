@@ -253,8 +253,11 @@ impl Node {
             .cloned()
             .unwrap_or_default();
         let known = self.store(|s| s.peers(server, 16)).unwrap_or_default();
+        // In a conversation, the other person is the only one to ask.
+        let other = self.dm(server).ok().flatten().map(|d| d.peer);
         author
             .into_iter()
+            .chain(other)
             .chain(neighbors)
             .chain(known)
             .filter(|p| *p != me && seen.insert(*p))
@@ -399,8 +402,10 @@ impl Node {
         cache.iter().find(|p| p.url == url).cloned()
     }
 
+    /// Checks that `server` is a server we are in or one of our
+    /// conversations.
     fn check_server(&self, server: ServerId) -> Result<()> {
-        if !self.servers()?.iter().any(|s| s.id == server) {
+        if !self.is_dm(server) && !self.servers()?.iter().any(|s| s.id == server) {
             bail!("unknown server {server}");
         }
         Ok(())

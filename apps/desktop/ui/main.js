@@ -9,7 +9,8 @@ const safe = (fn) => (...args) => fn(...args).catch(() => {});
 const state = {
   me: null,
   servers: [], // [{ id, name, online }]
-  current: null, // server id
+  dms: [], // direct message conversations: [{ id, peer_id, name, delivered_ms, last_ms }]
+  current: null, // server id, or a conversation's id
   seen: new Set(), // message ids shown in the current feed
   unread: new Set(), // server ids with messages not yet seen
   members: new Map(), // author id -> { name, last } for the current server
@@ -208,6 +209,90 @@ function renderServers() {
     }
     list.append(group);
   }
+  renderDms(list);
+}
+
+// Direct messages, below the servers: one entry per person, newest first.
+function renderDms(list) {
+  const label = document.createElement("div");
+  label.className = "section-label dm-label";
+  label.textContent = "Direct messages";
+  list.append(label);
+  if (!state.dms.length) {
+    const hint = document.createElement("p");
+    hint.className = "dm-hint";
+    hint.textContent = "Message a friend from a server's member list.";
+    list.append(hint);
+    return;
+  }
+  for (const d of state.dms) {
+    const active = d.id === state.current;
+    const b = document.createElement("button");
+    b.className = "server dm" + (active ? " active" : "") + (state.unread.has(d.id) && !active ? " unread" : "");
+    b.title = `${d.name} · ${d.peer_id}`;
+    if (active) b.setAttribute("aria-current", "page");
+    const name = document.createElement("span");
+    name.className = "server-name";
+    name.textContent = d.name;
+    b.append(newAvatar(d.peer_id, d.name), name);
+    b.addEventListener("click", () => selectServer(d.id, "chat"));
+    list.append(b);
+  }
+}
+
+function currentDm() {
+  return state.dms.find((d) => d.id === state.current) || null;
+}
+
+async function loadDms() {
+  state.dms = await call("list_dms");
+  renderServers();
+}
+
+// Keeps a conversation's entry up to date and the list newest first.
+function upsertDm(d) {
+  state.dms = [d, ...state.dms.filter((x) => x.id !== d.id)].sort((a, b) => b.last_ms - a.last_ms);
+}
+
+// Opens (or goes to) the conversation with someone in one of our servers.
+const openDm = safe(async (peerId) => {
+  const d = await call("open_dm", { peerId });
+  if (!state.dms.some((x) => x.id === d.id)) upsertDm(d);
+  await selectServer(d.id, "chat");
+});
+
+// Our messages the other person doesn't have yet are dimmed, with a note
+// above the composer saying what they wait for.
+function renderDelivery() {
+  const d = currentDm();
+  const note = $("dm-note");
+  if (!d) {
+    note.hidden = true;
+    return;
+  }
+  let waiting = 0;
+  let oldest = Infinity;
+  for (const li of $("messages").querySelectorAll(".message.mine")) {
+    const t = Number(li.dataset.time);
+    const pending = t > d.delivered_ms;
+    li.classList.toggle("pending", pending);
+    if (pending) {
+      waiting++;
+      oldest = Math.min(oldest, t);
+    }
+  }
+  note.hidden = !waiting;
+  if (!waiting) return;
+  // A send normally lands in well under a second; past that, they're
+  // probably offline.
+  const age = Date.now() - oldest;
+  note.textContent =
+    age < 4000
+      ? "Sending…"
+      : `${waiting === 1 ? "1 message is" : `${waiting} messages are`} waiting for ${d.name}. ` +
+        `They'll get ${waiting === 1 ? "it" : "them"} the next time you're both online.`;
+  clearTimeout(renderDelivery.timer);
+  if (age < 4000) renderDelivery.timer = setTimeout(renderDelivery, 4000 - age + 50);
 }
 
 function toggleExpanded(id, open) {
@@ -219,6 +304,11 @@ function toggleExpanded(id, open) {
 
 function renderView() {
   const s = currentServer();
+  if (currentDm()) {
+    $("app").classList.remove("view-call");
+    $("app").classList.add("view-chat");
+    return;
+  }
   $("app").classList.toggle("view-call", !!s && state.view === "call");
   $("app").classList.toggle("view-chat", !s || state.view === "chat");
 }
@@ -232,6 +322,29 @@ function currentServer() {
 }
 
 function renderHeader() {
+  const d = currentDm();
+  $("app").classList.toggle("in-dm", !!d);
+  $("server-avatar").classList.toggle("square", !d);
+  $("close-dm").hidden = !d;
+  if (d) {
+    $("server-name").textContent = d.name;
+    $("server-name").title = d.peer_id;
+    avatar($("server-avatar"), d.peer_id, d.name);
+    $("server-avatar").hidden = false;
+    $("online").replaceChildren(`Direct message · only you and ${d.name} can see this`);
+    $("online").classList.remove("live");
+    for (const id of ["invite", "server-options", "server-menu-btn"]) $(id).disabled = true;
+    for (const id of ["message-input", "send", "attach"]) $(id).disabled = false;
+    $("message-input").placeholder = `Message ${d.name}`;
+    $("stage").hidden = true;
+    $("empty").hidden = true;
+    $("messages").hidden = false;
+    $("composer").hidden = false;
+    $("app").classList.remove("no-server");
+    $("members").hidden = true;
+    return;
+  }
+  $("server-name").removeAttribute("title");
   const s = currentServer();
   $("server-name").textContent = s ? s.name : "Welcome to Beacon";
   avatar($("server-avatar"), s?.id ?? "", s?.name ?? "");
@@ -256,7 +369,7 @@ function renderHeader() {
 
 async function loadServers() {
   state.servers = await call("list_servers");
-  if (!currentServer()) state.current = state.servers[0]?.id ?? null;
+  if (!currentServer() && !currentDm()) state.current = state.servers[0]?.id ?? null;
   renderServers();
   await selectServer(state.current);
 }
@@ -270,7 +383,7 @@ async function selectServer(id, view) {
     state.view = view;
     localStorage.setItem("beacon.view", view);
   }
-  if (id) {
+  if (id && !currentDm()) {
     state.expanded.add(id);
     saveExpanded();
   }
@@ -283,7 +396,8 @@ async function selectServer(id, view) {
   renderServers();
   renderHeader();
   renderView();
-  if (typeof CallUI !== "undefined") CallUI.onServer(id);
+  // Conversations have no call.
+  if (typeof CallUI !== "undefined") CallUI.onServer(currentDm() ? null : id);
   if (typeof MediaUI !== "undefined") MediaUI.onServer(id);
   if (changed || !view) await loadMessages();
   if (id && state.view === "chat") $("message-input").focus();
@@ -362,6 +476,10 @@ function appendMessage(m) {
 
   list.insertBefore(li, before);
   if (stick) list.scrollTop = list.scrollHeight;
+  if (m.mine && currentDm()?.id === m.server_id) {
+    clearTimeout(appendMessage.delivery);
+    appendMessage.delivery = setTimeout(renderDelivery, 0);
+  }
 }
 
 // When this device last showed each server's feed, for the "New" divider.
@@ -395,7 +513,8 @@ async function loadMessages() {
     appendMessage(m);
   }
   if (state.view === "chat") markRead(id);
-  loadRoster();
+  if (currentDm()) renderDelivery();
+  else loadRoster();
   (firstNew ?? list.lastElementChild)?.scrollIntoView({ block: firstNew ? "center" : "end" });
 }
 
@@ -492,8 +611,24 @@ function renderMembers() {
           : "";
     text.append(name, sub);
     li.append(wrap, text);
+    if (!me) li.append(messageButton(id, p.name));
     list.append(li);
   }
+}
+
+// A button that opens a direct message conversation with someone.
+function messageButton(id, name) {
+  const b = document.createElement("button");
+  b.className = "icon-btn sm dm-btn";
+  b.title = `Message ${name}`;
+  b.setAttribute("aria-label", `Message ${name}`);
+  b.append(svgIcon("chat"));
+  b.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if ($("server-settings").open) $("server-settings").close();
+    openDm(id);
+  });
+  return b;
 }
 
 $("toggle-members").addEventListener("click", () => {
@@ -675,6 +810,7 @@ function renderSettings(info) {
       : `Left ${fmtTime(m.at_ms)}`;
     text.append(name, sub);
     li.append(newAvatar(m.id, m.name, "sm"), text);
+    if (m.joined && m.id !== state.me?.id) li.append(messageButton(m.id, m.name));
     list.append(li);
   }
   $("ss-delete-row").hidden = !info.can_delete;
@@ -825,7 +961,18 @@ listen("profile:photo", ({ payload }) => {
   if (payload.id === state.me?.id) renderPhotoField();
 });
 
-listen("chat:message", ({ payload: m }) => {
+listen("chat:message", async ({ payload: m }) => {
+  if (!state.servers.some((s) => s.id === m.server_id)) {
+    // A direct message: maybe from someone starting a new conversation.
+    const d = state.dms.find((x) => x.id === m.server_id);
+    if (d) {
+      d.last_ms = Math.max(d.last_ms, m.sent_at_ms);
+      upsertDm(d);
+    } else {
+      state.dms = await invoke("list_dms").catch(() => state.dms);
+    }
+    if (!state.dms.some((x) => x.id === m.server_id)) return;
+  }
   if (m.server_id === state.current && state.view === "chat") {
     appendMessage(m);
     if (document.hasFocus()) markRead(m.server_id);
@@ -855,6 +1002,29 @@ window.addEventListener("focus", () => {
 
 listen("chat:reload", () => loadMessages());
 
+listen("dm:delivered", ({ payload }) => {
+  upsertDm(payload);
+  if (payload.id === state.current) renderDelivery();
+});
+
+$("close-dm").addEventListener("click", () => {
+  const d = currentDm();
+  if (!d) return;
+  $("close-dm-name").textContent = d.name;
+  $("close-dm-dialog").showModal();
+});
+
+$("confirm-close-dm").addEventListener("click", safe(async () => {
+  const d = currentDm();
+  $("close-dm-dialog").close();
+  if (!d) return;
+  await call("close_dm", { dmId: d.id });
+  state.dms = state.dms.filter((x) => x.id !== d.id);
+  state.unread.delete(d.id);
+  state.current = state.servers[0]?.id ?? null;
+  await selectServer(state.current);
+}));
+
 listen("server:members", ({ payload }) => {
   if (payload.server_id === state.current) loadRoster();
 });
@@ -880,5 +1050,6 @@ window.addEventListener("DOMContentLoaded", async () => {
   if (state.me.avatar) state.avatars.set(state.me.id, state.me.avatar);
   renderMe();
   state.current = localStorage.getItem("beacon.server") || null;
+  state.dms = await call("list_dms");
   await loadServers();
 });

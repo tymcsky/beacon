@@ -766,3 +766,25 @@ dialog input:focus-visible, dialog textarea:focus-visible, .composer input:focus
   border-radius: 6px;
   background: rgba(127, 127, 127, 0.12);
 }
+
+/* ---- direct messages ---- */
+.dm-label { padding-top: 14px; }
+.dm-hint { font-size: 12.5px; color: var(--text-3); padding: 2px 8px; margin: 0; }
+.server.dm .avatar { border-radius: 50%; }
+.server.dm.active { background: var(--bg-3); color: var(--text); font-weight: 600; }
+.app.in-dm #invite, .app.in-dm #server-options, .app.in-dm #toggle-members,
+.app.in-dm .title-btn .icon { display: none; }
+.app.in-dm { grid-template-columns: var(--sidebar-w) minmax(0, 1fr) 0; }
+.app.in-dm .members { display: none; }
+.app.in-dm .topbar-actions { display: flex; }
+/* Ours that the other person doesn't have yet. */
+.message.pending .content { opacity: 0.55; }
+.dm-note {
+  margin: 0 20px 6px; padding: 6px 12px; border-radius: var(--r-md);
+  font-size: 12.5px; color: var(--text-2); background: var(--bg-2);
+}
+/* "Message" on a member, shown on hover or focus. */
+.member { position: relative; }
+.member .member-text { flex: 1; }
+.dm-btn { opacity: 0; position: absolute; right: 6px; top: 50%; transform: translateY(-50%); background: var(--bg-2); }
+.member:hover .dm-btn, .dm-btn:focus-visible { opacity: 1; }

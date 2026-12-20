@@ -14,6 +14,8 @@
 //! learn of it too.
 //!
 //! Each server also has one voice/video call; see the [`call`] module.
+//! People who share a server can also message each other directly; see the
+//! [`dm`] module.
 //! Photos, GIFs and videos travel peer to peer as blobs, never through
 //! gossip; see the [`media`] module.
 
@@ -47,11 +49,14 @@ use tracing::{debug, warn};
 
 pub mod avatar;
 pub mod call;
+pub mod dm;
 pub mod media;
 mod preview;
+pub use beacon_store::Dm;
 pub use call::{
     CALL_ALPN, Call, CallEvent, CallPeer, MediaSink, MediaState, Track, TrackInfo, VideoFrame,
 };
+pub use dm::DM_ALPN;
 pub use media::{MEDIA_ALPN, MediaProgress};
 
 /// ALPN of the history sync protocol.
@@ -83,8 +88,12 @@ pub const DEFAULT_HISTORY: usize = 500;
 /// Something the UI should know about.
 #[derive(Debug, Clone)]
 pub enum Event {
-    /// A message was added to a feed, by us or by a peer.
+    /// A message was added to a feed, by us or by a peer. For a direct
+    /// message, `server` is the conversation's id (see [`Node::dms`]).
     Message(ChatMessage),
+    /// The other person in a conversation got our messages up to its new
+    /// [`Dm::delivered_ms`].
+    DmDelivered { dm: ServerId },
     /// The number of directly connected peers in a server changed.
     Peers { server: ServerId, online: usize },
     /// Something about calls changed.
@@ -269,6 +278,9 @@ struct Inner {
     call: Mutex<Option<Arc<call::CallState>>>,
     presence: Mutex<HashMap<ServerId, HashMap<PublicKey, call::PresenceEntry>>>,
     presence_task: Mutex<Option<AbortOnDropHandle<()>>>,
+    /// Conversations with a sync running, and whether to run another after.
+    dm_syncs: Mutex<HashMap<ServerId, bool>>,
+    dm_task: Mutex<Option<AbortOnDropHandle<()>>>,
     avatar_fetches: avatar::Fetching,
     /// The runtime the node started on, for work started from other
     /// threads (UI commands, audio callbacks).
@@ -359,6 +371,8 @@ impl Node {
                 call: Mutex::new(None),
                 presence: Mutex::new(HashMap::new()),
                 presence_task: Mutex::new(None),
+                dm_syncs: Mutex::new(HashMap::new()),
+                dm_task: Mutex::new(None),
                 avatar_fetches: Default::default(),
                 rt: tokio::runtime::Handle::current(),
             }),
@@ -368,10 +382,13 @@ impl Node {
             .accept(SYNC_ALPN, SyncHandler(Arc::downgrade(&node.inner)))
             .accept(CALL_ALPN, call::CallHandler(Arc::downgrade(&node.inner)))
             .accept(MEDIA_ALPN, node.inner.media.protocol())
+            .accept(DM_ALPN, dm::DmHandler(Arc::downgrade(&node.inner)))
             .spawn();
         *node.inner.router.lock().unwrap() = Some(router);
         let presence = tokio::spawn(call::presence_loop(Arc::downgrade(&node.inner)));
         *node.inner.presence_task.lock().unwrap() = Some(AbortOnDropHandle::new(presence));
+        let retry = tokio::spawn(dm::retry_loop(Arc::downgrade(&node.inner)));
+        *node.inner.dm_task.lock().unwrap() = Some(AbortOnDropHandle::new(retry));
 
         let servers = node.store(|s| s.servers())?;
         for server in servers {
@@ -386,6 +403,10 @@ impl Node {
             if let Err(err) = node.record_membership(server.id, true).await {
                 warn!(server = %server.id, "could not record membership: {err:#}");
             }
+        }
+        // Catch up on direct messages, both ways, with whoever is online.
+        for dm in node.dms()? {
+            node.spawn_dm_sync(dm.id);
         }
         Ok(node)
     }
@@ -505,6 +526,9 @@ impl Node {
     /// to whoever is online, so friends see you leave; friends who are
     /// offline get it when they next sync with any of them.
     pub async fn leave(&self, server: ServerId) -> Result<()> {
+        if self.is_dm(server) {
+            bail!("that is a conversation, not a server");
+        }
         if let Err(err) = self.record_membership(server, false).await {
             warn!(%server, "could not record leaving: {err:#}");
         }
@@ -723,6 +747,10 @@ impl Node {
         attachments: Vec<Attachment>,
         preview_urls: &[String],
     ) -> Result<ChatMessage> {
+        let dm = self.dm(server)?;
+        if dm.is_none() && !self.servers()?.iter().any(|s| s.id == server) {
+            bail!("unknown server {server}");
+        }
         let name = self.display_name()?;
         let key = self.inner.endpoint.secret_key().clone();
         self.keep_attachments(server, &attachments).await?;
@@ -744,6 +772,12 @@ impl Node {
             beacon_core::now_ms(),
         )?;
         let update = self.store(|s| s.append(&msg))?;
+        if dm.is_some() {
+            // Straight to the other person, or as soon as they are online.
+            let _ = self.inner.events.send(Event::Message(msg.clone()));
+            self.spawn_dm_sync(server);
+            return Ok(msg);
+        }
         let sender = self
             .inner
             .topics
@@ -774,6 +808,7 @@ impl Node {
                 .await;
         }
         self.inner.presence_task.lock().unwrap().take();
+        self.inner.dm_task.lock().unwrap().take();
         self.inner.topics.lock().unwrap().clear();
         let router = self.inner.router.lock().unwrap().take();
         if let Some(router) = router {
@@ -854,6 +889,7 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
                 }
                 spawn_sync(node.clone(), server, peer);
                 node.on_neighbor_up(server);
+                node.on_peer_online(peer);
             }
             GossipEvent::NeighborDown(peer) => {
                 debug!(%server, peer = %peer.fmt_short(), "neighbor down");
@@ -977,7 +1013,12 @@ impl Node {
             }
         };
         // Only answer for servers we are in, or that we saw deleted. Knowing
-        // the server id is what makes someone a member.
+        // the server id is what makes someone a member. Conversations' ids
+        // can be worked out by anyone, so they are only ever synced with
+        // their other person, over the direct message protocol.
+        if self.is_dm(server) {
+            bail!("not a server");
+        }
         let response = if v2 && let Some(deletion) = self.store(|s| s.deletion(server))? {
             SyncResponse::Deleted(deletion.to_bytes())
         } else if v2 && let Some(deletion) = self.store(|s| s.legacy_deletion(server))? {
