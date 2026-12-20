@@ -267,6 +267,26 @@
         <input type="checkbox" id="typing-input" checked />
         <span>Suppress keyboard clicks<span class="muted"> · keeps typing and key presses off the call when you're not talking</span></span>
       </label>
+      <div class="settings-section">In-game overlay</div>
+      <label class="check">
+        <input type="checkbox" id="overlay-input" />
+        <span>Show overlay<span class="muted"> · who's in the call and who's talking, on top of your game</span></span>
+      </label>
+      <div id="overlay-options" hidden>
+        <label class="field">Position
+          <select id="overlay-corner">
+            <option value="top-left">Top left</option>
+            <option value="top-right">Top right</option>
+            <option value="bottom-left">Bottom left</option>
+            <option value="bottom-right">Bottom right</option>
+          </select>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="overlay-only-speaking" />
+          <span>Only show who's talking</span>
+        </label>
+        <p class="muted small">Works over games in borderless or windowed mode. Exclusive fullscreen draws over it.</p>
+      </div>
       <div class="settings-section">Video</div>
       <label class="field">Camera
         <select id="camera-select"></select>

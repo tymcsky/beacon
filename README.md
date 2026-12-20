@@ -220,6 +220,19 @@ and ducks it, so typing and game inputs stay off the call while speech over
 the top still goes through. Push to talk sends whatever is said while the key
 is held.
 
+### Speaking indicators and the in-game overlay
+
+Whoever is talking gets a green ring on their call tile and on their avatar
+in the sidebar's list of who's in the call.
+
+Settings can turn on an **in-game overlay**: a small transparent window,
+always on top and click-through, listing who's in the call, who's talking
+and who's muted, in a corner of your choice (or only who's talking). It
+draws over games in borderless or windowed mode, which most games default
+to now. It can't draw over exclusive fullscreen: that would mean injecting
+code into the game's renderer, as Discord's overlay does, which anti-cheat
+can flag, so Beacon doesn't.
+
 ### Relays
 
 iroh connects through a relay first and switches to a direct path once hole
