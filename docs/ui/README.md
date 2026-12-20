@@ -7,18 +7,26 @@ step. These rules keep new screens consistent with it.
 
 ## Layout
 
-Three columns: servers sidebar, the current server, and its members.
+Each server has two views, its **text chat** and its **voice & video**
+call. Only the selected one is shown.
 
-- **Sidebar**: brand, the primary "New server" action, the server list
-  (unread servers get an orange dot), and your profile card at the bottom.
+- **Sidebar**: brand, the primary "New server" action, then each server as
+  a collapsible group (chevron) with two entries under it: "Text chat"
+  (orange dot when unread) and "Voice & video" (a count and the names of
+  who's in the call; green while you're in it). The selected entry gets
+  the accent bar. Collapsed servers show the unread dot on the server row.
+  Your profile card sits at the bottom, with the call bar above it while
+  you're in a call.
 - **Top bar**: server avatar and name. The name opens the server menu
-  (invite, leave). Invite and the members toggle sit on the right.
-- **Stage**: the server's one call. While you're not in it, a banner with
-  who is in the call and "Join call". In a call (`.app.in-call`) the stage fills the middle column
-  with a tile grid and call controls, and the text feed docks to the right
-  in place of the members list.
-- **Feed**: messages with avatars, grouped by author within 5 minutes, a
-  "New messages" divider, and the composer.
+  (invite, leave). Invite, and in text chat the members toggle, sit on the
+  right.
+- **Text chat** (`.app.view-chat`): the feed (avatars, grouping within
+  5 minutes, a "New messages" divider, the composer) and the members panel.
+- **Voice & video** (`.app.view-call`): the whole main area. Not in the
+  call: a centered lobby with who's in it and "Join call". In the call
+  (`.app.in-call`): the tile grid with call controls below.
+
+![Voice & video, before joining](voice-lobby.png)
 
 ![In a call](in-call-preview.png)
 
