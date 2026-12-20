@@ -40,8 +40,8 @@ use crate::{
     resample::Resampler,
 };
 
-/// Voice bitrate: fullband Opus at 64 kbps is what Discord sends by default
-/// and is near transparent for speech. Only sent while talking, and tiny
+/// Voice bitrate: fullband Opus at 64 kbps is a common voice chat rate and
+/// is near transparent for speech. Only sent while talking, and tiny
 /// next to video.
 const VOICE_BITRATE: i32 = 64_000;
 /// Loss FEC is tuned for until listeners report what they see.

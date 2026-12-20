@@ -1,0 +1,67 @@
+# Builds the Windows installer and publishes it as a GitHub Release.
+#
+# To release: bump the version in Cargo.toml ([workspace.package]) and
+# apps/desktop/src-tauri/tauri.conf.json, merge to main, then push a tag
+# that matches, e.g.
+#
+#   git tag v0.2.0 && git push origin v0.2.0
+#
+# It can also be started by hand from the Actions tab ("Run workflow") with
+# an existing tag.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and release, e.g. v0.2.0"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Check the tag matches the app version
+        shell: pwsh
+        run: |
+          $version = (Get-Content apps/desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ("v$version" -ne $env:TAG) {
+            Write-Error "Tag $env:TAG does not match the app version $version in tauri.conf.json"
+            exit 1
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Build and publish
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ env.TAG }}
+          releaseName: Beacon ${{ env.TAG }}
+          releaseBody: |
+            Download **Beacon_*_x64-setup.exe** below and run it to install Beacon on Windows.
+
+            Windows may show "Windows protected your PC" because the installer isn't signed yet. Click **More info**, then **Run anyway**.
+          releaseDraft: false
+          prerelease: false
