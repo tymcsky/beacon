@@ -14,6 +14,8 @@ iroh = "1.7"
 iroh-gossip = "0.103"
 # Media (photos, GIFs, videos) moves between peers as BLAKE3-verified blobs.
 iroh-blobs = "0.105"
+# Profile photos are decoded and re-encoded, never passed on as picked.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 n0-future = "0.3"
 # For the BBR congestion controller iroh's QUIC stack ships with.
 noq-proto = "1.7"

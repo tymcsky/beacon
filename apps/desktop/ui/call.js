@@ -484,6 +484,7 @@ const CallUI = (() => {
     el.className = "tile" + (screen ? " screen" : " cam") + (mine ? " mine" : "");
     el.dataset.key = key;
     el.style.setProperty("--hue", hue(id));
+    if (!screen) tilePhoto(el, id);
     el.append(newAvatar(id, mine ? state.me?.name ?? name : name));
     if (mine) {
       const v = document.createElement("video");
