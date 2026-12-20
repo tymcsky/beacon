@@ -465,8 +465,8 @@ const ChatUI = (() => {
     const needle = q.query.toLowerCase();
     const all = [
       ...people(),
-      { id: "everyone", name: "everyone", note: "Everyone in this server" },
-      { id: "here", name: "here", note: "Everyone in this server" },
+      { id: "everyone", name: "everyone", note: "Everyone in this beacon" },
+      { id: "here", name: "here", note: "Everyone in this beacon" },
     ];
     options = all
       .filter((p) => p.name.toLowerCase().includes(needle))

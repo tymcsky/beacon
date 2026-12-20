@@ -275,7 +275,7 @@ function renderDms(list) {
     if (state.requests.length) return;
     const hint = document.createElement("p");
     hint.className = "dm-hint";
-    hint.textContent = "Add a friend, or message someone from a server's member list.";
+    hint.textContent = "Add a friend, or message someone from a beacon's member list.";
     list.append(hint);
     return;
   }
@@ -1152,9 +1152,9 @@ function renderSettings(info) {
   $("ss-name").textContent = info.name;
   const creator = info.members.find((m) => m.id === info.creator_id);
   $("ss-creator").textContent = info.legacy
-    ? "Made before Beacon kept track of who made servers"
+    ? "Made before Beacon kept track of who made beacons"
     : info.creator_id === state.me?.id
-      ? "You made this server"
+      ? "You made this beacon"
       : `Made by ${creator?.name ?? `#${info.creator_id.slice(0, 6)}`}`;
   const joined = info.members.filter((m) => m.standing === "joined");
   const gone = info.members.filter((m) => m.standing === "left" || m.standing === "kicked");
@@ -1220,13 +1220,13 @@ function renderSettings(info) {
   }
   $("ss-delete-row").hidden = !info.can_delete;
   $("ss-delete-why").textContent = info.legacy
-    ? "This server is from before Beacon kept track of who made it, so it lets whoever posted first delete it. That's you. Deletes it and its history for everyone, and friends who are offline lose it the next time they connect. This can't be undone."
+    ? "This beacon is from before Beacon kept track of who made it, so it lets whoever posted first delete it. That's you. Deletes it and its history for everyone, and friends who are offline lose it the next time they connect. This can't be undone."
     : "Deletes it and its history for everyone. Friends who are offline lose it the next time they connect. This can't be undone.";
   const noDelete = $("ss-no-delete");
   noDelete.hidden = info.can_delete;
   noDelete.textContent = info.legacy
-    ? "This server is from before Beacon kept track of who made it. Whoever posted first in it can delete it for everyone."
-    : "Only the person who made this server can delete it for everyone.";
+    ? "This beacon is from before Beacon kept track of who made it. Whoever posted first in it can delete it for everyone."
+    : "Only the person who made this beacon can delete it for everyone.";
   renderMembers();
 }
 
@@ -1338,21 +1338,72 @@ function renderMe() {
   }
 }
 
-$("me").addEventListener("click", () => {
+// Settings: one pane at a time, picked from the list on the left.
+function showSettingsPane(name) {
+  for (const t of $("name-dialog").querySelectorAll(".prefs-nav [role=tab]")) {
+    const on = t.dataset.pane === name;
+    t.setAttribute("aria-selected", String(on));
+    t.tabIndex = on ? 0 : -1;
+  }
+  for (const p of $("name-dialog").querySelectorAll(".prefs-pane")) p.hidden = p.dataset.pane !== name;
+  $("name-dialog").querySelector(".prefs-body").scrollTop = 0;
+}
+
+function openSettingsDialog(pane) {
   $("name-input").value = state.me?.name ?? "";
   renderPhotoField();
+  if (pane) showSettingsPane(pane);
   $("name-dialog").showModal();
-  $("name-input").select();
+}
+
+$("name-dialog").querySelector(".prefs-nav").addEventListener("click", (e) => {
+  const tab = e.target.closest("[role=tab]");
+  if (tab) showSettingsPane(tab.dataset.pane);
 });
 
-$("name-form").addEventListener("submit", safe(async (e) => {
+$("name-dialog").querySelector(".prefs-nav").addEventListener("keydown", (e) => {
+  if (!["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(e.key)) return;
+  const tabs = [...$("name-dialog").querySelectorAll(".prefs-nav [role=tab]")];
+  const at = tabs.indexOf(document.activeElement);
+  if (at < 0) return;
   e.preventDefault();
+  const step = e.key === "ArrowDown" || e.key === "ArrowRight" ? 1 : -1;
+  const next = tabs[(at + step + tabs.length) % tabs.length];
+  showSettingsPane(next.dataset.pane);
+  next.focus();
+});
+
+$("me").addEventListener("click", () => openSettingsDialog("profile"));
+
+// The display name saves when it changes, like every other setting. An
+// empty name goes back to the current one.
+async function saveName() {
   const name = $("name-input").value.trim();
+  if (!state.me || name === state.me.name) return;
+  if (!name) {
+    $("name-input").value = state.me.name;
+    return;
+  }
   await call("set_name", { name });
   state.me.name = name;
   renderMe();
+}
+
+$("name-input").addEventListener("change", safe(saveName));
+// Enter in the name field saves it without closing Settings.
+$("name-input").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  e.preventDefault();
+  safe(saveName)();
+});
+// Done, Escape and anything else that closes Settings save a name that is
+// still being typed.
+$("name-dialog").addEventListener("close", safe(saveName));
+
+$("name-form").addEventListener("submit", (e) => {
+  e.preventDefault();
   $("name-dialog").close();
-}));
+});
 
 // ---- profile photo ----
 
@@ -1568,7 +1619,7 @@ listen("server:members", ({ payload }) => {
 listen("server:removed", async ({ payload }) => {
   if (!state.servers.some((s) => s.id === payload.server_id)) return;
   await removeServer(payload.server_id);
-  const name = payload.name || "a server";
+  const name = payload.name || "a beacon";
   showError(
     payload.banned
       ? `You were banned from ${name}.`
@@ -1579,54 +1630,71 @@ listen("server:removed", async ({ payload }) => {
 listen("server:deleted", async ({ payload }) => {
   if (!state.servers.some((s) => s.id === payload.server_id)) return;
   await removeServer(payload.server_id);
-  showError(`${payload.name || "A server"} was deleted by the person who made it.`);
+  showError(`${payload.name || "A beacon"} was deleted by the person who made it.`);
 });
 
 // ---- updates ----
 
-// Beacon downloads new versions in the background (see updater.rs); this
-// shows the card that installs one with a restart.
+// Beacon downloads new versions in the background (see updater.rs). A
+// downloaded one shows as a card in the sidebar and in Settings > App &
+// updates, and either can restart into it.
 function showUpdate(u) {
   if (!u) return;
   $("update-version").textContent = `Beacon ${u.version}`;
   $("update-card").hidden = false;
+  $("update-status").textContent = `Beacon ${u.version} is downloaded and ready to install.`;
+  $("update-box").classList.add("ready");
+  $("update-check").hidden = true;
+  $("update-install").hidden = false;
+  $("prefs-update-dot").hidden = false;
 }
 
 listen("update:ready", ({ payload }) => showUpdate(payload));
 
-$("update-restart").addEventListener("click", async () => {
+// Restarts into the downloaded update. In a call, the first click turns the
+// button into a confirmation instead of opening a dialog.
+async function restartToUpdate(btn, label) {
   const inCall = !$("call-bar").hidden;
-  $("update-restart").title = "";
-  if (inCall && $("update-restart").dataset.confirm !== "1") {
-    // Ask once by changing the button, instead of a dialog.
-    $("update-restart").dataset.confirm = "1";
-    $("update-restart").textContent = "Leave call?";
-    $("update-restart").title = "Restarting ends your call";
+  btn.title = "";
+  if (inCall && btn.dataset.confirm !== "1") {
+    btn.dataset.confirm = "1";
+    btn.textContent = "Leave call and restart?";
+    btn.title = "Restarting ends your call";
     return;
   }
-  $("update-restart").disabled = true;
-  $("update-restart").textContent = "Restarting…";
+  for (const b of [$("update-restart"), $("update-install")]) {
+    b.disabled = true;
+    b.textContent = "Restarting…";
+  }
   try {
     await call("install_update");
   } catch {
-    $("update-restart").disabled = false;
     $("update-restart").textContent = "Restart";
-    delete $("update-restart").dataset.confirm;
+    $("update-install").textContent = "Restart and update";
+    for (const b of [$("update-restart"), $("update-install")]) {
+      b.disabled = false;
+      delete b.dataset.confirm;
+    }
   }
-});
+}
+
+$("update-restart").addEventListener("click", () => restartToUpdate($("update-restart")));
+$("update-install").addEventListener("click", () => restartToUpdate($("update-install")));
 
 $("update-check").addEventListener("click", async () => {
   const btn = $("update-check");
   btn.disabled = true;
   btn.textContent = "Checking…";
+  $("update-status").textContent = "Looking for a new version, and downloading it if there is one…";
   try {
-    const u = await call("check_for_update");
+    const u = await invoke("check_for_update");
     if (u) showUpdate(u);
-    btn.textContent = u ? `Beacon ${u.version} is ready, restart to update` : "You're up to date";
-  } catch {
-    btn.textContent = "Check for updates";
+    else $("update-status").textContent = "You're on the latest version.";
+  } catch (e) {
+    $("update-status").textContent = `Couldn't check for updates: ${e}`;
   } finally {
     btn.disabled = false;
+    btn.textContent = "Check for updates";
   }
 });
 

@@ -149,7 +149,7 @@ impl Node {
             return Ok(dm);
         }
         if !self.may_message_us(&peer)? {
-            bail!("you can only message friends and people who are in a server with you");
+            bail!("you can only message friends and people who are in a beacon with you");
         }
         let (dm, _) = self.store(|s| s.open_dm(peer))?;
         // Picks up anything they sent before we opened it on our side.

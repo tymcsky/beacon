@@ -613,7 +613,7 @@ impl Node {
     pub async fn create_server(&self, name: &str) -> Result<Server> {
         let name = beacon_core::display_safe(name, MAX_SERVER_NAME_CHARS);
         if name.is_empty() {
-            bail!("server name can't be empty");
+            bail!("beacon name can't be empty");
         }
         let name = name.as_str();
         let server = Server::create(self.id(), name);
