@@ -55,13 +55,15 @@ cargo tauri dev                  # run the desktop app
 
 ### Releasing
 
-Pushing a version tag builds the Windows installer on GitHub Actions and
-publishes it on the repo's Releases page (`.github/workflows/release.yml`).
-Bump `version` in `Cargo.toml` and `apps/desktop/src-tauri/tauri.conf.json`,
-merge to `main`, then:
+GitHub Actions builds the Windows installer and publishes it on the repo's
+Releases page (`.github/workflows/release.yml`). Bump `version` in
+`Cargo.toml` and `apps/desktop/src-tauri/tauri.conf.json`, put the release
+notes in `docs/releases/v<version>.md`, and merge to `main`. Then either open
+Actions > Release > Run workflow on `main` (it creates the `v<version>` tag),
+or push the tag yourself:
 
 ```sh
-git tag v0.2.0 && git push origin v0.2.0
+git tag v1.0.0 && git push origin v1.0.0
 ```
 
 ### Logs
