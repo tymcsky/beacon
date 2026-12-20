@@ -499,6 +499,18 @@ pub fn request_keyframe(app: State<'_, CallApp>, peer_id: String, track: String)
     with_call(&app, |a| a.call.request_keyframe(peer, t))
 }
 
+/// A line from the UI for the log file (video encoder and decoder trouble
+/// happens in the webview, where nobody can see the console).
+#[tauri::command]
+pub fn ui_log(level: String, message: String) {
+    let message: String = message.chars().take(2000).collect();
+    match level.as_str() {
+        "error" => tracing::error!(target: "beacon::ui", "{message}"),
+        "warn" => tracing::warn!(target: "beacon::ui", "{message}"),
+        _ => tracing::info!(target: "beacon::ui", "{message}"),
+    }
+}
+
 #[derive(Serialize, Clone)]
 struct PresenceDto {
     server_id: String,
