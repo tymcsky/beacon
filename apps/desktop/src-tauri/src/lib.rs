@@ -25,6 +25,7 @@ mod media;
 mod overlay;
 mod presence;
 mod ptt;
+mod tray;
 mod updater;
 
 use beacon_core::{ChatMessage, Server, ServerId};
@@ -774,7 +775,15 @@ pub fn run() {
         default_hook(info);
     }));
 
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    // First, so a second launch hands over before doing anything else. A
+    // copy run with its own BEACON_DB (for testing) is let through.
+    if std::env::var_os("BEACON_DB").is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            tray::show(app);
+        }));
+    }
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
@@ -835,7 +844,23 @@ pub fn run() {
             app.manage(node);
             updater::spawn(app.handle().clone());
             ptt::spawn(app.handle().clone());
+            // Without a tray (e.g. a Linux desktop with none), closing the
+            // window quits as before.
+            if let Err(e) = tray::setup(app.handle()) {
+                tracing::warn!("no tray icon: {e}");
+            }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window keeps Beacon, and any call, running in the
+            // tray. Quit is in the tray menu.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && window.label() == "main"
+                && tray::close_to_tray(window.app_handle())
+            {
+                api.prevent_close();
+                tray::hide(window.app_handle());
+            }
         })
         .invoke_handler(tauri::generate_handler![
             app_version,
@@ -933,6 +958,11 @@ pub fn run() {
                 && label == "main"
             {
                 overlay::close(app);
+            }
+            // macOS: clicking the Dock icon brings a hidden window back.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                tray::show(app);
             }
             if let tauri::RunEvent::Exit = event {
                 app.state::<call::CallApp>().inner().leave();

@@ -1462,6 +1462,7 @@ const PREF_BOXES = {
   "pref-messages": "notify_messages",
   "pref-calls": "notify_calls",
   "pref-dms": "notify_dms",
+  "pref-close-to-tray": "close_to_tray",
 };
 
 function renderActivityPrefs() {
