@@ -170,9 +170,24 @@ button:disabled { cursor: default; }
   margin: 0 -16px -12px; padding: 12px 12px 12px 16px;
   border-top: 1px solid var(--line); background: var(--bg-deep);
 }
-.me-text { flex: 1; min-width: 0; }
+.me-card { position: relative; }
+.me-status-btn {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; text-align: left;
+  margin: -4px; padding: 4px; border-radius: var(--r-md);
+}
+.me-status-btn:hover { background: var(--bg-2); }
+.me-status-btn .presence { border-color: var(--bg-deep); }
+.me-status-btn:hover .presence { border-color: var(--bg-2); }
+.me-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .me-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.me-status { font-size: 12px; color: var(--text-2); }
+.me-status { font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.me-card .status-menu { left: 8px; right: 8px; bottom: calc(100% + 6px); top: auto; min-width: 0; }
+.status-menu button { align-items: flex-start; }
+.status-menu .presence { position: relative; right: auto; bottom: auto; flex-shrink: 0; margin-top: 3px; border-color: var(--bg-2); }
+.status-menu .presence.dnd::after, .status-menu .presence.invisible { background-color: var(--bg-2); }
+.status-menu span:last-child { display: flex; flex-direction: column; gap: 1px; }
+.status-menu small { font-size: 11.5px; color: var(--text-3); font-weight: 400; }
+.status-menu [aria-checked="true"] { background: var(--bg-3); }
 
 /* ---- avatars ---- */
 
@@ -197,7 +212,28 @@ button:disabled { cursor: default; }
   border-radius: 50%; border: 2.5px solid var(--bg-0); background: var(--text-3);
 }
 .presence.online { background: var(--green); }
-.presence.away { background: var(--amber); }
+.presence.away, .presence.idle { background: var(--amber); }
+/* Do not disturb: a red dot with a bar. Invisible / offline: a hollow ring. */
+.presence.dnd { background: var(--red); }
+.presence.dnd::after {
+  content: ""; position: absolute; left: 1.5px; right: 1.5px; top: 50%; height: 2px;
+  transform: translateY(-50%); border-radius: 1px; background: var(--bg-0);
+}
+.presence.invisible, .presence.offline { background: var(--bg-0); box-shadow: inset 0 0 0 2.5px var(--text-3); }
+.member.offline { opacity: 0.55; }
+.member.offline:hover { opacity: 0.85; }
+.member-sub.playing { color: var(--green); }
+
+/* Unread mentions: a red pill on the server and its text chat. */
+.mention-badge {
+  flex-shrink: 0; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+  display: inline-grid; place-items: center;
+  font-size: 11px; font-weight: 700; line-height: 1; color: #fff; background: var(--red);
+}
+.message.mention {
+  background: color-mix(in srgb, var(--amber) 9%, transparent);
+  box-shadow: inset 2px 0 0 var(--amber);
+}
 
 /* ---- topbar ---- */
 
@@ -616,7 +652,8 @@ dialog.lightbox::backdrop { background: transparent; backdrop-filter: none; }
 .member .presence { border-color: var(--bg-0); }
 .member-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .member.me .member-name { color: var(--accent); }
-.member-sub { font-size: 12px; color: var(--text-3); }
+.member-sub { font-size: 12px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.member-text { min-width: 0; }
 .members-note { font-size: 11.5px; color: var(--text-3); padding: 0 8px; }
 
 /* ---- toast ---- */

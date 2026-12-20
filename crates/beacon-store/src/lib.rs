@@ -322,6 +322,16 @@ impl Store {
         self.kv_set("display_name", name.as_bytes())
     }
 
+    /// An app setting saved with [`Store::set_setting`]. Settings share a
+    /// table with the identity key, so they live under their own prefix.
+    pub fn setting(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.kv_get(&format!("setting.{key}"))
+    }
+
+    pub fn set_setting(&self, key: &str, value: &[u8]) -> Result<()> {
+        self.kv_set(&format!("setting.{key}"), value)
+    }
+
     fn kv_get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
             .conn

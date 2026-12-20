@@ -49,10 +49,12 @@ pub mod avatar;
 pub mod call;
 pub mod media;
 mod preview;
+pub mod status;
 pub use call::{
     CALL_ALPN, Call, CallEvent, CallPeer, MediaSink, MediaState, Track, TrackInfo, VideoFrame,
 };
 pub use media::{MEDIA_ALPN, MediaProgress};
+pub use status::PeerStatus;
 
 /// ALPN of the history sync protocol.
 pub const SYNC_ALPN: &[u8] = b"beacon/chat-sync/0";
@@ -101,6 +103,13 @@ pub enum Event {
         peer: PublicKey,
         photo: Option<beacon_core::BlobHash>,
     },
+    /// Someone's online status in a server changed; `None` when they went
+    /// offline. See [`Node::statuses`].
+    Status {
+        server: ServerId,
+        peer: PublicKey,
+        status: Option<PeerStatus>,
+    },
 }
 
 /// How the node reaches other peers.
@@ -135,6 +144,9 @@ enum Wire {
     /// author of its first message (an encoded
     /// [`beacon_core::LegacyServerDeletion`]).
     DeleteLegacy(Vec<u8>),
+    /// Someone's online status (an encoded [`beacon_core::Status`]).
+    /// Versions from before statuses ignore it.
+    Status(Vec<u8>),
 }
 
 /// A sync request. Older peers send only the server and version and ignore
@@ -270,6 +282,7 @@ struct Inner {
     presence: Mutex<HashMap<ServerId, HashMap<PublicKey, call::PresenceEntry>>>,
     presence_task: Mutex<Option<AbortOnDropHandle<()>>>,
     avatar_fetches: avatar::Fetching,
+    statuses: status::Statuses,
     /// The runtime the node started on, for work started from other
     /// threads (UI commands, audio callbacks).
     rt: tokio::runtime::Handle,
@@ -360,6 +373,7 @@ impl Node {
                 presence: Mutex::new(HashMap::new()),
                 presence_task: Mutex::new(None),
                 avatar_fetches: Default::default(),
+                statuses: Default::default(),
                 rt: tokio::runtime::Handle::current(),
             }),
         };
@@ -372,6 +386,7 @@ impl Node {
         *node.inner.router.lock().unwrap() = Some(router);
         let presence = tokio::spawn(call::presence_loop(Arc::downgrade(&node.inner)));
         *node.inner.presence_task.lock().unwrap() = Some(AbortOnDropHandle::new(presence));
+        node.inner.statuses.start(Arc::downgrade(&node.inner));
 
         let servers = node.store(|s| s.servers())?;
         for server in servers {
@@ -417,6 +432,16 @@ impl Node {
     pub fn display_name(&self) -> Result<String> {
         let name = self.store(|s| s.display_name())?;
         Ok(name.unwrap_or_else(|| format!("user-{}", self.id().fmt_short())))
+    }
+
+    /// An app setting this device saved, e.g. the desktop app's
+    /// notification choices.
+    pub fn setting(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.store(|s| s.setting(key))
+    }
+
+    pub fn set_setting(&self, key: &str, value: &[u8]) -> Result<()> {
+        self.store(|s| s.set_setting(key, value))
     }
 
     pub fn set_display_name(&self, name: &str) -> Result<()> {
@@ -678,6 +703,7 @@ impl Node {
                 .send(Event::Call(CallEvent::Ended { server }));
         }
         self.inner.presence.lock().unwrap().remove(&server);
+        self.forget_statuses(server);
         let topic = self.inner.topics.lock().unwrap().remove(&server);
         if linger && let Some(topic) = topic {
             self.inner.rt.spawn(async move {
@@ -773,7 +799,9 @@ impl Node {
             let _ = tokio::time::timeout(Duration::from_millis(500), self.announce(server, false))
                 .await;
         }
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.announce_offline()).await;
         self.inner.presence_task.lock().unwrap().take();
+        self.inner.statuses.stop();
         self.inner.topics.lock().unwrap().clear();
         let router = self.inner.router.lock().unwrap().take();
         if let Some(router) = router {
@@ -854,6 +882,7 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
                 }
                 spawn_sync(node.clone(), server, peer);
                 node.on_neighbor_up(server);
+                node.on_status_neighbor_up(server);
             }
             GossipEvent::NeighborDown(peer) => {
                 debug!(%server, peer = %peer.fmt_short(), "neighbor down");
@@ -869,6 +898,7 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
                 Ok(Wire::Delete(bytes)) => node.on_deletion(server, &bytes),
                 Ok(Wire::DeleteLegacy(bytes)) => node.on_legacy_deletion(server, &bytes),
                 Ok(Wire::Profile(bytes)) => node.on_profile(server, &bytes),
+                Ok(Wire::Status(bytes)) => node.on_status(server, &bytes),
                 Err(_) => debug!(%server, "ignoring undecodable gossip message"),
             },
             GossipEvent::Lagged => {
