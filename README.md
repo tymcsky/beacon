@@ -141,9 +141,9 @@ previews just like a server's feed.
   is end-to-end encrypted and authenticates both ends. Each message is
   signed for that conversation only, and a feed accepts messages from its
   two people and nobody else.
-- **Who can start one.** Only someone who posted in a server with you, or
-  whose newest join record says they are in one, or who you already talk
-  to. Anyone else is refused before anything is read. Conversation ids can
+- **Who can start one.** Only a friend you added, someone who posted in a
+  server with you or whose newest join record says they are in one, or
+  someone you already talk to. Anyone else is refused before anything is read. Conversation ids can
   be worked out from the two keys, so they are refused on the server sync
   protocol and can't be joined as a server.
 - **Offline friends.** One sync sends both sides what they lack and
@@ -151,6 +151,13 @@ previews just like a server's feed.
   above the composer) and goes out the moment you see each other online in
   any shared server, when either app starts, or on a retry every two
   minutes while something is undelivered.
+- **Friends** can message each other without sharing a server. Each adds
+  the other, from a friend code (`beaconfriend…`: their key, name and
+  address, shared like an invite) via the + next to "Direct messages", or
+  from a server's member list. A conversation is only accepted from
+  someone you added or share a server with, so a leaked code gets a
+  stranger nowhere. Removing a friend stops new conversations, not one you
+  already have.
 - **Deleting** a conversation removes it from your device only; it comes
   back, with its history, if they write again.
 

@@ -929,3 +929,42 @@ async fn direct_messages_reach_only_the_two_and_wait_for_offline_friends() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn friends_message_without_a_shared_server_once_both_add() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let c = node(&dir, "carol").await;
+    let mut a_rx = a.subscribe();
+    let mut c_rx = c.subscribe();
+    let a_code = a.friend_code().unwrap().to_string();
+    let c_code = c.friend_code().unwrap().to_string();
+    assert!(a.add_friend_code(&a_code).is_err());
+    assert!("beaconnope".parse::<FriendCode>().is_err());
+
+    // Carol adds Alice, but Alice hasn't added Carol: refused.
+    assert_eq!(c.add_friend_code(&a_code).unwrap(), a.id());
+    assert_eq!(c.peer_name(&a.id()), "alice");
+    let dm = c.open_dm(a.id()).unwrap();
+    c.send(dm.id, "hi?").await.unwrap();
+    assert!(c.dm_sync(dm.id).await.is_err());
+    assert!(a.dms().unwrap().is_empty());
+
+    // Alice adds Carol back: now they talk, both ways.
+    a.add_friend_code(&c_code).unwrap();
+    assert!(a.is_friend(&c.id()));
+    c.dm_sync(dm.id).await.unwrap();
+    recv_body(&mut a_rx, dm.id, "hi?").await;
+    a.send(dm.id, "hey carol").await.unwrap();
+    recv_body(&mut c_rx, dm.id, "hey carol").await;
+
+    // Alice unfriends Carol: their conversation stays, but a stranger's
+    // new one would not be accepted.
+    a.remove_friend(&c.id()).unwrap();
+    assert!(a.friends().unwrap().is_empty());
+    c.send(dm.id, "still here").await.unwrap();
+    recv_body(&mut a_rx, dm.id, "still here").await;
+
+    a.shutdown().await.unwrap();
+    c.shutdown().await.unwrap();
+}

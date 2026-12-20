@@ -97,6 +97,18 @@ pub struct Dm {
     pub last_ms: u64,
 }
 
+/// Someone this device added as a friend. Friends can message us whether
+/// or not we share a server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Friend {
+    pub peer: PublicKey,
+    /// The name their friend code gave, until we hear a newer one.
+    pub name: String,
+    /// Where to reach them, as their code gave it (encoded by the caller).
+    pub addr: Option<Vec<u8>>,
+    pub added_at_ms: u64,
+}
+
 /// The tables a feed is kept in: servers' and direct messages' are apart,
 /// so neither can be mistaken for the other.
 struct Tables {
@@ -352,6 +364,12 @@ impl Store {
                  id     BLOB NOT NULL,
                  data   BLOB NOT NULL,
                  PRIMARY KEY (dm_id, id)
+             );
+             CREATE TABLE IF NOT EXISTS friends (
+                 peer_id   BLOB PRIMARY KEY,
+                 name      TEXT NOT NULL,
+                 addr      BLOB,
+                 added_at  INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS profiles (
                  peer_id    BLOB PRIMARY KEY,
@@ -779,6 +797,75 @@ impl Store {
         Ok(())
     }
 
+    /// Adds or updates a friend. Returns true if they are new.
+    pub fn add_friend(&self, peer: PublicKey, name: &str, addr: Option<&[u8]>) -> Result<bool> {
+        if peer == self.secret_key()?.public() {
+            return Err(Error::IdInUse(beacon_core::dm_id(&peer, &peer)));
+        }
+        let name: String = name.chars().take(beacon_core::MAX_NAME_CHARS).collect();
+        let new = self.conn.execute(
+            "INSERT OR IGNORE INTO friends (peer_id, name, addr, added_at) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                &peer.as_bytes()[..],
+                name,
+                addr,
+                beacon_core::now_ms() as i64
+            ],
+        )? > 0;
+        if !new {
+            self.conn.execute(
+                "UPDATE friends SET name = ?2, addr = COALESCE(?3, addr) WHERE peer_id = ?1",
+                params![&peer.as_bytes()[..], name, addr],
+            )?;
+        }
+        Ok(new)
+    }
+
+    pub fn remove_friend(&self, peer: &PublicKey) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM friends WHERE peer_id = ?1",
+            [&peer.as_bytes()[..]],
+        )?;
+        Ok(())
+    }
+
+    /// Everyone we added, oldest first.
+    pub fn friends(&self) -> Result<Vec<Friend>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT peer_id, name, addr, added_at FROM friends ORDER BY added_at, rowid",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (peer, name, addr, at) = row?;
+            if let Ok(arr) = <[u8; 32]>::try_from(peer.as_slice())
+                && let Ok(peer) = PublicKey::from_bytes(&arr)
+            {
+                out.push(Friend {
+                    peer,
+                    name,
+                    addr,
+                    added_at_ms: at.max(0) as u64,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn is_friend(&self, peer: &PublicKey) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare("SELECT 1 FROM friends WHERE peer_id = ?1")?
+            .exists([&peer.as_bytes()[..]])?)
+    }
+
     /// True when `peer` is in a server with us: they wrote in it, or their
     /// newest join record says they are in it. Only they may start a
     /// conversation with us.
@@ -811,6 +898,9 @@ impl Store {
                 best = Some((at, name.to_string()));
             }
         };
+        if let Some(f) = self.friends()?.into_iter().find(|f| f.peer == *peer) {
+            consider(f.added_at_ms, &f.name);
+        }
         let ids: Vec<ServerId> = self.feeds.keys().copied().collect();
         for id in ids {
             let feed = &self.feeds[&id];

@@ -50,13 +50,15 @@ use tracing::{debug, warn};
 pub mod avatar;
 pub mod call;
 pub mod dm;
+pub mod friends;
 pub mod media;
 mod preview;
-pub use beacon_store::Dm;
+pub use beacon_store::{Dm, Friend};
 pub use call::{
     CALL_ALPN, Call, CallEvent, CallPeer, MediaSink, MediaState, Track, TrackInfo, VideoFrame,
 };
 pub use dm::DM_ALPN;
+pub use friends::FriendCode;
 pub use media::{MEDIA_ALPN, MediaProgress};
 
 /// ALPN of the history sync protocol.
@@ -94,6 +96,8 @@ pub enum Event {
     /// The other person in a conversation got our messages up to its new
     /// [`Dm::delivered_ms`].
     DmDelivered { dm: ServerId },
+    /// Our friend list changed.
+    Friends,
     /// The number of directly connected peers in a server changed.
     Peers { server: ServerId, online: usize },
     /// Something about calls changed.
@@ -404,6 +408,7 @@ impl Node {
                 warn!(server = %server.id, "could not record membership: {err:#}");
             }
         }
+        node.remember_friend_addrs();
         // Catch up on direct messages, both ways, with whoever is online.
         for dm in node.dms()? {
             node.spawn_dm_sync(dm.id);
