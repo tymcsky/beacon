@@ -61,10 +61,7 @@ fn bodies(node: &Node, server: ServerId) -> Vec<String> {
 #[test]
 fn ticket_roundtrip() {
     let ticket = Ticket {
-        server: Server {
-            id: ServerId::random(),
-            name: "squad".into(),
-        },
+        server: Server::create(beacon_core::SecretKey::generate().public(), "squad"),
         peers: vec![EndpointAddr::from(
             beacon_core::SecretKey::generate().public(),
         )],
@@ -75,6 +72,114 @@ fn ticket_roundtrip() {
     assert_eq!(parsed.server, ticket.server);
     assert_eq!(parsed.peers, ticket.peers);
     assert!("nope".parse::<Ticket>().is_err());
+    assert!(parsed.server.owner.is_some());
+}
+
+/// Invites from before owners still work, and older versions can read new
+/// invites.
+#[test]
+fn tickets_work_across_versions() {
+    #[derive(Serialize, Deserialize)]
+    struct Old {
+        server: (ServerId, String),
+        peers: Vec<EndpointAddr>,
+    }
+    let encode = |bytes: Vec<u8>| {
+        let mut text = data_encoding::BASE32_NOPAD.encode(&bytes);
+        text.make_ascii_lowercase();
+        format!("beacon{text}")
+    };
+    let peer = EndpointAddr::from(beacon_core::SecretKey::generate().public());
+    let id = ServerId::random();
+    let old = Old {
+        server: (id, "squad".into()),
+        peers: vec![peer.clone()],
+    };
+    let parsed: Ticket = encode(postcard::to_stdvec(&old).unwrap()).parse().unwrap();
+    assert_eq!(parsed.server.id, id);
+    assert_eq!(parsed.server.owner, None);
+    assert_eq!(parsed.peers, vec![peer.clone()]);
+
+    let new = Ticket {
+        server: Server::create(beacon_core::SecretKey::generate().public(), "squad"),
+        peers: vec![peer],
+    };
+    let text = new.to_string();
+    let bytes = data_encoding::BASE32_NOPAD
+        .decode(text["beacon".len()..].to_ascii_uppercase().as_bytes())
+        .unwrap();
+    let read_by_old: Old = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(read_by_old.server.0, new.server.id);
+
+    // An owner that doesn't match the id is dropped.
+    let mut forged = new.clone();
+    forged.server.owner.as_mut().unwrap().key = beacon_core::SecretKey::generate().public();
+    let parsed: Ticket = forged.to_string().parse().unwrap();
+    assert_eq!(parsed.server.owner, None);
+}
+
+async fn wait_deleted(rx: &mut broadcast::Receiver<Event>, server: ServerId) -> String {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::ServerDeleted { server: s, name } = rx.recv().await.unwrap()
+                && s == server
+            {
+                return name;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the deletion")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_deletes_server_for_everyone() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let server = a.create_server("squad").await.unwrap();
+    let ticket = a.ticket(server.id).unwrap().to_string();
+
+    let b = node(&dir, "bob").await;
+    let c = node(&dir, "carol").await;
+    let mut b_rx = b.subscribe();
+    let mut c_rx = c.subscribe();
+    let joined = b.join(&ticket).await.unwrap();
+    assert!(joined.is_owned_by(&a.id()));
+    c.join(&ticket).await.unwrap();
+    wait_online(&mut b_rx, server.id).await;
+    wait_online(&mut c_rx, server.id).await;
+    a.send(server.id, "hi").await.unwrap();
+    recv_body(&mut b_rx, server.id, "hi").await;
+    recv_body(&mut c_rx, server.id, "hi").await;
+
+    // Only the creator can delete it.
+    assert!(b.delete_server(server.id).await.is_err());
+
+    // Carol is offline when it happens.
+    c.shutdown().await.unwrap();
+    drop(c);
+
+    a.delete_server(server.id).await.unwrap();
+    assert!(a.servers().unwrap().is_empty());
+    assert_eq!(wait_deleted(&mut b_rx, server.id).await, "squad");
+    assert!(b.servers().unwrap().is_empty());
+    assert!(b.messages(server.id, 10).is_err());
+
+    // Carol comes back, hears it from Bob, who keeps the deletion.
+    let c = node(&dir, "carol").await;
+    let mut c_rx = c.subscribe();
+    assert_eq!(c.servers().unwrap().len(), 1);
+    c.inner.lookup.add_endpoint_info(b.inner.endpoint.addr());
+    c.sync_with(server.id, b.id()).await.unwrap();
+    assert_eq!(wait_deleted(&mut c_rx, server.id).await, "squad");
+    assert!(c.servers().unwrap().is_empty());
+
+    // The old invite no longer works.
+    assert!(c.join(&ticket).await.is_err());
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    c.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

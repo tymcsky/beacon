@@ -192,6 +192,108 @@ fn check_field(s: &str) -> Result<(), Error> {
 pub struct Server {
     pub id: ServerId,
     pub name: String,
+    /// Who created the server, if known. Only servers made by versions that
+    /// record it have one.
+    pub owner: Option<ServerOwner>,
+}
+
+impl Server {
+    /// A new server owned by `owner`, with an id derived from its key.
+    pub fn create(owner: PublicKey, name: &str) -> Self {
+        let owner = ServerOwner {
+            key: owner,
+            nonce: rand::random(),
+        };
+        Self {
+            id: owner.server_id(),
+            name: name.to_string(),
+            owner: Some(owner),
+        }
+    }
+
+    /// True when `key` created this server.
+    pub fn is_owned_by(&self, key: &PublicKey) -> bool {
+        self.owner.is_some_and(|o| o.key == *key && o.owns(self.id))
+    }
+}
+
+/// Proof of who created a server. The id of an owned server is a hash of
+/// its creator's key and a random nonce, so anyone holding the id, key and
+/// nonce can check the claim, and no one else can claim the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerOwner {
+    pub key: PublicKey,
+    pub nonce: [u8; 16],
+}
+
+impl ServerOwner {
+    /// The server id this owner and nonce stand for.
+    pub fn server_id(&self) -> ServerId {
+        let mut h = blake3::Hasher::new_derive_key("beacon server id v1");
+        h.update(self.key.as_bytes());
+        h.update(&self.nonce);
+        ServerId(*h.finalize().as_bytes())
+    }
+
+    /// True when this is the owner of server `id`.
+    pub fn owns(&self, id: ServerId) -> bool {
+        self.server_id() == id
+    }
+}
+
+/// A server's owner deleting it for everyone, signed by the owner. Peers
+/// keep it after removing the server, to pass on to members who were
+/// offline when it happened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerDeletion {
+    pub owner: ServerOwner,
+    pub deleted_at_ms: u64,
+    signature: Signature,
+}
+
+impl ServerDeletion {
+    /// Signs the deletion of the server that `owner` stands for. `key` must
+    /// be the owner's.
+    pub fn new(key: &SecretKey, owner: ServerOwner, deleted_at_ms: u64) -> Result<Self, Error> {
+        if key.public() != owner.key {
+            return Err(Error::BadSignature);
+        }
+        let mut d = Self {
+            owner,
+            deleted_at_ms,
+            signature: Signature::from_bytes(&[0; Signature::LENGTH]),
+        };
+        d.signature = key.sign(&d.signed_bytes());
+        Ok(d)
+    }
+
+    /// The deleted server.
+    pub fn server(&self) -> ServerId {
+        self.owner.server_id()
+    }
+
+    pub fn verify(&self) -> Result<(), Error> {
+        self.owner
+            .key
+            .verify(&self.signed_bytes(), &self.signature)
+            .map_err(|_| Error::BadSignature)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("postcard encoding to a Vec cannot fail")
+    }
+
+    /// Decodes a deletion and checks its signature.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let d: Self = postcard::from_bytes(bytes)?;
+        d.verify()?;
+        Ok(d)
+    }
+
+    fn signed_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(&("beacon-server-delete-v1", self.server(), self.deleted_at_ms))
+            .expect("postcard encoding to a Vec cannot fail")
+    }
 }
 
 /// A single message in a server's text feed, signed by its author.
@@ -542,6 +644,44 @@ mod tests {
         let mut v1 = postcard::to_stdvec(&("beacon-chat-message-v1", &new.id, &server)).unwrap();
         v1.extend(postcard::to_stdvec(&(author.as_bytes(), "old", "from before", 9u64)).unwrap());
         assert!(author.verify(&v1, &decoded.signature).is_ok());
+    }
+
+    #[test]
+    fn server_ownership_and_deletion() {
+        let key = SecretKey::generate();
+        let server = Server::create(key.public(), "squad");
+        assert!(server.is_owned_by(&key.public()));
+        let other = SecretKey::generate();
+        assert!(!server.is_owned_by(&other.public()));
+        // Claiming someone else's server means changing the id.
+        let mut claimed = server.clone();
+        claimed.owner.as_mut().unwrap().key = other.public();
+        assert!(!claimed.is_owned_by(&other.public()));
+        // A server from before owners has none.
+        let old = Server {
+            id: ServerId::random(),
+            name: "old".into(),
+            owner: None,
+        };
+        assert!(!old.is_owned_by(&key.public()));
+
+        let owner = server.owner.unwrap();
+        let d = ServerDeletion::new(&key, owner, 7).unwrap();
+        assert_eq!(d.server(), server.id);
+        assert_eq!(ServerDeletion::from_bytes(&d.to_bytes()).unwrap(), d);
+        // Only the owner can delete.
+        assert!(ServerDeletion::new(&other, owner, 7).is_err());
+        let forged = ServerDeletion {
+            owner: ServerOwner {
+                key: other.public(),
+                nonce: owner.nonce,
+            },
+            ..d.clone()
+        };
+        assert!(forged.verify().is_err());
+        let mut tampered = d;
+        tampered.deleted_at_ms = 8;
+        assert!(ServerDeletion::from_bytes(&tampered.to_bytes()).is_err());
     }
 
     #[test]
