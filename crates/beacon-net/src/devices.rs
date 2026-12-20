@@ -141,9 +141,8 @@ impl Node {
                     device = %cert.device.fmt_short(),
                     "learned a device"
                 );
-                if cert.account != self.id() {
-                    self.on_peer_online(cert.account);
-                }
+                // Someone's PC, or one of ours: catch up on conversations.
+                self.on_peer_online(cert.account);
             }
             Ok(false) => {}
             Err(err) => warn!("could not save device: {err:#}"),

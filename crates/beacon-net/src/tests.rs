@@ -634,6 +634,8 @@ async fn one_account_on_two_pcs_at_once() {
     laptop.send(dm.id, "both").await.unwrap();
     let got = recv_body(&mut b_rx, dm.id, "both").await;
     assert_eq!(got.author, alice);
+    // Her own PCs keep each other's copy of the conversation up to date.
+    recv_body(&mut a_rx, dm.id, "both").await;
 
     // A call with Alice on her laptop: Bob reaches the PC that's in it,
     // and sees Alice.
@@ -655,9 +657,15 @@ async fn one_account_on_two_pcs_at_once() {
     .await;
     assert_eq!(b_call.peers()[0].0.id, alice);
     assert_eq!(l_call.peers()[0].0.id, b.id());
+    drop((b_call, l_call));
+
+    // With Bob offline, what Alice writes on one PC still reaches the
+    // other.
+    b.shutdown().await.unwrap();
+    laptop.send(dm.id, "bob's away").await.unwrap();
+    recv_body(&mut a_rx, dm.id, "bob's away").await;
 
     a.shutdown().await.unwrap();
-    b.shutdown().await.unwrap();
     laptop.shutdown().await.unwrap();
 }
 
