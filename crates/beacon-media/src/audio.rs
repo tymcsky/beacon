@@ -2,7 +2,9 @@
 //! other speaker to the speakers.
 //!
 //! Capture: device rate and channels → mono 48 kHz → 80 Hz high-pass (desk
-//! thumps, fan rumble, DC) → RNNoise noise suppression (which also gives
+//! thumps, fan rumble, DC) → echo cancellation (WebRTC's AEC3, which takes
+//! the call audio we play back out of the mic, for people on speakers) →
+//! RNNoise noise suppression (which also gives
 //! voice activity) → automatic gain toward a steady speaking level → a gate
 //! that fades out between words and then stops sending → 20 ms fullband
 //! Opus frames at 64 kbps, with FEC sized to the loss listeners report.
@@ -67,12 +69,22 @@ const HANGOVER: Duration = Duration::from_millis(400);
 const FADE_IN: usize = 240;
 /// How long a remote speaker stays "speaking" after their last loud frame.
 const SPEAKING_HOLD: Duration = Duration::from_millis(300);
+/// 10 ms at 48 kHz: the frame size of both RNNoise and the echo canceller.
+const ECHO_FRAME: usize = 480;
+/// Rough time from handing audio to the speakers to the mic hearing it back:
+/// the 20 ms mixer frame, the output and input device buffers and the
+/// resamplers. AEC3 finds the exact delay itself; this is its starting point.
+const ECHO_DELAY_MS: i32 = 60;
 
 /// An encoded 20 ms frame of our voice, ready to send.
 pub type PacketSink = Box<dyn FnMut(u32, &[u8]) + Send + 'static>;
 
 struct Shared {
     mixer: Mutex<Mixer>,
+    /// Echo canceller, shared by playback (what we play) and capture (what
+    /// the mic hears). Both lock it briefly, once per 10 ms.
+    echo: Arc<Mutex<EchoCanceller>>,
+    echo_cancel: Arc<AtomicBool>,
     /// Loss listeners report, in percent, for FEC.
     expected_loss: AtomicI32,
     auto_gain: AtomicBool,
@@ -94,8 +106,15 @@ struct Shared {
 
 impl Shared {
     fn new() -> Self {
+        let echo = Arc::new(Mutex::new(EchoCanceller::new()));
+        let echo_cancel = Arc::new(AtomicBool::new(true));
         Shared {
-            mixer: Mutex::new(Mixer::default()),
+            mixer: Mutex::new(Mixer {
+                echo: Some((echo.clone(), echo_cancel.clone())),
+                ..Mixer::default()
+            }),
+            echo,
+            echo_cancel,
             expected_loss: AtomicI32::new(INITIAL_LOSS),
             auto_gain: AtomicBool::new(true),
             muted: AtomicBool::new(false),
@@ -270,9 +289,29 @@ impl AudioEngine {
         self.shared.mixer.lock().unwrap().push(peer, seq, packet);
     }
 
+    /// Queues a packet of a peer's screenshare audio for playback.
+    pub fn push_screen(&self, peer: PublicKey, seq: u32, packet: &[u8]) {
+        let mut mixer = self.shared.mixer.lock().unwrap();
+        Mixer::push_to(&mut mixer.screens, peer, seq, packet);
+    }
+
+    /// Forgets a peer's screenshare audio (they stopped sharing, or we
+    /// stopped watching).
+    pub fn remove_screen(&self, peer: &PublicKey) {
+        self.shared.mixer.lock().unwrap().screens.remove(peer);
+    }
+
+    /// Sets the volume of one peer's screenshare audio, 0.0 to 2.0.
+    pub fn set_screen_volume(&self, peer: PublicKey, volume: f32) {
+        let mut mixer = self.shared.mixer.lock().unwrap();
+        mixer.screen_volumes.insert(peer, volume.clamp(0.0, 2.0));
+    }
+
     /// Forgets a speaker who left.
     pub fn remove_peer(&self, peer: &PublicKey) {
-        self.shared.mixer.lock().unwrap().peers.remove(peer);
+        let mut mixer = self.shared.mixer.lock().unwrap();
+        mixer.peers.remove(peer);
+        mixer.screens.remove(peer);
     }
 
     /// Sets one speaker's volume, 0.0 to 2.0.
@@ -332,6 +371,15 @@ impl AudioEngine {
     /// Automatic gain control (on by default).
     pub fn set_auto_gain(&self, on: bool) {
         self.shared.auto_gain.store(on, Ordering::Relaxed);
+    }
+
+    /// Echo cancellation: removes our own speakers' sound from the mic.
+    /// Not needed with headphones, but it notices that and backs off.
+    pub fn set_echo_cancellation(&self, on: bool) {
+        if !self.shared.echo_cancel.swap(on, Ordering::Relaxed) && on {
+            // Start fresh: what it learned about the room may be stale.
+            *self.shared.echo.lock().unwrap() = EchoCanceller::new();
+        }
     }
 
     pub fn set_noise_suppression(&self, on: bool) {
@@ -456,6 +504,9 @@ impl Capture {
         self.pending.push(s * 32767.0);
         if self.pending.len() < DenoiseState::FRAME_SIZE {
             return;
+        }
+        if self.shared.echo_cancel.load(Ordering::Relaxed) {
+            self.shared.echo.lock().unwrap().capture(&mut self.pending);
         }
         let vad = if self.shared.noise_suppression.load(Ordering::Relaxed) {
             self.denoise
@@ -761,6 +812,77 @@ where
     )?)
 }
 
+// ---- echo cancellation ----
+
+/// WebRTC's AEC3 echo canceller, as ported to Rust by `sonora`. Playback
+/// feeds it what goes to the speakers, capture asks it to take that back out
+/// of the mic. It adapts to the room and to the delay between the two, and
+/// stays out of the way when there's no echo (headphones).
+struct EchoCanceller {
+    apm: sonora::AudioProcessing,
+    /// Scratch for one 10 ms frame in sonora's [-1, 1] range.
+    buf: [f32; ECHO_FRAME],
+    out: [f32; ECHO_FRAME],
+}
+
+impl EchoCanceller {
+    fn new() -> Self {
+        use sonora::config::{EchoCanceller as Aec, TransparentModeType};
+        let stream = sonora::StreamConfig::new(SAMPLE_RATE, 1);
+        let mut apm = sonora::AudioProcessing::builder()
+            .config(sonora::Config {
+                echo_canceller: Some(Aec {
+                    // We have our own 80 Hz high-pass ahead of it.
+                    enforce_high_pass_filtering: false,
+                    // Notices headphones (no echo) quickly and backs off.
+                    transparent_mode: TransparentModeType::Hmm,
+                }),
+                ..Default::default()
+            })
+            .capture_config(stream)
+            .render_config(stream)
+            .build();
+        let _ = apm.set_stream_delay_ms(ECHO_DELAY_MS);
+        EchoCanceller {
+            apm,
+            buf: [0.0; ECHO_FRAME],
+            out: [0.0; ECHO_FRAME],
+        }
+    }
+
+    /// What we're about to play: 48 kHz mono in [-1, 1], any whole number
+    /// of 10 ms frames.
+    fn render(&mut self, played: &[f32]) {
+        for chunk in played.chunks_exact(ECHO_FRAME) {
+            if let Err(e) = self.apm.process_render_f32(&[chunk], &mut [&mut self.out]) {
+                warn!("echo render: {e:?}");
+            }
+        }
+    }
+
+    /// Removes echo from one 10 ms mic frame, in place (i16-scaled floats,
+    /// as RNNoise wants them).
+    fn capture(&mut self, frame: &mut [f32]) {
+        debug_assert_eq!(frame.len(), ECHO_FRAME);
+        for (b, &s) in self.buf.iter_mut().zip(frame.iter()) {
+            *b = s / 32768.0;
+        }
+        // The delay must be given before every capture frame.
+        let _ = self.apm.set_stream_delay_ms(ECHO_DELAY_MS);
+        match self
+            .apm
+            .process_capture_f32(&[&self.buf], &mut [&mut self.out])
+        {
+            Ok(()) => {
+                for (f, &o) in frame.iter_mut().zip(self.out.iter()) {
+                    *f = o * 32768.0;
+                }
+            }
+            Err(e) => warn!("echo capture: {e:?}"),
+        }
+    }
+}
+
 // ---- playback ----
 
 struct PeerAudio {
@@ -771,16 +893,31 @@ struct PeerAudio {
 /// Mixes every remote speaker into one 48 kHz mono signal, 20 ms at a time.
 #[derive(Default)]
 struct Mixer {
+    /// The echo canceller and its on switch, fed everything we play.
+    echo: Option<(Arc<Mutex<EchoCanceller>>, Arc<AtomicBool>)>,
     peers: HashMap<PublicKey, PeerAudio>,
     volumes: HashMap<PublicKey, f32>,
+    /// Screenshare audio, apart from voice: its own jitter buffers and
+    /// volumes, and it never counts as speaking.
+    screens: HashMap<PublicKey, PeerAudio>,
+    screen_volumes: HashMap<PublicKey, f32>,
     frame: Vec<f32>,
     pos: usize,
 }
 
 impl Mixer {
     fn push(&mut self, peer: PublicKey, seq: u32, packet: &[u8]) {
+        Self::push_to(&mut self.peers, peer, seq, packet);
+    }
+
+    fn push_to(
+        streams: &mut HashMap<PublicKey, PeerAudio>,
+        peer: PublicKey,
+        seq: u32,
+        packet: &[u8],
+    ) {
         let now = Instant::now();
-        let entry = match self.peers.entry(peer) {
+        let entry = match streams.entry(peer) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => match JitterBuffer::new() {
                 Ok(jitter) => e.insert(PeerAudio {
@@ -814,11 +951,25 @@ impl Mixer {
                 *o += s as f32 * gain;
             }
         }
+        for (peer, p) in self.screens.iter_mut() {
+            if p.jitter.pop(&mut pcm, now) == Frame::Silent {
+                continue;
+            }
+            let gain = self.screen_volumes.get(peer).copied().unwrap_or(1.0) / 32768.0;
+            for (o, &s) in self.frame.iter_mut().zip(pcm.iter()) {
+                *o += s as f32 * gain;
+            }
+        }
         // Soft clip, so several loud friends at once don't crackle.
         for s in self.frame.iter_mut() {
             if s.abs() > 0.8 {
                 *s = s.signum() * (0.8 + 0.2 * ((s.abs() - 0.8) / 0.2).tanh());
             }
+        }
+        if let Some((echo, on)) = &self.echo
+            && on.load(Ordering::Relaxed)
+        {
+            echo.lock().unwrap().render(&self.frame);
         }
         self.pos = 0;
     }
@@ -1047,6 +1198,91 @@ mod tests {
         assert!(capture.frame[0].abs() <= 500 && capture.frame[FRAME_SAMPLES - 1] > 9_900);
     }
 
+    /// Speech-like test signal: noise shaped into syllables.
+    fn babble(n: usize, seed: u32) -> Vec<f32> {
+        let mut x = seed;
+        let mut lp = 0.0f32;
+        (0..n)
+            .map(|i| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = (x >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0;
+                lp += 0.3 * (white - lp);
+                let syllable = ((i as f32 / 48_000.0 * 4.0 * std::f32::consts::TAU).sin()).max(0.0);
+                lp * syllable * 0.5
+            })
+            .collect()
+    }
+
+    fn energy(x: &[f32]) -> f32 {
+        x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32
+    }
+
+    #[test]
+    fn echo_canceller_removes_speaker_echo_keeps_near_voice() {
+        let mut aec = EchoCanceller::new();
+        let secs = 8;
+        let far = babble(48_000 * secs, 1);
+        let near = babble(48_000 * secs, 7);
+        // The room: what the speakers play reaches the mic 50 ms later at a
+        // third of the level.
+        let delay = 2_400;
+        let echo_at = |i: usize| {
+            if i >= delay {
+                far[i - delay] * 0.33
+            } else {
+                0.0
+            }
+        };
+        let (mut echo_in, mut echo_out) = (0.0, 0.0);
+        let (mut near_in, mut near_out) = (0.0, 0.0);
+        for (f, start) in (0..far.len()).step_by(ECHO_FRAME).enumerate() {
+            let end = start + ECHO_FRAME;
+            aec.render(&far[start..end]);
+            // Last two seconds: we talk too (double talk).
+            let talking = start >= 48_000 * (secs - 2);
+            let mut mic: Vec<f32> = (start..end)
+                .map(|i| (echo_at(i) + if talking { near[i] } else { 0.0 }) * 32768.0)
+                .collect();
+            let before = energy(&mic);
+            aec.capture(&mut mic);
+            let after = energy(&mic);
+            if f * ECHO_FRAME >= 48_000 * 3 && !talking {
+                echo_in += before;
+                echo_out += after;
+            }
+            if talking {
+                let n: Vec<f32> = near[start..end].iter().map(|s| s * 32768.0).collect();
+                near_in += energy(&n);
+                near_out += after;
+            }
+        }
+        let echo_db = 10.0 * (echo_out / echo_in).log10();
+        let near_db = 10.0 * (near_out / near_in).log10();
+        println!("echo {echo_db:.1} dB, near voice during double talk {near_db:.1} dB");
+        assert!(echo_db < -20.0, "echo only down {echo_db:.1} dB");
+        assert!(near_db > -10.0, "near voice lost {near_db:.1} dB");
+    }
+
+    #[test]
+    fn echo_canceller_leaves_mic_alone_without_echo() {
+        let mut aec = EchoCanceller::new();
+        let near = babble(48_000 * 3, 3);
+        let silence = [0.0f32; ECHO_FRAME];
+        let (mut a, mut b) = (0.0, 0.0);
+        for start in (0..near.len()).step_by(ECHO_FRAME) {
+            aec.render(&silence);
+            let mut mic: Vec<f32> = near[start..start + ECHO_FRAME]
+                .iter()
+                .map(|s| s * 32768.0)
+                .collect();
+            a += energy(&mic);
+            aec.capture(&mut mic);
+            b += energy(&mic);
+        }
+        let db = 10.0 * (b / a).log10();
+        assert!(db > -3.0, "mic changed by {db:.1} dB with nothing playing");
+    }
+
     #[test]
     fn highpass_cuts_rumble_keeps_voice() {
         for (hz, lo, hi) in [(30.0, 0.0, 0.2), (1000.0, 0.95, 1.05)] {
@@ -1088,5 +1324,36 @@ mod tests {
         }
         assert!(peak > 0.3, "peak {peak}");
         assert!(peak <= 1.0);
+    }
+
+    #[test]
+    fn screen_audio_plays_but_isnt_speaking_and_has_its_own_volume() {
+        let a = beacon_core::SecretKey::generate().public();
+        let mut enc = Encoder::new(64_000, 0).unwrap();
+        enc.set_music();
+        let mut mixer = Mixer::default();
+        let mut buf = [0u8; MAX_PACKET];
+        let mut run = |mixer: &mut Mixer, from: u32| {
+            let mut peak = 0f32;
+            for f in from..from + 30 {
+                let mut pcm = [0i16; FRAME_SAMPLES];
+                for (i, s) in pcm.iter_mut().enumerate() {
+                    let t = (f as usize * FRAME_SAMPLES + i) as f32 / 48_000.0;
+                    *s = ((t * 330.0 * std::f32::consts::TAU).sin() * 9000.0) as i16;
+                }
+                let n = enc.encode(&pcm, &mut buf).unwrap().unwrap();
+                Mixer::push_to(&mut mixer.screens, a, f, &buf[..n]);
+                for _ in 0..FRAME_SAMPLES {
+                    peak = peak.max(mixer.next_sample().abs());
+                }
+            }
+            peak
+        };
+        let peak = run(&mut mixer, 0);
+        assert!(peak > 0.15, "peak {peak}");
+        assert!(mixer.peers.is_empty(), "screen audio isn't a speaker");
+        mixer.screen_volumes.insert(a, 0.0);
+        let muted = run(&mut mixer, 30);
+        assert!(muted < 0.01, "muted peak {muted}");
     }
 }
