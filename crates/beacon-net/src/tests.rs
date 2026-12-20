@@ -65,6 +65,7 @@ fn ticket_roundtrip() {
         peers: vec![EndpointAddr::from(
             beacon_core::SecretKey::generate().public(),
         )],
+        expiry: None,
     };
     let text = ticket.to_string();
     assert!(text.starts_with("beacon"));
@@ -103,6 +104,7 @@ fn tickets_work_across_versions() {
     let new = Ticket {
         server: Server::create(beacon_core::SecretKey::generate().public(), "squad"),
         peers: vec![peer],
+        expiry: None,
     };
     let text = new.to_string();
     let bytes = data_encoding::BASE32_NOPAD
@@ -300,6 +302,170 @@ async fn leaving_reaches_everyone_and_rejoining_wins() {
     c.shutdown().await.unwrap();
 }
 
+#[test]
+fn invites_expire_and_the_expiry_cant_be_changed() {
+    let key = beacon_core::SecretKey::generate();
+    let server = Server::create(key.public(), "squad");
+    let mut ticket = Ticket {
+        server: server.clone(),
+        peers: vec![],
+        expiry: Some(beacon_core::InviteExpiry::new(&key, server.id, 1)),
+    };
+    let parsed: Ticket = ticket.to_string().parse().unwrap();
+    assert!(parsed.expired());
+    // Invites from the version before expiry still read fine, and that
+    // version can read new ones.
+    #[derive(Serialize, Deserialize)]
+    struct V2 {
+        server: (ServerId, String),
+        peers: Vec<EndpointAddr>,
+        owner: Option<ServerOwner>,
+    }
+    let decode = |t: &Ticket| {
+        let text = t.to_string();
+        data_encoding::BASE32_NOPAD
+            .decode(text["beacon".len()..].to_ascii_uppercase().as_bytes())
+            .unwrap()
+    };
+    let v2: V2 = postcard::from_bytes(&decode(&ticket)).unwrap();
+    assert_eq!(v2.owner, server.owner);
+    let mut text = data_encoding::BASE32_NOPAD.encode(&postcard::to_stdvec(&v2).unwrap());
+    text.make_ascii_lowercase();
+    let old: Ticket = format!("beacon{text}").parse().unwrap();
+    assert!(old.expiry.is_none() && !old.expired());
+    // Pushing the expiry out breaks the signature.
+    ticket.expiry.as_mut().unwrap().expires_at_ms = u64::MAX;
+    assert!(ticket.to_string().parse::<Ticket>().is_err());
+}
+
+async fn wait_removed(rx: &mut broadcast::Receiver<Event>, server: ServerId) -> bool {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::Removed {
+                server: s, banned, ..
+            } = rx.recv().await.unwrap()
+                && s == server
+            {
+                return banned;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting to be removed")
+}
+
+fn standing(node: &Node, server: ServerId, who: PublicKey) -> Option<beacon_store::Standing> {
+    node.roster(server)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.member == who)
+        .map(|e| e.standing)
+}
+
+async fn wait_standing(
+    node: &Node,
+    server: ServerId,
+    who: PublicKey,
+    want: beacon_store::Standing,
+) {
+    tokio::time::timeout(WAIT, async {
+        while standing(node, server, who) != Some(want) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {want:?}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kicks_and_bans_hold_across_peers() {
+    use beacon_store::Standing;
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let server = a.create_server("squad").await.unwrap();
+    let ticket = a.ticket(server.id).unwrap().to_string();
+    let b = node(&dir, "bob").await;
+    let sam = node(&dir, "sam").await;
+    let mut b_rx = b.subscribe();
+    let mut sam_rx = sam.subscribe();
+    b.join(&ticket).await.unwrap();
+    sam.join(&ticket).await.unwrap();
+    wait_online(&mut b_rx, server.id).await;
+    wait_online(&mut sam_rx, server.id).await;
+    sam.send(server.id, "hi from sam").await.unwrap();
+    recv_body(&mut b_rx, server.id, "hi from sam").await;
+    wait_standing(&a, server.id, sam.id(), Standing::Joined).await;
+
+    // Only the creator moderates, and not themselves.
+    assert!(
+        b.moderate(server.id, sam.id(), ModKind::Kick)
+            .await
+            .is_err()
+    );
+    assert!(a.moderate(server.id, a.id(), ModKind::Ban).await.is_err());
+
+    // A kick removes Sam, who can come back with an invite.
+    a.moderate(server.id, sam.id(), ModKind::Kick)
+        .await
+        .unwrap();
+    assert!(!wait_removed(&mut sam_rx, server.id).await);
+    assert!(sam.servers().unwrap().is_empty());
+    wait_standing(&b, server.id, sam.id(), Standing::Kicked).await;
+    sam.join(&ticket).await.unwrap();
+    wait_standing(&a, server.id, sam.id(), Standing::Joined).await;
+    wait_standing(&b, server.id, sam.id(), Standing::Joined).await;
+
+    // A ban removes Sam and hides what Sam wrote.
+    a.moderate(server.id, sam.id(), ModKind::Ban).await.unwrap();
+    assert!(wait_removed(&mut sam_rx, server.id).await);
+    wait_standing(&b, server.id, sam.id(), Standing::Banned).await;
+    assert!(!bodies(&b, server.id).contains(&"hi from sam".to_string()));
+
+    // A fresh invite from Bob doesn't get Sam back in: Bob refuses Sam's
+    // sync and tells Sam why.
+    let from_bob = b.ticket(server.id).unwrap().to_string();
+    sam.join(&from_bob).await.unwrap();
+    assert!(wait_removed(&mut sam_rx, server.id).await);
+    assert!(sam.servers().unwrap().is_empty());
+
+    // Unbanned, Sam can come back.
+    a.moderate(server.id, sam.id(), ModKind::Unban)
+        .await
+        .unwrap();
+    wait_standing(&b, server.id, sam.id(), Standing::Left).await;
+    sam.join(&b.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_standing(&b, server.id, sam.id(), Standing::Joined).await;
+    assert!(bodies(&b, server.id).contains(&"hi from sam".to_string()));
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    sam.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expired_invites_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let server = a.create_server("squad").await.unwrap();
+    let b = node(&dir, "bob").await;
+    let expired = a
+        .ticket_expiring(server.id, Some(Duration::ZERO))
+        .unwrap()
+        .to_string();
+    let err = b.join(&expired).await.unwrap_err().to_string();
+    assert!(err.contains("expired"), "{err}");
+    assert!(b.servers().unwrap().is_empty());
+    let fresh = a
+        .ticket_expiring(server.id, Some(Duration::from_secs(3600)))
+        .unwrap()
+        .to_string();
+    b.join(&fresh).await.unwrap();
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn live_messages_and_catch_up() {
     let dir = tempfile::tempdir().unwrap();
@@ -358,11 +524,57 @@ async fn live_messages_and_catch_up() {
     b.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn identity_backup_restores_on_a_new_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mut a_rx = a.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut a_rx, server.id).await;
+    a.send(server.id, "before the reinstall").await.unwrap();
+    let backup = a.backup_identity("correct horse").unwrap();
+    let alice = a.id();
+    a.shutdown().await.unwrap();
+    drop(a);
+
+    // A fresh install: a new identity until the backup is restored.
+    let fresh = node(&dir, "alice-new-pc").await;
+    assert_ne!(fresh.id(), alice);
+    assert!(fresh.restore_identity(&backup, "wrong").is_err());
+    let restored = fresh.restore_identity(&backup, "correct horse").unwrap();
+    assert_eq!(restored.id(), alice);
+    fresh.shutdown().await.unwrap();
+    drop(fresh);
+
+    // After a restart it is Alice again, in her server, and her history
+    // comes back from Bob.
+    let a = Node::spawn(dir.path().join("alice-new-pc.db"), NetMode::LocalOnly)
+        .await
+        .unwrap();
+    assert_eq!(a.id(), alice);
+    assert_eq!(a.display_name().unwrap(), "alice");
+    assert_eq!(a.servers().unwrap(), vec![server.clone()]);
+    let mut a_rx = a.subscribe();
+    // Local-only mode has no address lookup: point Alice at Bob.
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    recv_body(&mut a_rx, server.id, "before the reinstall").await;
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
 /// Collects received media for call tests.
 #[derive(Default)]
 struct Collect {
     audio: Mutex<Vec<(PublicKey, u32, Vec<u8>)>>,
     video: Mutex<Vec<(PublicKey, VideoFrame)>>,
+    screen_audio: Mutex<Vec<(PublicKey, u32)>>,
     notify: tokio::sync::Notify,
 }
 
@@ -377,6 +589,9 @@ impl MediaSink for Collect {
     fn video(&self, from: PublicKey, frame: VideoFrame) {
         self.video.lock().unwrap().push((from, frame));
         self.notify.notify_waiters();
+    }
+    fn screen_audio(&self, from: PublicKey, seq: u32, _packet: &[u8]) {
+        self.screen_audio.lock().unwrap().push((from, seq));
     }
 }
 
@@ -499,6 +714,18 @@ async fn call_audio_video_and_presence() {
     assert_eq!(stamps, (2..10).collect::<Vec<_>>());
     assert_eq!(frames[0].1.data.len(), 30_000);
 
+    // Bob's link to Alice is measured: direct on localhost, with the video
+    // he just got counted.
+    let alice = a.id();
+    wait_call_event(&mut b_rx, "link quality", |e| {
+        matches!(e, CallEvent::PeerQuality { peer, quality }
+            if *peer == alice && !quality.relayed && quality.recv_kbps > 0 && quality.camera_fps > 0.0)
+    })
+    .await;
+    let (peer, quality) = b_call.quality().remove(0);
+    assert_eq!(peer, alice);
+    assert_eq!(quality.grade, Grade::Good);
+
     // Bob stops watching: Alice's encoder is told to pause.
     b_call.set_watch(a.id(), Track::Camera, false);
     wait_call_event(&mut a_rx, "camera paused", |e| {
@@ -511,6 +738,59 @@ async fn call_audio_video_and_presence() {
         )
     })
     .await;
+
+    // Screen audio goes only to people watching the screen. Before Alice
+    // shares, nothing is delivered.
+    a_call.send_screen_audio(1, b"game");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(b_sink.screen_audio.lock().unwrap().is_empty());
+    a_call.set_state(MediaState {
+        screen: Some(TrackInfo {
+            codec: "vp8".into(),
+            width: 1280,
+            height: 720,
+        }),
+        ..Default::default()
+    });
+    wait_call_event(
+        &mut a_rx,
+        "bitrate for the screen",
+        |e| matches!(e, CallEvent::Bitrate { track: Track::Screen, bps } if *bps > 0),
+    )
+    .await;
+    wait_until("screen audio a->b", || {
+        a_call.send_screen_audio(2, b"game");
+        !b_sink.screen_audio.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(b_sink.screen_audio.lock().unwrap()[0], (a.id(), 2));
+    assert!(
+        b_sink
+            .audio
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, _, d)| d != b"game")
+    );
+    b_call.set_watch(a.id(), Track::Screen, false);
+    wait_call_event(&mut a_rx, "screen paused", |e| {
+        matches!(
+            e,
+            CallEvent::Bitrate {
+                track: Track::Screen,
+                bps: 0
+            }
+        )
+    })
+    .await;
+    // Let anything already on the way land first.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = b_sink.screen_audio.lock().unwrap().len();
+    for seq in 3..10 {
+        a_call.send_screen_audio(seq, b"game");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(b_sink.screen_audio.lock().unwrap().len(), before);
 
     // Bob leaves: Alice sees him go.
     b.leave_call();
@@ -831,4 +1111,368 @@ async fn profile_photos_are_checked_and_reencoded() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
     c.shutdown().await.unwrap();
+}
+
+async fn wait_delivered(rx: &mut broadcast::Receiver<Event>, dm: ServerId) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::DmDelivered { dm: d } = rx.recv().await.unwrap()
+                && d == dm
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for delivery");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_messages_reach_only_the_two_and_wait_for_offline_friends() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mut a_rx = a.subscribe();
+    let mut b_rx = b.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut a_rx, server.id).await;
+    wait_until("bob to see alice in the server", || {
+        b.store(|s| s.shares_server(&a.id())).unwrap()
+    })
+    .await;
+
+    // Bob writes to Alice; it reaches her and is marked delivered.
+    let dm = b.open_dm(a.id()).unwrap();
+    assert_eq!(dm.id, beacon_core::dm_id(&a.id(), &b.id()));
+    assert!(!b.servers().unwrap().iter().any(|s| s.id == dm.id));
+    b.send(dm.id, "psst").await.unwrap();
+    let got = recv_body(&mut a_rx, dm.id, "psst").await;
+    assert_eq!(got.author, b.id());
+    wait_delivered(&mut b_rx, dm.id).await;
+    let theirs = a.dms().unwrap();
+    assert_eq!(theirs.len(), 1);
+    assert_eq!(theirs[0].peer, b.id());
+    assert_eq!(a.peer_name(&b.id()), "bob");
+
+    // Alice answers.
+    a.send(dm.id, "what").await.unwrap();
+    recv_body(&mut b_rx, dm.id, "what").await;
+    assert_eq!(bodies(&a, dm.id), ["psst", "what"]);
+    assert_eq!(bodies(&a, dm.id), bodies(&b, dm.id));
+
+    // A stranger, in no server with Alice, can't start a conversation...
+    let c = node(&dir, "carol").await;
+    assert!(c.open_dm(a.id()).is_err());
+    c.inner.lookup.add_endpoint_info(a.inner.endpoint.addr());
+    let (cd, _) = c.store(|s| s.open_dm(a.id())).unwrap();
+    c.send(cd.id, "hi, I'm totally bob").await.unwrap();
+    assert!(c.dm_sync(cd.id).await.is_err());
+    assert_eq!(a.dms().unwrap().len(), 1);
+    // ...nor read Alice and Bob's over the server sync protocol, though
+    // anyone can work out its id.
+    let _ = c.sync_with(dm.id, a.id()).await;
+    assert!(c.messages(dm.id, 10).is_err());
+    // ...nor slip it in as a server.
+    let fake = Ticket {
+        server: Server {
+            id: dm.id,
+            name: "gotcha".into(),
+            owner: None,
+        },
+        peers: vec![c.inner.endpoint.addr()],
+        expiry: None,
+    };
+    assert!(a.join(&fake.to_string()).await.is_err());
+    c.shutdown().await.unwrap();
+
+    // Alice goes offline. Bob's message waits, undelivered.
+    a.shutdown().await.unwrap();
+    drop(a);
+    b.send(dm.id, "you there?").await.unwrap();
+    let before = b.dm(dm.id).unwrap().unwrap().delivered_ms;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(b.dm(dm.id).unwrap().unwrap().delivered_ms, before);
+
+    // She comes back: once they see each other, it arrives.
+    let a = node(&dir, "alice").await;
+    let mut a_rx = a.subscribe();
+    let mut b_rx = b.subscribe();
+    a.join(&b.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    recv_body(&mut a_rx, dm.id, "you there?").await;
+    wait_delivered(&mut b_rx, dm.id).await;
+    assert_eq!(bodies(&a, dm.id), bodies(&b, dm.id));
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn friends_message_without_a_shared_server_once_both_add() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let c = node(&dir, "carol").await;
+    let mut a_rx = a.subscribe();
+    let mut c_rx = c.subscribe();
+    let a_code = a.friend_code().unwrap().to_string();
+    let c_code = c.friend_code().unwrap().to_string();
+    assert!(a.add_friend_code(&a_code).is_err());
+    assert!("beaconnope".parse::<FriendCode>().is_err());
+
+    // Carol adds Alice, but Alice hasn't added Carol: refused.
+    assert_eq!(c.add_friend_code(&a_code).unwrap(), a.id());
+    assert_eq!(c.peer_name(&a.id()), "alice");
+    let dm = c.open_dm(a.id()).unwrap();
+    c.send(dm.id, "hi?").await.unwrap();
+    assert!(c.dm_sync(dm.id).await.is_err());
+    assert!(a.dms().unwrap().is_empty());
+
+    // Alice adds Carol back: now they talk, both ways.
+    a.add_friend_code(&c_code).unwrap();
+    assert!(a.is_friend(&c.id()));
+    c.dm_sync(dm.id).await.unwrap();
+    recv_body(&mut a_rx, dm.id, "hi?").await;
+    a.send(dm.id, "hey carol").await.unwrap();
+    recv_body(&mut c_rx, dm.id, "hey carol").await;
+
+    // Alice unfriends Carol: their conversation stays, but a stranger's
+    // new one would not be accepted.
+    a.remove_friend(&c.id()).unwrap();
+    assert!(a.friends().unwrap().is_empty());
+    c.send(dm.id, "still here").await.unwrap();
+    recv_body(&mut a_rx, dm.id, "still here").await;
+
+    a.shutdown().await.unwrap();
+    c.shutdown().await.unwrap();
+}
+
+async fn wait_changed(
+    rx: &mut broadcast::Receiver<Event>,
+    what: &str,
+    mut f: impl FnMut(&FeedMessage) -> bool,
+) -> FeedMessage {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::MessageChanged(m) = rx.recv().await.unwrap()
+                && f(&m)
+            {
+                return m;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+async fn wait_mention(rx: &mut broadcast::Receiver<Event>, body: &str) -> MentionReason {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::Mention { message, reason } = rx.recv().await.unwrap()
+                && message.body == body
+            {
+                return reason;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for a mention in {body:?}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replies_mentions_edits_reactions_and_pins() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mut a_rx = a.subscribe();
+    let mut b_rx = b.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut a_rx, server.id).await;
+
+    let q = a.send(server.id, "who's on tonight?").await.unwrap();
+    recv_body(&mut b_rx, server.id, "who's on tonight?").await;
+
+    // Bob replies to Alice, mentioning her: she hears it as a mention.
+    let r = b
+        .send_message(
+            server.id,
+            "@alice me",
+            vec![],
+            &[],
+            Some(q.id),
+            vec![a.id()],
+        )
+        .await
+        .unwrap();
+    recv_body(&mut a_rx, server.id, "@alice me").await;
+    assert_eq!(
+        wait_mention(&mut a_rx, "@alice me").await,
+        MentionReason::Direct
+    );
+    let got = a.message(server.id, r.id).unwrap().unwrap();
+    assert_eq!(got.state.reply_to, Some(q.id));
+    assert_eq!(got.state.mentions, vec![a.id()]);
+    // A plain reply counts too, and so does @everyone.
+    b.send_message(server.id, "same", vec![], &[], Some(q.id), vec![])
+        .await
+        .unwrap();
+    assert_eq!(wait_mention(&mut a_rx, "same").await, MentionReason::Reply);
+    b.send(server.id, "@everyone gg").await.unwrap();
+    assert_eq!(
+        wait_mention(&mut a_rx, "@everyone gg").await,
+        MentionReason::Everyone
+    );
+    // Nobody is told about their own messages.
+    assert_eq!(
+        b.mentions_me(&b.message(server.id, r.id).unwrap().unwrap()),
+        None
+    );
+
+    // Bob edits; Alice can't.
+    b.edit_message(server.id, r.id, "me, in 10", vec![])
+        .await
+        .unwrap();
+    let m = wait_changed(&mut a_rx, "the edit", |m| m.state.body == "me, in 10").await;
+    assert!(m.state.edited_at_ms.is_some());
+    assert!(
+        a.edit_message(server.id, r.id, "nope", vec![])
+            .await
+            .is_err()
+    );
+
+    // Alice reacts and pins; Bob sees both.
+    a.react(server.id, r.id, "🔥", true).await.unwrap();
+    a.set_pinned(server.id, q.id, true).await.unwrap();
+    wait_changed(&mut b_rx, "the reaction", |m| m.state.reactions.len() == 1).await;
+    wait_changed(&mut b_rx, "the pin", |m| m.state.pinned.is_some()).await;
+    assert_eq!(b.pinned(server.id).unwrap()[0].message.id, q.id);
+
+    // Apart, both change things; after a sync they agree.
+    b.shutdown().await.unwrap();
+    drop(b);
+    a.react(server.id, r.id, "🔥", false).await.unwrap();
+    a.react(server.id, r.id, "😂", true).await.unwrap();
+    let b = node(&dir, "bob").await;
+    let mut b_rx = b.subscribe();
+    b.edit_message(server.id, r.id, "on in 5", vec![])
+        .await
+        .unwrap();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_changed(&mut b_rx, "the offline reactions", |m| {
+        m.state
+            .reactions
+            .iter()
+            .map(|r| r.emoji.as_str())
+            .collect::<Vec<_>>()
+            == ["😂"]
+    })
+    .await;
+    wait_until("alice gets the offline edit", || {
+        a.message(server.id, r.id).unwrap().unwrap().state.body == "on in 5"
+    })
+    .await;
+    assert_eq!(
+        a.message(server.id, r.id).unwrap(),
+        b.message(server.id, r.id).unwrap()
+    );
+    // Search sees the current text.
+    assert_eq!(a.search(Some(server.id), "in 5").unwrap().len(), 1);
+    assert!(a.search(None, "in 10").unwrap().is_empty());
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+async fn wait_status(
+    rx: &mut broadcast::Receiver<Event>,
+    server: ServerId,
+    who: PublicKey,
+    want: Option<&PeerStatus>,
+) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::Status {
+                server: s,
+                peer,
+                status,
+            } = rx.recv().await.unwrap()
+                && s == server
+                && peer == who
+                && status.as_ref() == want
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for status {want:?}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn online_status_and_games_reach_friends() {
+    use beacon_core::{Availability, Game, Status};
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let server = a.create_server("squad").await.unwrap();
+    let b = node(&dir, "bob").await;
+    let mut b_rx = b.subscribe();
+    a.set_status(Some(Availability::Online), None).await;
+    b.set_status(Some(Availability::Online), None).await;
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    // Alice's status reaches Bob when they become neighbors.
+    let online = PeerStatus {
+        availability: Availability::Online,
+        game: None,
+    };
+    wait_status(&mut b_rx, server.id, a.id(), Some(&online)).await;
+
+    // Starting a game is sent right away, with a display-safe name.
+    let game = Game {
+        name: "Deep\u{202E}Rock  Galactic".into(),
+        since_ms: 7,
+    };
+    a.set_status(Some(Availability::Online), Some(game)).await;
+    let playing = PeerStatus {
+        availability: Availability::Online,
+        game: Some(Game {
+            name: "DeepRock Galactic".into(),
+            since_ms: 7,
+        }),
+    };
+    wait_status(&mut b_rx, server.id, a.id(), Some(&playing)).await;
+    assert_eq!(b.statuses(server.id), vec![(a.id(), playing.clone())]);
+
+    // Going invisible shows as offline at once.
+    a.set_status(None, None).await;
+    wait_status(&mut b_rx, server.id, a.id(), None).await;
+    assert!(b.statuses(server.id).is_empty());
+
+    // Someone else's status, a status for another server, and an old one
+    // are all refused.
+    let key = beacon_core::SecretKey::generate();
+    let now = beacon_core::now_ms();
+    let other = Status::new(&key, ServerId::random(), Availability::Online, None, now).unwrap();
+    b.on_status(server.id, &other.to_bytes());
+    let old = Status::new(&key, server.id, Availability::Online, None, now - 3_600_000).unwrap();
+    b.on_status(server.id, &old.to_bytes());
+    let mut forged = Status::new(&key, server.id, Availability::Online, None, now)
+        .unwrap()
+        .to_bytes();
+    let last = forged.len() - 1;
+    forged[last] ^= 1;
+    b.on_status(server.id, &forged);
+    assert!(b.statuses(server.id).is_empty());
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
 }

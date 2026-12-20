@@ -170,9 +170,24 @@ button:disabled { cursor: default; }
   margin: 0 -16px -12px; padding: 12px 12px 12px 16px;
   border-top: 1px solid var(--line); background: var(--bg-deep);
 }
-.me-text { flex: 1; min-width: 0; }
+.me-card { position: relative; }
+.me-status-btn {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; text-align: left;
+  margin: -4px; padding: 4px; border-radius: var(--r-md);
+}
+.me-status-btn:hover { background: var(--bg-2); }
+.me-status-btn .presence { border-color: var(--bg-deep); }
+.me-status-btn:hover .presence { border-color: var(--bg-2); }
+.me-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .me-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.me-status { font-size: 12px; color: var(--text-2); }
+.me-status { font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.me-card .status-menu { left: 8px; right: 8px; bottom: calc(100% + 6px); top: auto; min-width: 0; }
+.status-menu button { align-items: flex-start; }
+.status-menu .presence { position: relative; right: auto; bottom: auto; flex-shrink: 0; margin-top: 3px; border-color: var(--bg-2); }
+.status-menu .presence.dnd::after, .status-menu .presence.invisible { background-color: var(--bg-2); }
+.status-menu span:last-child { display: flex; flex-direction: column; gap: 1px; }
+.status-menu small { font-size: 11.5px; color: var(--text-3); font-weight: 400; }
+.status-menu [aria-checked="true"] { background: var(--bg-3); }
 
 /* ---- avatars ---- */
 
@@ -197,7 +212,28 @@ button:disabled { cursor: default; }
   border-radius: 50%; border: 2.5px solid var(--bg-0); background: var(--text-3);
 }
 .presence.online { background: var(--green); }
-.presence.away { background: var(--amber); }
+.presence.away, .presence.idle { background: var(--amber); }
+/* Do not disturb: a red dot with a bar. Invisible / offline: a hollow ring. */
+.presence.dnd { background: var(--red); }
+.presence.dnd::after {
+  content: ""; position: absolute; left: 1.5px; right: 1.5px; top: 50%; height: 2px;
+  transform: translateY(-50%); border-radius: 1px; background: var(--bg-0);
+}
+.presence.invisible, .presence.offline { background: var(--bg-0); box-shadow: inset 0 0 0 2.5px var(--text-3); }
+.member.offline { opacity: 0.55; }
+.member.offline:hover { opacity: 0.85; }
+.member-sub.playing { color: var(--green); }
+
+/* Unread mentions: a red pill on the server and its text chat. */
+.mention-badge {
+  flex-shrink: 0; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+  display: inline-grid; place-items: center;
+  font-size: 11px; font-weight: 700; line-height: 1; color: #fff; background: var(--red);
+}
+.message.mention {
+  background: color-mix(in srgb, var(--amber) 9%, transparent);
+  box-shadow: inset 2px 0 0 var(--amber);
+}
 
 /* ---- topbar ---- */
 
@@ -235,6 +271,10 @@ button:disabled { cursor: default; }
 .ss-members { list-style: none; margin: 0; padding: 0; max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
 .ss-members .member { padding: 5px 6px; }
 .ss-members .member.left { opacity: 0.55; }
+.ss-members .member-actions { margin-left: auto; display: flex; gap: 6px; flex: none; position: static; transform: none; }
+.ss-members .member-text { flex: 1; }
+.ss-hint { margin: 2px 0 4px; }
+.invite-expiry { margin: 10px 0; }
 .ss-badge { font-size: 11px; font-weight: 600; color: var(--accent); margin-left: 6px; }
 .ss-action { display: flex; align-items: center; gap: 16px; padding: 10px 12px; border: 1px solid var(--bg-3); border-radius: var(--r-md); }
 .ss-action p { margin: 2px 0 0; }
@@ -616,7 +656,8 @@ dialog.lightbox::backdrop { background: transparent; backdrop-filter: none; }
 .member .presence { border-color: var(--bg-0); }
 .member-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .member.me .member-name { color: var(--accent); }
-.member-sub { font-size: 12px; color: var(--text-3); }
+.member-sub { font-size: 12px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.member-text { min-width: 0; }
 .members-note { font-size: 11.5px; color: var(--text-3); padding: 0 8px; }
 
 /* ---- toast ---- */
@@ -778,3 +819,227 @@ dialog input:focus-visible, dialog textarea:focus-visible, .composer input:focus
   border-radius: 6px;
   background: rgba(127, 127, 127, 0.12);
 }
+
+/* ---- direct messages ---- */
+.dm-label { padding-top: 14px; }
+.dm-hint { font-size: 12.5px; color: var(--text-3); padding: 2px 8px; margin: 0; }
+.server.dm .avatar { border-radius: 50%; }
+.server.dm.active { background: var(--bg-3); color: var(--text); font-weight: 600; }
+.app.in-dm #invite, .app.in-dm #server-options, .app.in-dm #toggle-members,
+.app.in-dm .title-btn .icon { display: none; }
+.app.in-dm { grid-template-columns: var(--sidebar-w) minmax(0, 1fr) 0; }
+.app.in-dm .members { display: none; }
+.app.in-dm .topbar-actions { display: flex; }
+/* Ours that the other person doesn't have yet. */
+.message.pending .content { opacity: 0.55; }
+.dm-note {
+  margin: 0 20px 6px; padding: 6px 12px; border-radius: var(--r-md);
+  font-size: 12.5px; color: var(--text-2); background: var(--bg-2);
+}
+/* "Message" on a member, shown on hover or focus. */
+.member { position: relative; }
+.member .member-text { flex: 1; }
+.member-actions { display: flex; gap: 2px; position: absolute; right: 6px; top: 50%; transform: translateY(-50%); background: var(--bg-2); border-radius: var(--r-md); }
+.ss-members .member-actions { background: var(--bg-2); }
+.dm-btn { opacity: 0; width: 30px; height: 30px; }
+.dm-btn .icon { width: 17px; height: 17px; }
+.dm-btn.on { color: var(--accent); }
+.member:hover .dm-btn, .dm-btn:focus-visible { opacity: 1; }
+.member:not(:hover) .member-actions:not(:focus-within) { background: transparent; }
+.dm-label { display: flex; align-items: center; justify-content: space-between; }
+.icon-btn.xs { width: 24px; height: 24px; margin: -4px -2px -4px 0; }
+.icon-btn.xs .icon { width: 15px; height: 15px; }
+.server.dm.quiet { color: var(--text-3); }
+/* Voice settings: input mode and push-to-talk key */
+.seg { display: inline-flex; gap: 4px; padding: 3px; margin-top: 6px; border-radius: 10px; background: var(--bg-3); }
+.seg label { display: flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 8px; font-size: 13px; cursor: pointer; }
+.seg input { position: absolute; opacity: 0; pointer-events: none; }
+.seg label:has(input:checked) { background: var(--bg-1); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3); }
+.seg label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ptt-key-row { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
+#ptt-key { min-width: 120px; font-family: var(--mono, ui-monospace, monospace); }
+#ptt-key.listening { border-color: var(--accent); color: var(--accent); }
+input[type="range"]#ptt-delay { width: 100%; accent-color: var(--accent); padding: 0; height: auto; }
+.channel-person .avatar { transition: box-shadow 120ms; }
+.channel-person.speaking { color: var(--text); }
+.channel-person.speaking .avatar { box-shadow: 0 0 0 2px var(--green); }
+#overlay-options { display: flex; flex-direction: column; gap: 10px; }
+/* ---- replies, mentions, edits, reactions, pins ---- */
+
+.message.mentioned {
+  background: color-mix(in srgb, var(--amber) 8%, transparent);
+  box-shadow: inset 2px 0 0 var(--amber);
+}
+.message.mentioned:hover { background: color-mix(in srgb, var(--amber) 11%, transparent); }
+.message.flash { animation: flash 2s ease-out; }
+@keyframes flash { 0%, 30% { background: var(--accent-soft); } 100% { background: transparent; } }
+
+/* The quote above a reply sits over the name, with a line curving down
+   into the avatar like a thread. */
+.message.is-reply .avatar:not(.xs) { margin-top: 26px; }
+.reply-quote {
+  position: relative; display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%;
+  margin: 0 0 2px; padding: 0; text-align: left; font-size: 13px; color: var(--text-2);
+}
+.reply-quote::before {
+  content: ""; position: absolute; left: -36px; top: 50%; width: 30px; height: 16px;
+  border: 2px solid var(--bg-4); border-right: 0; border-bottom: 0; border-top-left-radius: 6px;
+}
+.reply-quote > .icon { display: none; }
+.reply-quote:not(:disabled):hover .reply-text { color: var(--text); }
+.reply-author { font-weight: 600; color: var(--text); flex: none; }
+.reply-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.reply-text.muted { font-style: italic; color: var(--text-3); }
+
+.mention {
+  padding: 0 3px; border-radius: 4px; font-weight: 550;
+  background: var(--accent-soft); color: var(--accent-hi);
+}
+.mention.me { background: color-mix(in srgb, var(--amber) 22%, transparent); color: var(--amber); }
+.edited { font-size: 11px; color: var(--text-3); white-space: nowrap; }
+.pin-note { display: flex; align-items: center; gap: 5px; margin-top: 4px; font-size: 11.5px; color: var(--text-3); }
+.pin-note .icon { width: 12px; height: 12px; color: var(--accent); }
+
+.reactions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.reaction {
+  display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px;
+  border-radius: 8px; background: var(--bg-2); border: 1px solid var(--bg-3);
+  font-size: 13px; color: var(--text-2); transition: background 0.12s, border-color 0.12s;
+}
+.reaction:hover { border-color: var(--bg-4); background: var(--bg-3); }
+.reaction.mine { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 55%, transparent); color: var(--accent-hi); }
+.reaction-emoji { font-size: 15px; line-height: 1; }
+.reaction-count { font-weight: 600; font-variant-numeric: tabular-nums; }
+.reaction.add { padding: 0 6px; opacity: 0; }
+.reaction.add .icon { width: 16px; height: 16px; }
+.message:hover .reaction.add, .reaction.add:focus-visible { opacity: 1; }
+
+.msg-tools {
+  position: absolute; right: 12px; top: -16px; z-index: 3; display: flex; gap: 1px; padding: 2px;
+  background: var(--bg-2); border: 1px solid var(--bg-3); border-radius: var(--r-md); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+}
+.msg-tools .tool { display: grid; place-items: center; width: 30px; height: 28px; border-radius: var(--r-sm); color: var(--text-2); }
+.msg-tools .tool:hover { background: var(--bg-3); color: var(--text); }
+.msg-tools .tool.on { color: var(--accent); }
+.msg-tools .tool .icon { width: 17px; height: 17px; }
+.tool-emoji { font-size: 16px; line-height: 1; }
+.message:first-child .msg-tools { top: 2px; }
+
+.edit-box { display: flex; flex-direction: column; gap: 4px; margin: 2px 0; }
+.edit-box textarea {
+  width: 100%; resize: vertical; min-height: 40px; padding: 8px 10px; border-radius: var(--r-md);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent); background: var(--bg-2);
+  color: var(--text); font: inherit; font-size: 15px; line-height: 1.45; outline: 0;
+}
+.edit-hint { font-size: 11.5px; color: var(--text-3); }
+
+.emoji-picker {
+  position: fixed; z-index: 30; width: 296px; max-height: 300px; overflow-y: auto; padding: 8px;
+  background: var(--bg-2); border: 1px solid var(--bg-3); border-radius: var(--r-md); box-shadow: var(--shadow);
+}
+.emoji-label { font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-3); margin: 4px 4px 6px; }
+.emoji-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 2px; margin-bottom: 6px; }
+.emoji { height: 32px; border-radius: var(--r-sm); font-size: 19px; line-height: 1; }
+.emoji:hover, .emoji:focus-visible { background: var(--bg-3); outline: 0; }
+.emoji.mine { background: var(--accent-soft); }
+
+/* Composer: the reply being written, and the @ list. */
+.reply-bar {
+  display: flex; align-items: center; gap: 8px; margin: 8px 16px -14px; padding: 6px 6px 20px 14px;
+  background: var(--bg-3); border-radius: var(--r-lg) var(--r-lg) 0 0; font-size: 13px; color: var(--text-2);
+}
+.reply-bar span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.reply-bar strong { color: var(--text); }
+.icon-btn.sm { width: 26px; height: 26px; }
+.reply-bar:not([hidden]) ~ .composer { position: relative; }
+.reply-bar:not([hidden]) + .mention-list + .composer-tray { margin-top: 0; }
+
+.mention-list {
+  position: absolute; left: 16px; right: 16px; bottom: 68px; z-index: 5; list-style: none; margin: 0; padding: 6px;
+  background: var(--bg-2); border: 1px solid var(--bg-3); border-radius: var(--r-md); box-shadow: var(--shadow);
+}
+.mention-option { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: var(--r-sm); cursor: pointer; }
+.mention-option.active { background: var(--bg-3); }
+.mention-name { font-weight: 600; }
+.mention-note { margin-left: auto; font-size: 12px; color: var(--text-3); }
+.mention-at { width: 20px; text-align: center; font-weight: 700; color: var(--accent); }
+
+/* ---- side panel: search and pins ---- */
+
+.side-panel {
+  grid-area: members; display: flex; flex-direction: column; gap: 10px; min-height: 0; min-width: 0;
+  padding: 14px 12px; background: var(--bg-0); border-left: 1px solid var(--line);
+}
+.side-panel[hidden] { display: none; }
+.app.panel-open { grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--panel-w, 340px); }
+.app.panel-open .members { display: none; }
+.app.view-call .side-panel { display: none; }
+.side-head { display: flex; align-items: center; justify-content: space-between; padding-left: 4px; }
+.side-head h3 { font-size: 15px; }
+.search-form {
+  display: flex; align-items: center; gap: 8px; padding: 0 10px; height: 38px;
+  background: var(--bg-2); border: 1px solid var(--bg-3); border-radius: var(--r-md); color: var(--text-3);
+}
+.search-form:focus-within { border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.search-form input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; color: var(--text); font: inherit; }
+.search-scope { display: flex; gap: 4px; padding: 3px; background: var(--bg-2); border-radius: var(--r-md); }
+.search-scope button { flex: 1; height: 28px; border-radius: var(--r-sm); font-size: 12.5px; color: var(--text-2); }
+.search-scope button[aria-checked="true"] { background: var(--bg-4); color: var(--text); }
+.side-help { font-size: 12px; color: var(--text-3); padding: 0 4px; line-height: 1.6; }
+.side-help code { font-size: 11.5px; padding: 1px 4px; border-radius: 4px; background: var(--bg-2); color: var(--text-2); }
+.side-results { list-style: none; margin: 0; padding: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+.side-empty, .side-count { font-size: 12.5px; color: var(--text-3); padding: 4px; }
+.result {
+  position: relative; padding: 8px 10px; border-radius: var(--r-md); background: var(--bg-2);
+  border: 1px solid transparent; cursor: pointer;
+}
+.result:hover, .result:focus-visible { border-color: var(--bg-4); outline: 0; }
+.result-head { display: flex; align-items: center; gap: 7px; font-size: 12.5px; min-width: 0; }
+.result-head time { color: var(--text-3); font-size: 11.5px; white-space: nowrap; }
+.result-server { margin-left: auto; font-size: 11px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.result-body {
+  margin-top: 4px; font-size: 13.5px; color: var(--body-text); white-space: pre-wrap; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden;
+}
+.result-body mark { background: color-mix(in srgb, var(--accent) 30%, transparent); color: var(--text); border-radius: 3px; }
+.result-unpin { position: absolute; top: 4px; right: 4px; opacity: 0; }
+.result:hover .result-unpin { opacity: 1; }
+@media (max-width: 1080px) {
+  .app.panel-open { grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--panel-w, 300px); }
+}
+/* Connection badge on a friend's tile: signal bars colored by link
+   quality, and whether the link is direct or through a relay. */
+.tile-label .link-q {
+  display: inline-flex; align-items: center; gap: 5px; margin-left: 2px; padding: 0;
+  background: none; border: 0; font: inherit; font-weight: 500; font-size: 11.5px;
+  color: var(--text-2); cursor: pointer;
+}
+.tile-label .link-q:hover { color: var(--text); }
+.tile-label .link-q.relayed { color: var(--amber); }
+.link-q .bars { display: inline-flex; align-items: flex-end; gap: 1.5px; height: 11px; }
+.link-q .bars i { display: block; width: 3px; border-radius: 1px; background: currentColor; opacity: 0.3; }
+.link-q .bars i:nth-child(1) { height: 4px; }
+.link-q .bars i:nth-child(2) { height: 7px; }
+.link-q .bars i:nth-child(3) { height: 11px; }
+.link-q.good .bars i { background: var(--green); opacity: 1; }
+.link-q.fair .bars i:nth-child(-n+2) { background: var(--amber); opacity: 1; }
+.link-q.poor .bars i:nth-child(1) { background: var(--red); opacity: 1; }
+.tile-strip .tile-label .link-q { font-size: 0; gap: 0; }
+/* Call stats overlay, shown on every friend's tile when turned on. */
+.tile-stats {
+  position: absolute; left: 10px; top: 10px; max-width: calc(100% - 20px);
+  padding: 6px 9px; border-radius: var(--r-sm); background: rgba(0, 0, 0, 0.66); backdrop-filter: blur(6px);
+  font-size: 11.5px; line-height: 1.45; color: #e8e8ea; font-variant-numeric: tabular-nums; pointer-events: none;
+}
+.tile-strip .tile-stats { display: none; }
+
+/* Settings > Identity */
+.id-note { margin: 0; }
+.backup-done {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 12px; border-radius: var(--r-md); font-size: 12.5px;
+  background: color-mix(in srgb, var(--green) 12%, var(--bg-1)); border: 1px solid color-mix(in srgb, var(--green) 40%, var(--bg-1));
+}
+.backup-done b { font-weight: 600; word-break: break-all; }
+.restore-file { align-self: center; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.warn { color: var(--amber); margin: 4px 0 0; }

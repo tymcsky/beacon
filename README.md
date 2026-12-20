@@ -14,7 +14,7 @@ of friends: group video chat and screensharing first, text second.
 | Layer | Crates | Why |
 |---|---|---|
 | P2P networking | `iroh`, `iroh-gossip` | QUIC connections, hole-punching and pub/sub rooms out of the box |
-| Voice | `cpal`, Opus (`unsafe-libopus`), `nnnoiseless` | Native audio I/O, low-latency voice codec, RNNoise noise suppression; our own jitter buffer and mixer |
+| Voice | `cpal`, Opus (`unsafe-libopus`), `nnnoiseless`, `sonora` | Native audio I/O, low-latency voice codec, RNNoise noise suppression, WebRTC AEC3 echo cancellation; our own jitter buffer and mixer |
 | Video and screenshare | WebCodecs in the webview, iroh QUIC | Hardware H.264 encode/decode where available; frames ride the same iroh connections as everything else |
 | Photos, GIFs, videos | `iroh-blobs` | BLAKE3-verified blob transfer between peers; every peer that has a file can serve it |
 | Storage and sync | `loro`, `rusqlite` | CRDTs merge offline edits without conflicts; SQLite for local persistence |
@@ -78,6 +78,21 @@ audio packets and video frames sent, received and lost, and keyframe
 requests, plus which video encoder was picked and when the first frame from
 each friend was shown. Set `RUST_LOG=beacon=debug` for more.
 
+A pair of iroh warnings, `Ignoring connection: accepting failed:
+authentication failed`, can show up now and then. They are harmless: QUIC
+couldn't decrypt one stray connection-opening packet, typically a late copy
+(often one that came the slow way, through a relay) of a handshake for a
+short connection that had already finished, so the packet is dropped. No
+connection is lost.
+
+### Identity backup
+
+Your identity is the key in `beacon.db`. Settings > Identity saves it, with
+your name and server list, to an (optionally password-encrypted) text file
+in Downloads; restoring one on a new install makes that PC you again and
+rejoins your servers, whose history then syncs back from friends. Run one
+identity on one PC at a time.
+
 ## Text chat
 
 Each server's text feed is an iroh-gossip topic whose id is the server id.
@@ -131,6 +146,39 @@ BEACON_DB=/tmp/bob.db   cargo run         # in another
 
 Set `BEACON_LOCAL_ONLY=1` to skip relays and address lookup (LAN only).
 
+## Direct messages
+
+Anyone in a server with you can message you one to one, from the speech
+bubble on their entry in the members list. Conversations show under
+"Direct messages" in the sidebar, with photos, GIFs, videos and link
+previews just like a server's feed.
+
+- **Private by construction.** A conversation never goes through gossip or
+  any third peer. Its history is a loro feed held only by the two of you
+  and synced over a direct iroh QUIC connection (`beacon/dm/0` ALPN), which
+  is end-to-end encrypted and authenticates both ends. Each message is
+  signed for that conversation only, and a feed accepts messages from its
+  two people and nobody else.
+- **Who can start one.** Only a friend you added, someone who posted in a
+  server with you or whose newest join record says they are in one, or
+  someone you already talk to. Anyone else is refused before anything is read. Conversation ids can
+  be worked out from the two keys, so they are refused on the server sync
+  protocol and can't be joined as a server.
+- **Offline friends.** One sync sends both sides what they lack and
+  acknowledges it. A message to someone offline waits (dimmed, with a note
+  above the composer) and goes out the moment you see each other online in
+  any shared server, when either app starts, or on a retry every two
+  minutes while something is undelivered.
+- **Friends** can message each other without sharing a server. Each adds
+  the other, from a friend code (`beaconfriend…`: their key, name and
+  address, shared like an invite) via the + next to "Direct messages", or
+  from a server's member list. A conversation is only accepted from
+  someone you added or share a server with, so a leaked code gets a
+  stranger nowhere. Removing a friend stops new conversations, not one you
+  already have.
+- **Deleting** a conversation removes it from your device only; it comes
+  back, with its history, if they write again.
+
 ## Voice and video calls
 
 Each server has one call. Joining it is announced on the server's gossip
@@ -143,7 +191,10 @@ Built for low latency and low bandwidth:
 
 - **Voice is native.** cpal captures the mic (resampled to 48 kHz with a
   32-tap windowed sinc when the card runs at another rate), an 80 Hz
-  high-pass removes rumble, RNNoise removes background noise and detects
+  high-pass removes rumble, echo cancellation (WebRTC's AEC3 via the
+  pure-Rust `sonora` port, fed everything we play) takes the call's own
+  sound back out for people on speakers and backs off on headphones,
+  RNNoise removes background noise and detects
   speech, and a slow automatic gain brings every voice to the same level
   (learning only from speech, with a soft limiter for shouts). Between words
   the gate fades out and then sends nothing at all, so a silent caller costs
@@ -178,6 +229,14 @@ Built for low latency and low bandwidth:
   per watcher, so the dialog shows the upload cost, and the per-peer
   estimator still lowers each copy when a link can't keep up. Manual limits
   go up to 12 Mbps; Rust clamps any encoder target to 20 Mbps.
+- **Screenshares can carry the computer's sound** (Windows 10 2004 and
+  later). "Share computer audio" in the share dialog captures everything the
+  PC plays except Beacon itself, using WASAPI process loopback in exclude
+  mode, so watchers hear the game but never the call echoed back. It goes
+  out as 20 ms mono fullband Opus tuned for music at 80 kbps, as its own
+  datagram type, only to people watching the screen and only while
+  something is playing. Watchers get a separate volume and mute for it on
+  the screen tile. Older versions ignore the new datagram type.
 - **One QUIC stream per video frame.** A frame not acknowledged within its
   deadline (300 ms, keyframes 800 ms) is reset instead of queueing behind
   newer ones; frames that depended on it are cancelled and the next frame to
@@ -200,6 +259,35 @@ Settings (the gear) picks the microphone, speakers and camera; changes apply
 immediately, even mid-call, and fall back to the system default if a device
 is unplugged. Each person's tile has a volume slider (0-200%) and a "mute for
 you" button that only changes what you hear, remembered per person.
+
+### Push to talk and key clicks
+
+Settings has an input mode: voice activity (the default) or push to talk.
+Push to talk takes any key or mouse button (middle and side buttons too), set
+by pressing it. On Windows the key is read with `GetAsyncKeyState` from a
+background thread, so it works while a game has focus, without a keyboard hook
+that anti-cheat could object to. A release delay (0-1000 ms, default 200 ms)
+keeps word endings from being clipped.
+
+"Suppress keyboard clicks" (on by default) watches for key presses anywhere on
+the system. In voice activity mode, a key press within 150 ms of a frame that
+RNNoise doesn't rate as clear speech stops that frame from opening the gate
+and ducks it, so typing and game inputs stay off the call while speech over
+the top still goes through. Push to talk sends whatever is said while the key
+is held.
+
+### Speaking indicators and the in-game overlay
+
+Whoever is talking gets a green ring on their call tile and on their avatar
+in the sidebar's list of who's in the call.
+
+Settings can turn on an **in-game overlay**: a small transparent window,
+always on top and click-through, listing who's in the call, who's talking
+and who's muted, in a corner of your choice (or only who's talking). It
+draws over games in borderless or windowed mode, which most games default
+to now. It can't draw over exclusive fullscreen: that would mean injecting
+code into the game's renderer, as Discord's overlay does, which anti-cheat
+can flag, so Beacon doesn't.
 
 ### Relays
 

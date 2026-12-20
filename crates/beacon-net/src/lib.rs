@@ -14,6 +14,8 @@
 //! learn of it too.
 //!
 //! Each server also has one voice/video call; see the [`call`] module.
+//! People who share a server can also message each other directly; see the
+//! [`dm`] module.
 //! Photos, GIFs and videos travel peer to peer as blobs, never through
 //! gossip; see the [`media`] module.
 
@@ -28,8 +30,8 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use beacon_core::{
-    Attachment, ChatMessage, LegacyServerDeletion, Membership, PublicKey, Server, ServerDeletion,
-    ServerId, ServerOwner,
+    Attachment, ChatMessage, InviteExpiry, LegacyServerDeletion, Membership, ModAction, ModKind,
+    PublicKey, Server, ServerDeletion, ServerId, ServerOwner,
 };
 use beacon_store::Store;
 use bytes::Bytes;
@@ -47,12 +49,22 @@ use tracing::{debug, warn};
 
 pub mod avatar;
 pub mod call;
+pub mod chat;
+pub mod dm;
+pub mod friends;
 pub mod media;
 mod preview;
+pub use beacon_store::{Dm, FeedMessage, Friend, MessageState, Reaction, RosterEntry, Standing};
+pub mod status;
 pub use call::{
-    CALL_ALPN, Call, CallEvent, CallPeer, MediaSink, MediaState, Track, TrackInfo, VideoFrame,
+    CALL_ALPN, Call, CallEvent, CallPeer, Grade, LinkQuality, MediaSink, MediaState, Track,
+    TrackInfo, VideoFrame,
 };
+pub use chat::{MAX_SEARCH_RESULTS, MentionReason};
+pub use dm::DM_ALPN;
+pub use friends::FriendCode;
 pub use media::{MEDIA_ALPN, MediaProgress};
+pub use status::PeerStatus;
 
 /// ALPN of the history sync protocol.
 pub const SYNC_ALPN: &[u8] = b"beacon/chat-sync/0";
@@ -83,8 +95,23 @@ pub const DEFAULT_HISTORY: usize = 500;
 /// Something the UI should know about.
 #[derive(Debug, Clone)]
 pub enum Event {
-    /// A message was added to a feed, by us or by a peer.
+    /// A message was added to a feed, by us or by a peer. For a direct
+    /// message, `server` is the conversation's id (see [`Node::dms`]).
     Message(ChatMessage),
+    /// The other person in a conversation got our messages up to its new
+    /// [`Dm::delivered_ms`].
+    DmDelivered { dm: ServerId },
+    /// Our friend list changed.
+    Friends,
+    /// A message was edited, reacted to, pinned or unpinned, by us or by a
+    /// peer. Carries its new state.
+    MessageChanged(FeedMessage),
+    /// A message from someone else mentions us, replies to us, or says
+    /// @everyone or @here. Sent once, after its [`Event::Message`].
+    Mention {
+        message: ChatMessage,
+        reason: MentionReason,
+    },
     /// The number of directly connected peers in a server changed.
     Peers { server: ServerId, online: usize },
     /// Something about calls changed.
@@ -93,13 +120,27 @@ pub enum Event {
     MediaProgress(MediaProgress),
     /// A server's owner deleted it, so it is gone from this device too.
     ServerDeleted { server: ServerId, name: String },
-    /// Someone joined or left a server; see [`Node::members`].
+    /// Someone joined, left, was kicked or banned; see [`Node::roster`].
     Members { server: ServerId },
+    /// The server's creator kicked or banned this peer, so the server is
+    /// gone from this device.
+    Removed {
+        server: ServerId,
+        name: String,
+        banned: bool,
+    },
     /// Someone's profile photo changed, ours included: the checked copy in
     /// the media store, or `None` when they removed it.
     Avatar {
         peer: PublicKey,
         photo: Option<beacon_core::BlobHash>,
+    },
+    /// Someone's online status in a server changed; `None` when they went
+    /// offline. See [`Node::statuses`].
+    Status {
+        server: ServerId,
+        peer: PublicKey,
+        status: Option<PeerStatus>,
     },
 }
 
@@ -135,6 +176,9 @@ enum Wire {
     /// author of its first message (an encoded
     /// [`beacon_core::LegacyServerDeletion`]).
     DeleteLegacy(Vec<u8>),
+    /// Someone's online status (an encoded [`beacon_core::Status`]).
+    /// Versions from before statuses ignore it.
+    Status(Vec<u8>),
 }
 
 /// A sync request. Older peers send only the server and version and ignore
@@ -167,6 +211,8 @@ enum SyncResponse {
     /// The server, from before creators were recorded, was deleted (an
     /// encoded [`beacon_core::LegacyServerDeletion`]).
     DeletedLegacy(Vec<u8>),
+    /// The requester is banned (an encoded [`beacon_core::ModAction`]).
+    Banned(Vec<u8>),
 }
 
 /// An invite to a server: its id, name and owner, plus peers to connect to.
@@ -174,12 +220,23 @@ enum SyncResponse {
 pub struct Ticket {
     pub server: Server,
     pub peers: Vec<EndpointAddr>,
+    /// When the invite stops working, if it does.
+    pub expiry: Option<InviteExpiry>,
 }
 
-/// How a [`Ticket`] is encoded. The owner comes last so that older versions,
-/// which stop reading after the peers, still accept new invites.
+/// How a [`Ticket`] is encoded. Each version adds fields at the end, so
+/// older versions, which stop reading sooner, still accept new invites.
 #[derive(Serialize, Deserialize)]
 struct TicketWire {
+    server: (ServerId, String),
+    peers: Vec<EndpointAddr>,
+    owner: Option<ServerOwner>,
+    expiry: Option<InviteExpiry>,
+}
+
+/// An invite from a version that didn't let invites expire.
+#[derive(Deserialize)]
+struct TicketWireV2 {
     server: (ServerId, String),
     peers: Vec<EndpointAddr>,
     owner: Option<ServerOwner>,
@@ -194,6 +251,13 @@ struct TicketWireV1 {
 
 impl Ticket {
     const PREFIX: &str = "beacon";
+
+    /// True when the invite has an expiry and it has passed.
+    pub fn expired(&self) -> bool {
+        self.expiry
+            .as_ref()
+            .is_some_and(|e| beacon_core::now_ms() >= e.expires_at_ms)
+    }
 }
 
 impl fmt::Display for Ticket {
@@ -202,6 +266,7 @@ impl fmt::Display for Ticket {
             server: (self.server.id, self.server.name.clone()),
             peers: self.peers.clone(),
             owner: self.server.owner,
+            expiry: self.expiry.clone(),
         };
         let bytes = postcard::to_stdvec(&wire).map_err(|_| fmt::Error)?;
         let mut text = data_encoding::BASE32_NOPAD.encode(&bytes);
@@ -220,18 +285,30 @@ impl FromStr for Ticket {
         let bytes = data_encoding::BASE32_NOPAD
             .decode(body.to_ascii_uppercase().as_bytes())
             .context("invite is not valid base32")?;
-        let wire = match postcard::from_bytes::<TicketWire>(&bytes) {
-            Ok(wire) => wire,
-            Err(_) => {
-                let old: TicketWireV1 =
-                    postcard::from_bytes(&bytes).context("invite is damaged")?;
-                TicketWire {
-                    server: old.server,
-                    peers: old.peers,
-                    owner: None,
-                }
+        let wire = if let Ok(wire) = postcard::from_bytes::<TicketWire>(&bytes) {
+            wire
+        } else if let Ok(old) = postcard::from_bytes::<TicketWireV2>(&bytes) {
+            TicketWire {
+                server: old.server,
+                peers: old.peers,
+                owner: old.owner,
+                expiry: None,
+            }
+        } else {
+            let old: TicketWireV1 = postcard::from_bytes(&bytes).context("invite is damaged")?;
+            TicketWire {
+                server: old.server,
+                peers: old.peers,
+                owner: None,
+                expiry: None,
             }
         };
+        // An expiry that was changed after signing breaks the invite.
+        if let Some(e) = &wire.expiry
+            && (e.server != wire.server.0 || e.verify().is_err())
+        {
+            bail!("invite is damaged");
+        }
         let (id, name) = wire.server;
         let name = beacon_core::display_safe(&name, MAX_SERVER_NAME_CHARS);
         Ok(Ticket {
@@ -242,6 +319,7 @@ impl FromStr for Ticket {
                 owner: wire.owner.filter(|o| o.owns(id)),
             },
             peers: wire.peers,
+            expiry: wire.expiry,
         })
     }
 }
@@ -269,7 +347,11 @@ struct Inner {
     call: Mutex<Option<Arc<call::CallState>>>,
     presence: Mutex<HashMap<ServerId, HashMap<PublicKey, call::PresenceEntry>>>,
     presence_task: Mutex<Option<AbortOnDropHandle<()>>>,
+    /// Conversations with a sync running, and whether to run another after.
+    dm_syncs: Mutex<HashMap<ServerId, bool>>,
+    dm_task: Mutex<Option<AbortOnDropHandle<()>>>,
     avatar_fetches: avatar::Fetching,
+    statuses: status::Statuses,
     /// The runtime the node started on, for work started from other
     /// threads (UI commands, audio callbacks).
     rt: tokio::runtime::Handle,
@@ -359,7 +441,10 @@ impl Node {
                 call: Mutex::new(None),
                 presence: Mutex::new(HashMap::new()),
                 presence_task: Mutex::new(None),
+                dm_syncs: Mutex::new(HashMap::new()),
+                dm_task: Mutex::new(None),
                 avatar_fetches: Default::default(),
+                statuses: Default::default(),
                 rt: tokio::runtime::Handle::current(),
             }),
         };
@@ -368,10 +453,14 @@ impl Node {
             .accept(SYNC_ALPN, SyncHandler(Arc::downgrade(&node.inner)))
             .accept(CALL_ALPN, call::CallHandler(Arc::downgrade(&node.inner)))
             .accept(MEDIA_ALPN, node.inner.media.protocol())
+            .accept(DM_ALPN, dm::DmHandler(Arc::downgrade(&node.inner)))
             .spawn();
         *node.inner.router.lock().unwrap() = Some(router);
         let presence = tokio::spawn(call::presence_loop(Arc::downgrade(&node.inner)));
         *node.inner.presence_task.lock().unwrap() = Some(AbortOnDropHandle::new(presence));
+        let retry = tokio::spawn(dm::retry_loop(Arc::downgrade(&node.inner)));
+        *node.inner.dm_task.lock().unwrap() = Some(AbortOnDropHandle::new(retry));
+        node.inner.statuses.start(Arc::downgrade(&node.inner));
 
         let servers = node.store(|s| s.servers())?;
         for server in servers {
@@ -386,6 +475,11 @@ impl Node {
             if let Err(err) = node.record_membership(server.id, true).await {
                 warn!(server = %server.id, "could not record membership: {err:#}");
             }
+        }
+        node.remember_friend_addrs();
+        // Catch up on direct messages, both ways, with whoever is online.
+        for dm in node.dms()? {
+            node.spawn_dm_sync(dm.id);
         }
         Ok(node)
     }
@@ -419,6 +513,16 @@ impl Node {
         Ok(name.unwrap_or_else(|| format!("user-{}", self.id().fmt_short())))
     }
 
+    /// An app setting this device saved, e.g. the desktop app's
+    /// notification choices.
+    pub fn setting(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.store(|s| s.setting(key))
+    }
+
+    pub fn set_setting(&self, key: &str, value: &[u8]) -> Result<()> {
+        self.store(|s| s.set_setting(key, value))
+    }
+
     pub fn set_display_name(&self, name: &str) -> Result<()> {
         let name = name.trim();
         if name.is_empty() {
@@ -429,6 +533,21 @@ impl Node {
 
     pub fn servers(&self) -> Result<Vec<Server>> {
         self.store(|s| s.servers())
+    }
+
+    /// A backup of this identity (key, name and servers) as text,
+    /// encrypted with `password`, or with none when it is empty. See
+    /// [`beacon_store::backup`].
+    pub fn backup_identity(&self, password: &str) -> Result<String> {
+        Ok(self.store(|s| s.export_identity())?.to_text(password))
+    }
+
+    /// Makes this device the identity in a backup. Networking keeps the old
+    /// identity until the node is restarted, so restart right after.
+    pub fn restore_identity(&self, text: &str, password: &str) -> Result<beacon_store::Identity> {
+        let identity = beacon_store::Identity::from_text(text, password)?;
+        self.store(|s| s.restore_identity(&identity))?;
+        Ok(identity)
     }
 
     /// Creates a new server with this peer as its only member.
@@ -449,6 +568,12 @@ impl Node {
     /// peers connect.
     pub async fn join(&self, ticket: &str) -> Result<Server> {
         let ticket: Ticket = ticket.parse()?;
+        if ticket.expired() {
+            bail!(
+                "this invite to {} has expired; ask for a new one",
+                ticket.server.name
+            );
+        }
         let me = self.id();
         let mut peers = Vec::new();
         for addr in ticket.peers {
@@ -496,7 +621,26 @@ impl Node {
         let mut peers = vec![self.inner.endpoint.addr()];
         let others = self.store(|s| s.peers(server.id, 3))?;
         peers.extend(others.into_iter().map(EndpointAddr::from));
-        Ok(Ticket { server, peers })
+        Ok(Ticket {
+            server,
+            peers,
+            expiry: None,
+        })
+    }
+
+    /// Makes an invite that stops working after `valid_for`, or never with
+    /// `None`. Newer versions refuse it once it expires; older ones ignore
+    /// the expiry.
+    pub fn ticket_expiring(&self, server: ServerId, valid_for: Option<Duration>) -> Result<Ticket> {
+        let mut ticket = self.ticket(server)?;
+        ticket.expiry = valid_for.map(|d| {
+            InviteExpiry::new(
+                self.inner.endpoint.secret_key(),
+                server,
+                beacon_core::now_ms().saturating_add(d.as_millis() as u64),
+            )
+        });
+        Ok(ticket)
     }
 
     /// Leaves a server and deletes its history from this device.
@@ -505,6 +649,9 @@ impl Node {
     /// to whoever is online, so friends see you leave; friends who are
     /// offline get it when they next sync with any of them.
     pub async fn leave(&self, server: ServerId) -> Result<()> {
+        if self.is_dm(server) {
+            bail!("that is a conversation, not a server");
+        }
         if let Err(err) = self.record_membership(server, false).await {
             warn!(%server, "could not record leaving: {err:#}");
         }
@@ -678,6 +825,7 @@ impl Node {
                 .send(Event::Call(CallEvent::Ended { server }));
         }
         self.inner.presence.lock().unwrap().remove(&server);
+        self.forget_statuses(server);
         let topic = self.inner.topics.lock().unwrap().remove(&server);
         if linger && let Some(topic) = topic {
             self.inner.rt.spawn(async move {
@@ -691,8 +839,119 @@ impl Node {
     }
 
     /// The newest `limit` messages of a server, oldest first.
+    ///
+    /// Messages from people banned from the server are left out.
     pub fn messages(&self, server: ServerId, limit: usize) -> Result<Vec<ChatMessage>> {
-        self.store(|s| s.messages(server, limit))
+        self.store(|s| {
+            let banned = s.banned(server)?;
+            let mut msgs = s.messages(server, limit)?;
+            msgs.retain(|m| !banned.contains(&m.author));
+            Ok(msgs)
+        })
+    }
+
+    /// Where everyone stands in a server: joined, left, kicked or banned.
+    pub fn roster(&self, server: ServerId) -> Result<Vec<beacon_store::RosterEntry>> {
+        self.store(|s| s.roster(server))
+    }
+
+    /// True when `peer` is banned from `server`.
+    pub fn is_banned(&self, server: ServerId, peer: &PublicKey) -> bool {
+        self.store(|s| s.is_banned(server, peer)).unwrap_or(false)
+    }
+
+    /// Kicks, bans or unbans someone. Only the server's creator can.
+    /// Everyone online hears it at once, and the rest at their next sync.
+    pub async fn moderate(&self, server: ServerId, target: PublicKey, kind: ModKind) -> Result<()> {
+        if target == self.id() {
+            bail!("you can't do that to yourself");
+        }
+        let info = self
+            .servers()?
+            .into_iter()
+            .find(|s| s.id == server)
+            .ok_or_else(|| anyhow!("unknown server {server}"))?;
+        if !self.can_delete(&info) {
+            bail!("only the person who made {} can do that", info.name);
+        }
+        let name = self
+            .roster(server)?
+            .into_iter()
+            .find(|e| e.member == target)
+            .map(|e| e.name)
+            .unwrap_or_default();
+        // Newer than any earlier action on them, even if the clock went back.
+        let last = self
+            .store(|s| s.mod_actions(server))?
+            .into_iter()
+            .filter(|a| a.target == target)
+            .map(|a| a.at_ms + 1)
+            .max()
+            .unwrap_or(0);
+        let at = beacon_core::now_ms().max(last);
+        let action = ModAction::new(
+            self.inner.endpoint.secret_key(),
+            server,
+            target,
+            &name,
+            kind,
+            at,
+        )?;
+        let update = self.store(|s| s.record_mod_action(&action))?;
+        let _ = self.inner.events.send(Event::Members { server });
+        self.broadcast_update(server, update).await;
+        Ok(())
+    }
+
+    /// Applies a ban on this peer that a member answered a sync with. Ignored
+    /// unless it is valid: signed by someone who may moderate the server,
+    /// as far as this device can tell.
+    fn on_banned(&self, server: ServerId, bytes: &[u8]) {
+        let action = match ModAction::from_bytes(bytes) {
+            Ok(a) if a.server == server && a.target == self.id() && a.kind == ModKind::Ban => a,
+            _ => {
+                debug!(%server, "ignoring invalid ban");
+                return;
+            }
+        };
+        if let Err(err) = self.store(|s| s.record_mod_action(&action)) {
+            debug!(%server, "ignoring ban we can't check: {err:#}");
+            return;
+        }
+        self.check_standing(server);
+    }
+
+    /// Removes a server from this device if its creator kicked or banned
+    /// this peer.
+    fn check_standing(&self, server: ServerId) {
+        let me = self.id();
+        let Ok(roster) = self.roster(server) else {
+            return;
+        };
+        let Some(entry) = roster.into_iter().find(|e| e.member == me) else {
+            return;
+        };
+        let banned = match entry.standing {
+            beacon_store::Standing::Kicked => false,
+            beacon_store::Standing::Banned => true,
+            _ => return,
+        };
+        let name = self
+            .servers()
+            .ok()
+            .and_then(|all| all.into_iter().find(|s| s.id == server))
+            .map(|s| s.name)
+            .unwrap_or_default();
+        self.forget_server(server, true);
+        if let Err(err) = self.store(|s| s.remove_server(server)) {
+            warn!(%server, "could not remove server: {err:#}");
+            return;
+        }
+        let _ = self.inner.events.send(Event::Removed {
+            server,
+            name,
+            banned,
+        });
     }
 
     /// Number of peers in a server this peer is directly connected to.
@@ -723,6 +982,21 @@ impl Node {
         attachments: Vec<Attachment>,
         preview_urls: &[String],
     ) -> Result<ChatMessage> {
+        self.send_message(server, body, attachments, preview_urls, None, vec![])
+            .await
+    }
+
+    /// Signs a new message, keeping its media and fetching its previews.
+    pub(crate) async fn build_message(
+        &self,
+        server: ServerId,
+        body: &str,
+        attachments: Vec<Attachment>,
+        preview_urls: &[String],
+    ) -> Result<ChatMessage> {
+        if !self.is_dm(server) && !self.servers()?.iter().any(|s| s.id == server) {
+            bail!("unknown server {server}");
+        }
         let name = self.display_name()?;
         let key = self.inner.endpoint.secret_key().clone();
         self.keep_attachments(server, &attachments).await?;
@@ -734,7 +1008,7 @@ impl Node {
                 previews.push(p);
             }
         }
-        let msg = ChatMessage::with_media(
+        Ok(ChatMessage::with_media(
             &key,
             server,
             &name,
@@ -742,25 +1016,7 @@ impl Node {
             attachments,
             previews,
             beacon_core::now_ms(),
-        )?;
-        let update = self.store(|s| s.append(&msg))?;
-        let sender = self
-            .inner
-            .topics
-            .lock()
-            .unwrap()
-            .get(&server)
-            .map(|t| t.sender.clone());
-        if let Some(sender) = sender {
-            let wire = postcard::to_stdvec(&Wire::Update(update))?;
-            // With no neighbors yet, the message stays local and goes out
-            // with the next sync.
-            if let Err(err) = sender.broadcast(Bytes::from(wire)).await {
-                warn!(%server, "broadcast failed: {err}");
-            }
-        }
-        let _ = self.inner.events.send(Event::Message(msg.clone()));
-        Ok(msg)
+        )?)
     }
 
     /// Stops networking. The store is closed when the last clone drops.
@@ -773,7 +1029,10 @@ impl Node {
             let _ = tokio::time::timeout(Duration::from_millis(500), self.announce(server, false))
                 .await;
         }
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.announce_offline()).await;
         self.inner.presence_task.lock().unwrap().take();
+        self.inner.dm_task.lock().unwrap().take();
+        self.inner.statuses.stop();
         self.inner.topics.lock().unwrap().clear();
         let router = self.inner.router.lock().unwrap().take();
         if let Some(router) = router {
@@ -852,8 +1111,14 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
                 if let Err(err) = node.store(|s| s.add_peer(server, peer)) {
                     warn!("could not save peer: {err}");
                 }
-                spawn_sync(node.clone(), server, peer);
+                // Nothing to fetch from someone banned; they get told when
+                // they sync with us.
+                if !node.is_banned(server, &peer) {
+                    spawn_sync(node.clone(), server, peer);
+                }
                 node.on_neighbor_up(server);
+                node.on_peer_online(peer);
+                node.on_status_neighbor_up(server);
             }
             GossipEvent::NeighborDown(peer) => {
                 debug!(%server, peer = %peer.fmt_short(), "neighbor down");
@@ -869,6 +1134,7 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
                 Ok(Wire::Delete(bytes)) => node.on_deletion(server, &bytes),
                 Ok(Wire::DeleteLegacy(bytes)) => node.on_legacy_deletion(server, &bytes),
                 Ok(Wire::Profile(bytes)) => node.on_profile(server, &bytes),
+                Ok(Wire::Status(bytes)) => node.on_status(server, &bytes),
                 Err(_) => debug!(%server, "ignoring undecodable gossip message"),
             },
             GossipEvent::Lagged => {
@@ -893,12 +1159,25 @@ impl Node {
     /// part of it is still waiting on history we lack.
     fn import(&self, server: ServerId, bytes: &[u8]) -> Result<bool> {
         let imported = self.store(|s| s.import(server, bytes))?;
+        let banned = self.store(|s| s.banned(server))?;
+        for msg in &imported.new_messages {
+            if !banned.contains(&msg.author) {
+                let _ = self.inner.events.send(Event::Message(msg.clone()));
+            }
+        }
+        if let Some(repair) = imported.mod_repair.clone() {
+            // Someone removed kicks or bans we accepted: put them back.
+            warn!(%server, "a peer tampered with kicks or bans; repairing them");
+            let node = self.clone();
+            self.inner.rt.spawn(async move {
+                node.broadcast_update(server, repair).await;
+            });
+        }
         if imported.members_changed {
             let _ = self.inner.events.send(Event::Members { server });
+            self.check_standing(server);
         }
-        for msg in imported.new_messages {
-            let _ = self.inner.events.send(Event::Message(msg));
-        }
+        self.announce_imported(server, &imported);
         if let Some(repair) = imported.repair {
             // Someone overwrote or removed messages we have: put them back
             // for everyone.
@@ -946,6 +1225,10 @@ impl Node {
                     self.on_legacy_deletion(server, &deletion);
                     return Ok(());
                 }
+                SyncResponse::Banned(action) => {
+                    self.on_banned(server, &action);
+                    return Ok(());
+                }
             },
             // An older peer: bare history.
             None => response,
@@ -968,7 +1251,7 @@ fn spawn_sync(node: Node, server: ServerId, peer: EndpointId) {
 impl Node {
     /// Answers a sync request: the history the requester lacks, or, for a
     /// requester that understands it, the server's deletion.
-    fn sync_response(&self, request: &[u8]) -> Result<Vec<u8>> {
+    fn sync_response(&self, request: &[u8], requester: &PublicKey) -> Result<Vec<u8>> {
         let (v2, server, version) = match postcard::from_bytes::<SyncRequest>(request) {
             Ok(req) => (req.flags & SYNC_V2 != 0, req.server, req.version),
             Err(_) => {
@@ -977,11 +1260,23 @@ impl Node {
             }
         };
         // Only answer for servers we are in, or that we saw deleted. Knowing
-        // the server id is what makes someone a member.
+        // the server id is what makes someone a member. Conversations' ids
+        // can be worked out by anyone, so they are only ever synced with
+        // their other person, over the direct message protocol.
+        if self.is_dm(server) {
+            bail!("not a server");
+        }
         let response = if v2 && let Some(deletion) = self.store(|s| s.deletion(server))? {
             SyncResponse::Deleted(deletion.to_bytes())
         } else if v2 && let Some(deletion) = self.store(|s| s.legacy_deletion(server))? {
             SyncResponse::DeletedLegacy(deletion.to_bytes())
+        } else if let Some(ban) = self.store(|s| s.ban_of(server, requester))? {
+            // Banned people get no history, whatever invite they used. Newer
+            // versions are told why.
+            if !v2 {
+                bail!("requester is banned");
+            }
+            SyncResponse::Banned(ban.to_bytes())
         } else {
             let history = self.store(|s| s.export_since(server, &version))?;
             if !v2 {
@@ -1011,7 +1306,7 @@ impl ProtocolHandler for SyncHandler {
             .read_to_end(MAX_SYNC_REQUEST)
             .await
             .map_err(AcceptError::from_err)?;
-        let response = node.sync_response(&request);
+        let response = node.sync_response(&request, &conn.remote_id());
         match response {
             Ok(bytes) => {
                 send.write_all(&bytes)

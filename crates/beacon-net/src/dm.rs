@@ -1,0 +1,330 @@
+//! Direct messages: one-to-one conversations between two people who are in
+//! a server together.
+//!
+//! A conversation never touches gossip. Its history is a feed like a
+//! server's (signed messages in a CRDT doc, see [`beacon_store`]) that only
+//! the two people hold, and it moves over a direct, end-to-end encrypted
+//! iroh connection between them on [`DM_ALPN`]. iroh authenticates both
+//! ends, so each side knows exactly who it is talking to, and nobody else
+//! is ever sent a conversation.
+//!
+//! One sync exchanges everything both sides lack, in one connection:
+//!
+//! 1. The caller sends its version of the conversation.
+//! 2. The other side answers with the history the caller lacks, and its own
+//!    version.
+//! 3. The caller sends the history the other side lacks.
+//! 4. The other side stores it and acknowledges, which is how the caller
+//!    knows its messages were delivered.
+//!
+//! Sending a message runs a sync with the other person. If they are
+//! offline the message waits: it goes out when either of them next sees the
+//! other online (as a neighbor in any shared server, or when the app
+//! starts), and a timer retries every few minutes while anything is
+//! undelivered.
+//!
+//! Only a friend we added (see [`crate::friends`]), someone who is in a
+//! server with us (they posted in it, or their newest join record says they
+//! are in it), or someone we already have a conversation with, can start
+//! one. Everyone else is refused before
+//! anything is read.
+
+use std::{sync::Weak, time::Duration};
+
+use anyhow::{Result, anyhow, bail};
+use beacon_core::{PublicKey, ServerId};
+use beacon_store::Dm;
+use iroh::{
+    endpoint::{Connection, RecvStream, SendStream},
+    protocol::{AcceptError, ProtocolHandler},
+};
+use serde::{Deserialize, Serialize};
+use tracing::{debug, info};
+
+use crate::{Event, Inner, Node};
+
+/// ALPN of the direct message sync protocol.
+pub const DM_ALPN: &[u8] = b"beacon/dm/0";
+/// Largest version vector we accept.
+const MAX_HELLO: usize = 64 * 1024;
+/// Largest history we accept in one sync, either way.
+const MAX_HISTORY: usize = 64 * 1024 * 1024;
+/// How long to try reaching the other person before giving up for now.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one sync may take once connected.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often undelivered messages are retried.
+const RETRY_EVERY: Duration = Duration::from_secs(120);
+/// Acknowledges that the pushed history was stored.
+const ACK: &[u8] = b"ok";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Hello {
+    version: Vec<u8>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Reply {
+    /// History the caller lacks (empty if none).
+    history: Vec<u8>,
+    /// The answering side's version, so the caller can send what it lacks.
+    version: Vec<u8>,
+}
+
+async fn write_frame(send: &mut SendStream, bytes: &[u8]) -> Result<()> {
+    send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
+    send.write_all(bytes).await?;
+    Ok(())
+}
+
+async fn read_frame(recv: &mut RecvStream, max: usize) -> Result<Vec<u8>> {
+    let mut len = [0u8; 4];
+    recv.read_exact(&mut len).await?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > max {
+        bail!("peer sent {len} bytes, more than the {max} allowed");
+    }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+impl Node {
+    /// Every open conversation, most recently active first.
+    pub fn dms(&self) -> Result<Vec<Dm>> {
+        self.store(|s| s.dms())
+    }
+
+    /// The conversation `id`, if there is one.
+    pub fn dm(&self, id: ServerId) -> Result<Option<Dm>> {
+        self.store(|s| s.dm(id))
+    }
+
+    /// True when `id` is one of our conversations, not a server.
+    pub fn is_dm(&self, id: ServerId) -> bool {
+        self.store(|s| Ok(s.is_dm(id))).unwrap_or(false)
+    }
+
+    /// Opens (or returns) the conversation with `peer`, who must be in a
+    /// server with us.
+    pub fn open_dm(&self, peer: PublicKey) -> Result<Dm> {
+        if peer == self.id() {
+            bail!("you can't message yourself");
+        }
+        let id = beacon_core::dm_id(&self.id(), &peer);
+        if let Some(dm) = self.dm(id)? {
+            return Ok(dm);
+        }
+        if !self.may_message_us(&peer)? {
+            bail!("you can only message friends and people who are in a server with you");
+        }
+        let (dm, _) = self.store(|s| s.open_dm(peer))?;
+        // Picks up anything they sent before we opened it on our side.
+        self.spawn_dm_sync(dm.id);
+        Ok(dm)
+    }
+
+    /// Deletes a conversation and its history from this device. The other
+    /// person keeps their copy, and if they write again it comes back.
+    pub fn close_dm(&self, id: ServerId) -> Result<()> {
+        self.store(|s| s.remove_dm(id))?;
+        self.forget_media(id);
+        Ok(())
+    }
+
+    /// The name `peer` last went by in anything we have from them.
+    pub fn peer_name(&self, peer: &PublicKey) -> String {
+        self.store(|s| s.peer_name(peer))
+            .ok()
+            .flatten()
+            .map(|n| beacon_core::display_safe(&n, beacon_core::MAX_NAME_CHARS))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("user-{}", peer.fmt_short()))
+    }
+
+    /// Syncs a conversation with its other person in the background. While
+    /// one runs, further requests make it run once more afterwards, so a
+    /// message sent mid-sync still goes out.
+    pub(crate) fn spawn_dm_sync(&self, id: ServerId) {
+        {
+            let mut running = self.inner.dm_syncs.lock().unwrap();
+            if let Some(again) = running.get_mut(&id) {
+                *again = true;
+                return;
+            }
+            running.insert(id, false);
+        }
+        let node = self.clone();
+        self.inner.rt.spawn(async move {
+            loop {
+                if let Err(err) = node.dm_sync(id).await {
+                    debug!(dm = %id, "direct message sync failed: {err:#}");
+                }
+                let mut running = node.inner.dm_syncs.lock().unwrap();
+                match running.get_mut(&id) {
+                    Some(again) if *again => *again = false,
+                    _ => {
+                        running.remove(&id);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Called when `peer` shows up online, or was just added as a friend, e.g. as a gossip neighbor: if we
+    /// have a conversation with them, catch up both ways.
+    pub(crate) fn on_peer_online(&self, peer: PublicKey) {
+        let id = beacon_core::dm_id(&self.id(), &peer);
+        if self.is_dm(id) {
+            self.spawn_dm_sync(id);
+        }
+    }
+
+    /// One sync with the other person; see the module docs.
+    pub(crate) async fn dm_sync(&self, id: ServerId) -> Result<()> {
+        let Some(dm) = self.dm(id)? else {
+            return Ok(());
+        };
+        let me = self.id();
+        let conn = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            self.inner.endpoint.connect(dm.peer, DM_ALPN),
+        )
+        .await
+        .map_err(|_| anyhow!("they are not reachable right now"))??;
+        let result = tokio::time::timeout(SYNC_TIMEOUT, async {
+            let (mut send, mut recv) = conn.open_bi().await?;
+            let hello = Hello {
+                version: self.store(|s| s.version(id))?,
+            };
+            write_frame(&mut send, &postcard::to_stdvec(&hello)?).await?;
+            let reply: Reply = postcard::from_bytes(&read_frame(&mut recv, MAX_HISTORY).await?)?;
+            if !reply.history.is_empty() {
+                self.import_dm(id, &reply.history)?;
+            }
+            // Everything we wrote up to now goes out in this push.
+            let sent_upto = self.store(|s| s.last_sent_by(id, &me))?;
+            let push = self.store(|s| s.export_since(id, &reply.version))?;
+            write_frame(&mut send, &push).await?;
+            send.finish()?;
+            let ack = read_frame(&mut recv, 16).await?;
+            if ack != ACK {
+                bail!("they did not take the messages");
+            }
+            anyhow::Ok(sent_upto)
+        })
+        .await
+        .map_err(|_| anyhow!("sync timed out"));
+        conn.close(0u32.into(), b"done");
+        let sent_upto = result??;
+        if sent_upto > dm.delivered_ms {
+            self.store(|s| s.set_dm_delivered(id, sent_upto))?;
+            let _ = self.inner.events.send(Event::DmDelivered { dm: id });
+        }
+        Ok(())
+    }
+
+    /// Imports history of a conversation and announces new messages.
+    fn import_dm(&self, id: ServerId, bytes: &[u8]) -> Result<()> {
+        // A repair, if any, is in our doc now and goes out with the next
+        // push; only two people share it, so there is no one else to tell.
+        let imported = self.store(|s| s.import(id, bytes))?;
+        for msg in &imported.new_messages {
+            let _ = self.inner.events.send(Event::Message(msg.clone()));
+        }
+        self.announce_imported(id, &imported);
+        Ok(())
+    }
+
+    /// Answers a sync from `peer`: the other half of [`Node::dm_sync`].
+    async fn answer_dm(&self, conn: &Connection, peer: PublicKey) -> Result<()> {
+        let me = self.id();
+        let id = beacon_core::dm_id(&me, &peer);
+        let existed = self.is_dm(id);
+        if !existed && !self.may_message_us(&peer)? {
+            bail!("not a friend or in a server with us");
+        }
+        let (mut send, mut recv) = conn.accept_bi().await?;
+        let hello: Hello = postcard::from_bytes(&read_frame(&mut recv, MAX_HELLO).await?)?;
+        let reply = if existed {
+            Reply {
+                history: self.store(|s| s.export_since(id, &hello.version))?,
+                version: self.store(|s| s.version(id))?,
+            }
+        } else {
+            // Nothing here yet: don't open a conversation until they say
+            // something in it.
+            Reply {
+                history: Vec::new(),
+                version: beacon_store::Store::empty_version(),
+            }
+        };
+        write_frame(&mut send, &postcard::to_stdvec(&reply)?).await?;
+        let push = read_frame(&mut recv, MAX_HISTORY).await?;
+        if !push.is_empty() {
+            if !existed {
+                self.store(|s| s.open_dm(peer))?;
+            }
+            let imported = self.import_dm(id, &push);
+            if !existed && self.store(|s| s.messages(id, 1))?.is_empty() {
+                // Nothing valid came: don't keep an empty conversation.
+                self.store(|s| s.remove_dm(id))?;
+            } else if !existed {
+                info!(peer = %peer.fmt_short(), "new direct message conversation");
+            }
+            imported?;
+        }
+        write_frame(&mut send, ACK).await?;
+        send.finish()?;
+        // Wait for them to read the acknowledgement and hang up.
+        let _ = tokio::time::timeout(Duration::from_secs(10), conn.closed()).await;
+        Ok(())
+    }
+}
+
+/// Retries undelivered direct messages now and then. Each try costs a
+/// connection attempt, so only conversations with something waiting are
+/// tried.
+pub(crate) async fn retry_loop(inner: Weak<Inner>) {
+    let mut every = tokio::time::interval(RETRY_EVERY);
+    every.tick().await;
+    loop {
+        every.tick().await;
+        let Some(inner) = inner.upgrade() else { return };
+        let node = inner.node();
+        drop(inner);
+        let me = node.id();
+        for dm in node.dms().unwrap_or_default() {
+            let last = node.store(|s| s.last_sent_by(dm.id, &me)).unwrap_or(0);
+            if last > dm.delivered_ms {
+                node.spawn_dm_sync(dm.id);
+            }
+        }
+    }
+}
+
+/// Serves direct message syncs.
+#[derive(Debug, Clone)]
+pub(crate) struct DmHandler(pub(crate) Weak<Inner>);
+
+impl ProtocolHandler for DmHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let Some(inner) = self.0.upgrade() else {
+            return Ok(());
+        };
+        let node = inner.node();
+        drop(inner);
+        let peer = conn.remote_id();
+        let result = tokio::time::timeout(SYNC_TIMEOUT, node.answer_dm(&conn, peer)).await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                debug!(peer = %peer.fmt_short(), "refusing direct message sync: {err:#}");
+                conn.close(1u32.into(), b"refused");
+            }
+            Err(_) => conn.close(2u32.into(), b"timed out"),
+        }
+        Ok(())
+    }
+}
