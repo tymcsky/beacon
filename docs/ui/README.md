@@ -18,7 +18,7 @@ call. Only the selected one is shown.
   Your profile card sits at the bottom, with the call bar above it while
   you're in a call.
 - **Top bar**: server avatar and name. The name opens the server menu
-  (invite, leave). Invite, and in text chat the members toggle, sit on the
+  (invite, leave, and delete for the server's creator). Invite, and in text chat the members toggle, sit on the
   right.
 - **Text chat** (`.app.view-chat`): the feed (avatars, grouping within
   5 minutes, a "New messages" divider, the composer) and the members panel.
@@ -73,13 +73,28 @@ Fill `#tiles` with one `.tile` per person, and show `#call` instead of
   asks for quality and bitrate before the system picker opens.
 - `.tile.has-video` shows the tile's `<video>` (yours) or `<canvas>`
   (decoded remote video) instead of the avatar.
-- `.tile-actions` holds hover buttons (full screen, stop watching);
+- `.tile-actions` holds hover buttons (back to grid, full screen, stop watching);
   `.tile-paused` covers a screenshare you stopped watching.
 - The label shows a red mic-off icon when muted, and an amber "Relay" badge
   while the peer is only reachable through a relay.
 - Hovering a person's tile shows a volume slider and a "mute for you"
   button (`.vol-wrap`, `.local-mute`); a muted-for-you person gets a grey
   speaker-off icon in their label. These only change what you hear.
+- Clicking a tile (or Enter on it) focuses it: `#tiles.focused` gives the
+  `.tile.focus` most of the call view, letterboxed, and moves the rest into
+  `.tile-strip` beside it (below it when the call view is under 720px wide).
+  Clicking it again, its grid button (`.unfocus`) or Esc goes back to the
+  grid. Focus is only what you see; nobody else is told.
+- Tiles can be dragged to reorder them. A `.drag-ghost` picture follows the
+  pointer while the `.drag-source` waits dashed in its slot and the others
+  slide aside. In focus mode, dropping a strip tile on the big one (or the
+  big one on a strip tile) swaps which is focused; `.drop-target` marks it.
+  The order lasts until you leave the call.
+
+![Focused screenshare with the strip](call-focus.png)
+
+![Dragging a tile onto the focused one](call-drag.png)
+
 - `.ctrl.on` / `.ctrl.off` show a control's state; `.ctrl.hangup` leaves.
 - While in a call, the sidebar shows `.call-bar` (where the call is, mute,
   leave) above your profile, and the call's server gets a green dot.

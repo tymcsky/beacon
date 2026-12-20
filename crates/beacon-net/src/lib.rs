@@ -8,6 +8,11 @@
 //! back the history it lacks. That is how a peer catches up on what was said
 //! while it was offline, from whoever is online now.
 //!
+//! A server's creator can delete it for everyone: a signed deletion goes out
+//! over gossip, and every peer that hears it keeps it and hands it to any
+//! member who asks to sync that server later, so members who were offline
+//! learn of it too.
+//!
 //! Each server also has one voice/video call; see the [`call`] module.
 //! Photos, GIFs and videos travel peer to peer as blobs, never through
 //! gossip; see the [`media`] module.
@@ -22,7 +27,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use beacon_core::{Attachment, ChatMessage, PublicKey, Server, ServerId};
+use beacon_core::{
+    Attachment, ChatMessage, PublicKey, Server, ServerDeletion, ServerId, ServerOwner,
+};
 use beacon_store::Store;
 use bytes::Bytes;
 use iroh::{
@@ -58,6 +65,12 @@ const MAX_SYNC_RESPONSE: usize = 64 * 1024 * 1024;
 const RESYNC_EVERY: Duration = Duration::from_secs(120);
 /// How many remembered peers to try when rejoining a server.
 const BOOTSTRAP_PEERS: usize = 8;
+/// How long a peer stays on a deleted server's topic, so gossip can pass the
+/// deletion on before it goes.
+const DELETE_LINGER: Duration = Duration::from_secs(5);
+/// Starts a sync response from a peer that knows about deleted servers.
+/// Older peers send bare history, which never starts with these bytes.
+const SYNC_RESPONSE_MAGIC: &[u8] = b"beacon-sync-v2\0";
 /// How many messages [`Node::messages`] returns by default.
 pub const DEFAULT_HISTORY: usize = 500;
 
@@ -72,6 +85,8 @@ pub enum Event {
     Call(CallEvent),
     /// A media download made progress.
     MediaProgress(MediaProgress),
+    /// A server's owner deleted it, so it is gone from this device too.
+    ServerDeleted { server: ServerId, name: String },
 }
 
 /// How the node reaches other peers.
@@ -97,19 +112,60 @@ enum Wire {
     Update(Vec<u8>),
     /// Someone joined or left the server's call.
     Presence(call::Presence),
+    /// The owner deleted the server (an encoded [`ServerDeletion`]).
+    Delete(Vec<u8>),
 }
 
+/// A sync request. Older peers send only the server and version and ignore
+/// the trailing `flags`, which postcard lets them do.
 #[derive(Debug, Serialize, Deserialize)]
 struct SyncRequest {
     server: ServerId,
     version: Vec<u8>,
+    /// [`SYNC_V2`] when the requester understands [`SyncResponse`].
+    flags: u8,
 }
 
-/// An invite to a server: its id and name, plus peers to connect to.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The part of a [`SyncRequest`] every version sends.
+#[derive(Debug, Deserialize)]
+struct SyncRequestV1 {
+    server: ServerId,
+    version: Vec<u8>,
+}
+
+const SYNC_V2: u8 = 1;
+
+/// A sync response to a peer that set [`SYNC_V2`], after
+/// [`SYNC_RESPONSE_MAGIC`].
+#[derive(Debug, Serialize, Deserialize)]
+enum SyncResponse {
+    /// History the requester lacks (empty if none).
+    History(Vec<u8>),
+    /// The server was deleted (an encoded [`ServerDeletion`]).
+    Deleted(Vec<u8>),
+}
+
+/// An invite to a server: its id, name and owner, plus peers to connect to.
+#[derive(Debug, Clone)]
 pub struct Ticket {
     pub server: Server,
     pub peers: Vec<EndpointAddr>,
+}
+
+/// How a [`Ticket`] is encoded. The owner comes last so that older versions,
+/// which stop reading after the peers, still accept new invites.
+#[derive(Serialize, Deserialize)]
+struct TicketWire {
+    server: (ServerId, String),
+    peers: Vec<EndpointAddr>,
+    owner: Option<ServerOwner>,
+}
+
+/// An invite from a version that didn't record owners.
+#[derive(Deserialize)]
+struct TicketWireV1 {
+    server: (ServerId, String),
+    peers: Vec<EndpointAddr>,
 }
 
 impl Ticket {
@@ -118,7 +174,12 @@ impl Ticket {
 
 impl fmt::Display for Ticket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let bytes = postcard::to_stdvec(self).map_err(|_| fmt::Error)?;
+        let wire = TicketWire {
+            server: (self.server.id, self.server.name.clone()),
+            peers: self.peers.clone(),
+            owner: self.server.owner,
+        };
+        let bytes = postcard::to_stdvec(&wire).map_err(|_| fmt::Error)?;
         let mut text = data_encoding::BASE32_NOPAD.encode(&bytes);
         text.make_ascii_lowercase();
         write!(f, "{}{text}", Self::PREFIX)
@@ -135,7 +196,28 @@ impl FromStr for Ticket {
         let bytes = data_encoding::BASE32_NOPAD
             .decode(body.to_ascii_uppercase().as_bytes())
             .context("invite is not valid base32")?;
-        postcard::from_bytes(&bytes).context("invite is damaged")
+        let wire = match postcard::from_bytes::<TicketWire>(&bytes) {
+            Ok(wire) => wire,
+            Err(_) => {
+                let old: TicketWireV1 =
+                    postcard::from_bytes(&bytes).context("invite is damaged")?;
+                TicketWire {
+                    server: old.server,
+                    peers: old.peers,
+                    owner: None,
+                }
+            }
+        };
+        let (id, name) = wire.server;
+        Ok(Ticket {
+            server: Server {
+                id,
+                name,
+                // A claim that doesn't match the id is ignored.
+                owner: wire.owner.filter(|o| o.owns(id)),
+            },
+            peers: wire.peers,
+        })
     }
 }
 
@@ -267,6 +349,11 @@ impl Node {
         let servers = node.store(|s| s.servers())?;
         for server in servers {
             let peers = node.store(|s| s.peers(server.id, BOOTSTRAP_PEERS))?;
+            // Ask directly too: if the server was deleted while we were
+            // away, the others have left its topic and only a sync tells us.
+            for peer in &peers {
+                spawn_sync(node.clone(), server.id, *peer);
+            }
             node.open_topic(server.id, peers).await?;
         }
         Ok(node)
@@ -319,10 +406,7 @@ impl Node {
         if name.is_empty() {
             bail!("server name can't be empty");
         }
-        let server = Server {
-            id: ServerId::random(),
-            name: name.to_string(),
-        };
+        let server = Server::create(self.id(), name);
         self.store(|s| s.add_server(&server))?;
         self.open_topic(server.id, vec![]).await?;
         Ok(server)
@@ -344,6 +428,9 @@ impl Node {
             }
         }
         let server = ticket.server;
+        if self.store(|s| s.deletion(server.id))?.is_some() {
+            bail!("{} was deleted by the person who made it", server.name);
+        }
         let added = self.store(|s| {
             let added = s.add_server(&server)?;
             for peer in &peers {
@@ -351,6 +438,9 @@ impl Node {
             }
             Ok(added)
         })?;
+        for peer in &peers {
+            spawn_sync(self.clone(), server.id, *peer);
+        }
         if added {
             self.open_topic(server.id, peers).await?;
         } else if let Some(topic) = self.inner.topics.lock().unwrap().get(&server.id) {
@@ -377,6 +467,78 @@ impl Node {
 
     /// Leaves a server and deletes its history from this device.
     pub fn leave(&self, server: ServerId) -> Result<()> {
+        self.forget_server(server, false);
+        self.store(|s| s.remove_server(server))
+    }
+
+    /// Deletes a server for every member. Only its creator can.
+    pub async fn delete_server(&self, server: ServerId) -> Result<()> {
+        let info = self
+            .servers()?
+            .into_iter()
+            .find(|s| s.id == server)
+            .ok_or_else(|| anyhow!("unknown server {server}"))?;
+        let owner = match info.owner {
+            Some(owner) if info.is_owned_by(&self.id()) => owner,
+            _ => bail!("only the person who made {} can delete it", info.name),
+        };
+        let deletion = ServerDeletion::new(
+            self.inner.endpoint.secret_key(),
+            owner,
+            beacon_core::now_ms(),
+        )?;
+        let sender = self
+            .inner
+            .topics
+            .lock()
+            .unwrap()
+            .get(&server)
+            .map(|t| t.sender.clone());
+        if let Some(sender) = sender {
+            let wire = postcard::to_stdvec(&Wire::Delete(deletion.to_bytes()))?;
+            // Members who miss this hear it at their next sync with anyone
+            // who did.
+            if let Err(err) = sender.broadcast(Bytes::from(wire)).await {
+                warn!(%server, "broadcast of deletion failed: {err}");
+            }
+        }
+        self.forget_server(server, true);
+        self.store(|s| s.delete_server(&deletion))?;
+        Ok(())
+    }
+
+    /// Applies an owner's deletion heard from a peer. Ignores it unless it
+    /// is valid and for `server`.
+    fn on_deletion(&self, server: ServerId, bytes: &[u8]) {
+        let deletion = match ServerDeletion::from_bytes(bytes) {
+            Ok(d) if d.server() == server => d,
+            _ => {
+                debug!(%server, "ignoring invalid deletion");
+                return;
+            }
+        };
+        let name = self
+            .servers()
+            .ok()
+            .and_then(|all| all.into_iter().find(|s| s.id == server))
+            .map(|s| s.name);
+        self.forget_server(server, true);
+        match self.store(|s| s.delete_server(&deletion)) {
+            Ok(true) => {
+                let _ = self.inner.events.send(Event::ServerDeleted {
+                    server,
+                    name: name.unwrap_or_default(),
+                });
+            }
+            Ok(false) => {}
+            Err(err) => warn!(%server, "could not delete server: {err:#}"),
+        }
+    }
+
+    /// Drops everything this node holds in memory for a server: its call,
+    /// presence, topic and media. With `linger`, the topic stays up a few
+    /// more seconds so gossip can pass on a deletion.
+    fn forget_server(&self, server: ServerId, linger: bool) {
         if self.call().is_some_and(|c| c.server() == server) {
             self.leave_call();
             let _ = self
@@ -385,11 +547,16 @@ impl Node {
                 .send(Event::Call(CallEvent::Ended { server }));
         }
         self.inner.presence.lock().unwrap().remove(&server);
-        self.inner.topics.lock().unwrap().remove(&server);
+        let topic = self.inner.topics.lock().unwrap().remove(&server);
+        if linger && let Some(topic) = topic {
+            self.inner.rt.spawn(async move {
+                tokio::time::sleep(DELETE_LINGER).await;
+                drop(topic);
+            });
+        }
         self.inner.online.lock().unwrap().remove(&server);
         self.inner.neighbors.lock().unwrap().remove(&server);
         self.forget_media(server);
-        self.store(|s| s.remove_server(server))
     }
 
     /// The newest `limit` messages of a server, oldest first.
@@ -520,14 +687,25 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
             event = rx.next() => event,
             _ = resync.tick() => {
                 let Some(inner) = inner.upgrade() else { return };
-                for peer in rx.neighbors() {
-                    spawn_sync(inner.node(), server, peer);
+                let node = inner.node();
+                let mut peers: Vec<_> = rx.neighbors().collect();
+                if peers.is_empty() {
+                    // Alone here: ask peers we have seen before directly, in
+                    // case the server was deleted while we were away.
+                    peers = node.store(|s| s.peers(server, BOOTSTRAP_PEERS)).unwrap_or_default();
+                }
+                for peer in peers {
+                    spawn_sync(node.clone(), server, peer);
                 }
                 continue;
             }
         };
         let Some(inner) = inner.upgrade() else { return };
         let node = inner.node();
+        // Deleted, and only lingering so gossip can pass that on.
+        if node.store(|s| s.deletion(server)).ok().flatten().is_some() {
+            continue;
+        }
         let event = match event {
             Some(Ok(event)) => event,
             Some(Err(err)) => {
@@ -556,6 +734,7 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
                     Err(err) => debug!(%server, "bad update: {err}"),
                 },
                 Ok(Wire::Presence(presence)) => node.on_presence(server, presence),
+                Ok(Wire::Delete(bytes)) => node.on_deletion(server, &bytes),
                 Err(_) => debug!(%server, "ignoring undecodable gossip message"),
             },
             GossipEvent::Lagged => {
@@ -591,13 +770,28 @@ impl Node {
         let version = self.store(|s| s.version(server))?;
         let conn = self.inner.endpoint.connect(peer, SYNC_ALPN).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
-        let request = postcard::to_stdvec(&SyncRequest { server, version })?;
+        let request = postcard::to_stdvec(&SyncRequest {
+            server,
+            version,
+            flags: SYNC_V2,
+        })?;
         send.write_all(&request).await?;
         send.finish()?;
         let response = recv.read_to_end(MAX_SYNC_RESPONSE).await?;
         conn.close(0u32.into(), b"done");
-        if !response.is_empty() {
-            self.import(server, &response)?;
+        let history = match response.strip_prefix(SYNC_RESPONSE_MAGIC) {
+            Some(rest) => match postcard::from_bytes::<SyncResponse>(rest)? {
+                SyncResponse::History(history) => history,
+                SyncResponse::Deleted(deletion) => {
+                    self.on_deletion(server, &deletion);
+                    return Ok(());
+                }
+            },
+            // An older peer: bare history.
+            None => response,
+        };
+        if !history.is_empty() {
+            self.import(server, &history)?;
         }
         Ok(())
     }
@@ -609,6 +803,34 @@ fn spawn_sync(node: Node, server: ServerId, peer: EndpointId) {
             debug!(%server, peer = %peer.fmt_short(), "sync failed: {err:#}");
         }
     });
+}
+
+impl Node {
+    /// Answers a sync request: the history the requester lacks, or, for a
+    /// requester that understands it, the server's deletion.
+    fn sync_response(&self, request: &[u8]) -> Result<Vec<u8>> {
+        let (v2, server, version) = match postcard::from_bytes::<SyncRequest>(request) {
+            Ok(req) => (req.flags & SYNC_V2 != 0, req.server, req.version),
+            Err(_) => {
+                let req: SyncRequestV1 = postcard::from_bytes(request)?;
+                (false, req.server, req.version)
+            }
+        };
+        // Only answer for servers we are in, or that we saw deleted. Knowing
+        // the server id is what makes someone a member.
+        let response = if v2 && let Some(deletion) = self.store(|s| s.deletion(server))? {
+            SyncResponse::Deleted(deletion.to_bytes())
+        } else {
+            let history = self.store(|s| s.export_since(server, &version))?;
+            if !v2 {
+                return Ok(history);
+            }
+            SyncResponse::History(history)
+        };
+        let mut out = SYNC_RESPONSE_MAGIC.to_vec();
+        out.extend(postcard::to_stdvec(&response)?);
+        Ok(out)
+    }
 }
 
 /// Serves sync requests: replies with the history the requester lacks.
@@ -627,11 +849,7 @@ impl ProtocolHandler for SyncHandler {
             .read_to_end(MAX_SYNC_REQUEST)
             .await
             .map_err(AcceptError::from_err)?;
-        let response = postcard::from_bytes::<SyncRequest>(&request)
-            .map_err(anyhow::Error::from)
-            // Only answer for servers we are in. Knowing the server id is
-            // what makes someone a member.
-            .and_then(|req| node.store(|s| s.export_since(req.server, &req.version)));
+        let response = node.sync_response(&request);
         match response {
             Ok(bytes) => {
                 send.write_all(&bytes)
