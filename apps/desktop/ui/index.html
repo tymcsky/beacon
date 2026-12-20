@@ -17,6 +17,7 @@
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-user-plus" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M19 8v6M16 11h6"/></g></symbol>
     <symbol id="i-users" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M16 4a4 4 0 0 1 0 8M22 21a7 7 0 0 0-4-6.3"/></g></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><g fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></g></symbol>
     <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M3.4 20.4 21 12 3.4 3.6 3.4 10l12.6 2-12.6 2z" fill="currentColor"/></symbol>
@@ -81,7 +82,7 @@
     <header class="topbar">
       <span id="server-avatar" class="avatar square"></span>
       <div class="topbar-title">
-        <button id="server-menu-btn" class="title-btn" aria-haspopup="menu" aria-expanded="false" disabled>
+        <button id="server-menu-btn" class="title-btn" title="Server options" aria-haspopup="menu" aria-expanded="false" disabled>
           <span id="server-name">Welcome to Beacon</span>
           <svg class="icon sm"><use href="#i-chevron"/></svg>
         </button>
@@ -89,10 +90,14 @@
       </div>
       <div id="server-menu" class="menu" role="menu" hidden>
         <button role="menuitem" data-action="invite"><svg class="icon"><use href="#i-user-plus"/></svg> Invite friends</button>
+        <button role="menuitem" data-action="settings"><svg class="icon"><use href="#i-gear"/></svg> Server settings</button>
         <button role="menuitem" data-action="leave" class="danger"><svg class="icon"><use href="#i-logout"/></svg> Leave server</button>
         <button role="menuitem" data-action="delete" class="danger" hidden><svg class="icon"><use href="#i-trash"/></svg> Delete server</button>
       </div>
       <div class="topbar-actions">
+        <button id="server-options" class="icon-btn" title="Server settings" aria-label="Server settings" aria-haspopup="dialog" disabled>
+          <svg class="icon"><use href="#i-gear"/></svg>
+        </button>
         <button id="invite" class="icon-btn" title="Invite friends" aria-label="Invite friends" disabled>
           <svg class="icon"><use href="#i-user-plus"/></svg>
         </button>
@@ -276,9 +281,42 @@
     </form>
   </dialog>
 
+  <dialog id="server-settings" class="settings">
+    <h2>Server settings</h2>
+    <div class="server-summary">
+      <span id="ss-avatar" class="avatar square lg" aria-hidden="true"></span>
+      <div class="member-text">
+        <div id="ss-name" class="ss-name"></div>
+        <div id="ss-creator" class="muted small"></div>
+      </div>
+      <button type="button" id="ss-invite" class="btn sm"><svg class="icon"><use href="#i-user-plus"/></svg> Invite</button>
+    </div>
+    <div class="settings-section">Members — <span id="ss-count"></span></div>
+    <ul id="ss-members" class="ss-members"></ul>
+    <div class="settings-section">Leave or delete</div>
+    <div class="ss-action">
+      <div>
+        <div class="ss-action-title">Leave server</div>
+        <p class="muted small">Removes it and its history from this device. Friends see that you left, and you can come back with an invite.</p>
+      </div>
+      <button type="button" id="ss-leave" class="btn sm danger-outline">Leave</button>
+    </div>
+    <div class="ss-action" id="ss-delete-row" hidden>
+      <div>
+        <div class="ss-action-title">Delete server</div>
+        <p class="muted small" id="ss-delete-why">Deletes it and its history for everyone. Friends who are offline lose it the next time they connect. This can't be undone.</p>
+      </div>
+      <button type="button" id="ss-delete" class="btn sm danger">Delete</button>
+    </div>
+    <p class="muted small" id="ss-no-delete" hidden></p>
+    <div class="row">
+      <button type="button" class="btn ghost" data-close>Close</button>
+    </div>
+  </dialog>
+
   <dialog id="leave-dialog">
     <h2>Leave <span id="leave-name"></span>?</h2>
-    <p class="muted">Its history is deleted from this device. Friends keep their copies, and you can rejoin with an invite.</p>
+    <p class="muted">Its history is deleted from this device, and friends see that you left. They keep their copies, and you can rejoin with an invite.</p>
     <div class="row">
       <button id="confirm-leave" class="btn danger">Leave</button>
       <button class="btn ghost" data-close>Cancel</button>

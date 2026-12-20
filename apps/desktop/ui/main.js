@@ -13,6 +13,7 @@ const state = {
   seen: new Set(), // message ids shown in the current feed
   unread: new Set(), // server ids with messages not yet seen
   members: new Map(), // author id -> { name, last } for the current server
+  roster: null, // the current server's settings info, with join and leave records
   avatars: new Map(), // person id -> hash of their profile photo in the media store
   view: localStorage.getItem("beacon.view") === "call" ? "call" : "chat", // what the main area shows
   // Servers whose text chat / call entries are shown in the sidebar.
@@ -148,6 +149,13 @@ function renderServers() {
       if (active || !open) toggleExpanded(s.id, !open);
       if (!active) selectServer(s.id);
     });
+    // Right-click a server for its menu (invite, leave, delete).
+    b.addEventListener("contextmenu", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!active) await selectServer(s.id);
+      openMenu();
+    });
     group.append(b);
 
     if (open) {
@@ -237,7 +245,7 @@ function renderHeader() {
     online.append(dot, n === 0 ? "Only you right now" : `${n} friend${n === 1 ? "" : "s"} online`);
   }
   online.classList.toggle("live", !!s && s.online > 0);
-  for (const id of ["invite", "server-menu-btn", "message-input", "send", "attach"]) $(id).disabled = !s;
+  for (const id of ["invite", "server-options", "server-menu-btn", "message-input", "send", "attach"]) $(id).disabled = !s;
   $("message-input").placeholder = s ? `Message ${s.name}` : "Message";
   $("stage").hidden = !s;
   $("empty").hidden = !!s;
@@ -387,6 +395,7 @@ async function loadMessages() {
     appendMessage(m);
   }
   if (state.view === "chat") markRead(id);
+  loadRoster();
   (firstNew ?? list.lastElementChild)?.scrollIntoView({ block: firstNew ? "center" : "end" });
 }
 
@@ -442,7 +451,16 @@ function renderMembers() {
   const s = currentServer();
   $("members").hidden = !s;
   if (!s) return;
-  const people = [...state.members.entries()].sort((a, b) => b[1].last - a[1].last);
+  // Posters, plus people who joined but haven't posted, minus people who
+  // left. Friends on versions without join records show once they post.
+  const all = new Map(state.members);
+  const roster = state.roster?.id === s.id ? state.roster.members : [];
+  for (const m of roster) {
+    if (m.id === state.me?.id) continue;
+    if (!m.joined) all.delete(m.id);
+    else if (!all.has(m.id)) all.set(m.id, { name: m.name, last: 0, joinedAt: m.at_ms });
+  }
+  const people = [...all.entries()].sort((a, b) => b[1].last - a[1].last);
   $("members-online").textContent = `Members — ${people.length}`;
   for (const [id, p] of people) {
     const me = id === state.me?.id;
@@ -465,7 +483,13 @@ function renderMembers() {
     if (twins.has(id)) name.append(" ", idTag(id));
     const sub = document.createElement("div");
     sub.className = "member-sub";
-    sub.textContent = me ? "You" : p.last ? `Last posted ${fmtTime(p.last)}` : "";
+    sub.textContent = me
+      ? "You"
+      : p.last
+        ? `Last posted ${fmtTime(p.last)}`
+        : p.joinedAt
+          ? `Joined ${fmtTime(p.joinedAt)}`
+          : "";
     text.append(name, sub);
     li.append(wrap, text);
     list.append(li);
@@ -573,14 +597,121 @@ function closeMenu() {
   $("server-menu-btn").setAttribute("aria-expanded", "false");
 }
 
+// Opens the server menu under the server name.
+function openMenu() {
+  const s = currentServer();
+  if (!s) return;
+  // Only the person who made a server can delete it.
+  const del = $("server-menu").querySelector('[data-action="delete"]');
+  del.hidden = !s.owned;
+  $("server-menu").hidden = false;
+  $("server-menu-btn").setAttribute("aria-expanded", "true");
+  $("server-menu").querySelector("button").focus();
+  // For older servers this depends on who posted first, which can change
+  // as history syncs, so ask again.
+  invoke("can_delete_server", { serverId: s.id })
+    .then((can) => {
+      s.owned = can;
+      if (currentServer() === s) del.hidden = !can;
+    })
+    .catch(() => {});
+}
+
 $("server-menu-btn").addEventListener("click", (e) => {
   e.stopPropagation();
-  const open = $("server-menu").hidden;
-  // Only the person who made a server can delete it.
-  $("server-menu").querySelector('[data-action="delete"]').hidden = !currentServer()?.owned;
-  $("server-menu").hidden = !open;
-  $("server-menu-btn").setAttribute("aria-expanded", String(open));
-  if (open) $("server-menu").querySelector("button").focus();
+  if ($("server-menu").hidden) openMenu();
+  else closeMenu();
+});
+$("server-options").addEventListener("click", () => openSettings());
+
+// ---- server settings ----
+
+// Shows the server's details, its members, and leave and delete.
+const openSettings = safe(async () => {
+  const id = state.current;
+  if (!id) return;
+  const info = await call("server_info", { serverId: id });
+  if (state.current !== id) return;
+  renderSettings(info);
+  if (!$("server-settings").open) $("server-settings").showModal();
+});
+
+function renderSettings(info) {
+  state.roster = info;
+  const s = currentServer();
+  if (s) s.owned = info.can_delete;
+  avatar($("ss-avatar"), info.id, info.name);
+  $("ss-name").textContent = info.name;
+  const creator = info.members.find((m) => m.id === info.creator_id);
+  $("ss-creator").textContent = info.legacy
+    ? "Made before Beacon kept track of who made servers"
+    : info.creator_id === state.me?.id
+      ? "You made this server"
+      : `Made by ${creator?.name ?? `#${info.creator_id.slice(0, 6)}`}`;
+  const joined = info.members.filter((m) => m.joined);
+  const left = info.members.filter((m) => !m.joined);
+  $("ss-count").textContent = String(joined.length);
+  const list = $("ss-members");
+  list.replaceChildren();
+  for (const m of [...joined, ...left]) {
+    const li = document.createElement("li");
+    li.className = "member" + (m.id === state.me?.id ? " me" : "") + (m.joined ? "" : " left");
+    const text = document.createElement("div");
+    text.className = "member-text";
+    const name = document.createElement("div");
+    name.className = "member-name";
+    name.textContent = m.name;
+    name.title = m.id;
+    if (m.id === info.creator_id) {
+      const badge = document.createElement("span");
+      badge.className = "ss-badge";
+      badge.textContent = "Creator";
+      name.append(badge);
+    }
+    const sub = document.createElement("div");
+    sub.className = "member-sub";
+    sub.textContent = m.joined
+      ? (m.id === state.me?.id ? "You · " : "") + `joined ${fmtTime(m.at_ms)}`
+      : `Left ${fmtTime(m.at_ms)}`;
+    text.append(name, sub);
+    li.append(newAvatar(m.id, m.name, "sm"), text);
+    list.append(li);
+  }
+  $("ss-delete-row").hidden = !info.can_delete;
+  $("ss-delete-why").textContent = info.legacy
+    ? "This server is from before Beacon kept track of who made it, so it lets whoever posted first delete it. That's you. Deletes it and its history for everyone, and friends who are offline lose it the next time they connect. This can't be undone."
+    : "Deletes it and its history for everyone. Friends who are offline lose it the next time they connect. This can't be undone.";
+  const noDelete = $("ss-no-delete");
+  noDelete.hidden = info.can_delete;
+  noDelete.textContent = info.legacy
+    ? "This server is from before Beacon kept track of who made it. Whoever posted first in it can delete it for everyone."
+    : "Only the person who made this server can delete it for everyone.";
+  renderMembers();
+}
+
+// Reloads who's in the current server, for the members list and settings.
+async function loadRoster() {
+  const id = state.current;
+  if (!id) return;
+  try {
+    const info = await invoke("server_info", { serverId: id });
+    if (state.current === id) renderSettings(info);
+  } catch {
+    // The server may have just been left or deleted.
+  }
+}
+
+$("ss-invite").addEventListener("click", () => {
+  $("server-settings").close();
+  openInvite();
+});
+$("ss-leave").addEventListener("click", () => {
+  $("server-settings").close();
+  openLeave();
+});
+$("ss-delete").addEventListener("click", () => {
+  $("server-settings").close();
+  openDelete();
 });
 $("server-menu").addEventListener("click", (e) => {
   const action = e.target.closest("[data-action]")?.dataset.action;
@@ -723,6 +854,10 @@ window.addEventListener("focus", () => {
 });
 
 listen("chat:reload", () => loadMessages());
+
+listen("server:members", ({ payload }) => {
+  if (payload.server_id === state.current) loadRoster();
+});
 
 listen("server:deleted", async ({ payload }) => {
   if (!state.servers.some((s) => s.id === payload.server_id)) return;

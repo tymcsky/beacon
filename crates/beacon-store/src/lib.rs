@@ -19,8 +19,8 @@ use std::{
 };
 
 use beacon_core::{
-    BlobHash, ChatMessage, MessageId, Profile, PublicKey, SecretKey, Server, ServerDeletion,
-    ServerId, ServerOwner,
+    BlobHash, ChatMessage, LegacyServerDeletion, Membership, MessageId, Profile, PublicKey,
+    SecretKey, Server, ServerDeletion, ServerId, ServerOwner,
 };
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -29,6 +29,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub const COMPACT_AFTER: i64 = 200;
 
 const MESSAGES: &str = "messages";
+/// Map of signed [`Membership`] records, by [`Membership::key`]. Versions
+/// from before it only read [`MESSAGES`], and sync this along untouched.
+const MEMBERS: &str = "members";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -59,6 +62,8 @@ pub struct Imported {
     /// When a peer overwrote or removed messages this device knows, the
     /// update that puts them back. Send it to the other peers.
     pub repair: Option<Vec<u8>>,
+    /// True when someone's join or leave record arrived.
+    pub members_changed: bool,
 }
 
 /// A person's newest known profile, and where its photo stands here.
@@ -258,6 +263,10 @@ impl Store {
                  PRIMARY KEY (server_id, id)
              );
              CREATE TABLE IF NOT EXISTS deleted_servers (
+                 id         BLOB PRIMARY KEY,
+                 deletion   BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS deleted_legacy_servers (
                  id         BLOB PRIMARY KEY,
                  deletion   BLOB NOT NULL
              );
@@ -483,6 +492,70 @@ impl Store {
         Ok(bytes.and_then(|b| ServerDeletion::from_bytes(&b).ok()))
     }
 
+    /// Who wrote the first message in a server's feed, as far as this
+    /// device has seen. Servers from before creators were recorded treat
+    /// them as the creator.
+    pub fn first_author(&mut self, server: ServerId) -> Result<Option<PublicKey>> {
+        Ok(self
+            .feed(server)?
+            .messages
+            .values()
+            .next()
+            .map(|m| m.author))
+    }
+
+    /// True when `key` may delete `server` for everyone: it is the
+    /// server's recorded creator or, for a server from before creators were
+    /// recorded, the author of its first message.
+    pub fn can_delete(&mut self, server: &Server, key: &PublicKey) -> Result<bool> {
+        if server.owner.is_some() {
+            return Ok(server.is_owned_by(key));
+        }
+        Ok(self.first_author(server.id)?.as_ref() == Some(key))
+    }
+
+    /// Records the deletion of a server from before creators were recorded,
+    /// and removes it. Refused unless the server is one, this device has
+    /// it, and the deletion is by the author of its first message.
+    pub fn delete_legacy_server(&mut self, deletion: &LegacyServerDeletion) -> Result<()> {
+        deletion.verify()?;
+        let server = self
+            .servers()?
+            .into_iter()
+            .find(|s| s.id == deletion.server)
+            .ok_or(Error::UnknownServer(deletion.server))?;
+        if server.owner.is_some() || !self.can_delete(&server, &deletion.by)? {
+            return Err(beacon_core::Error::BadSignature.into());
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO deleted_legacy_servers (id, deletion) VALUES (?1, ?2)",
+            params![&server.id.0[..], deletion.to_bytes()],
+        )?;
+        self.conn
+            .execute("DELETE FROM servers WHERE id = ?1", [&server.id.0[..]])?;
+        self.feeds.remove(&server.id);
+        Ok(())
+    }
+
+    /// The deletion of a server from before creators were recorded, if this
+    /// device accepted one.
+    pub fn legacy_deletion(&self, server: ServerId) -> Result<Option<LegacyServerDeletion>> {
+        let bytes: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT deletion FROM deleted_legacy_servers WHERE id = ?1",
+                [&server.0[..]],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(bytes.and_then(|b| LegacyServerDeletion::from_bytes(&b).ok()))
+    }
+
+    /// True when the server was deleted for everyone, in either way.
+    pub fn is_deleted(&self, server: ServerId) -> Result<bool> {
+        Ok(self.deletion(server)?.is_some() || self.legacy_deletion(server)?.is_some())
+    }
+
     /// Leaves a server and deletes its history from this device.
     pub fn remove_server(&mut self, server: ServerId) -> Result<()> {
         self.conn
@@ -669,15 +742,66 @@ impl Store {
     /// Merges history from another peer: a live update or a sync response.
     pub fn import(&mut self, server: ServerId, bytes: &[u8]) -> Result<Imported> {
         let feed = self.feed(server)?;
+        let members_before = feed.doc.get_map(MEMBERS).len();
         let status = feed.doc.import(bytes)?;
         let pending = status.pending.is_some();
+        let members_changed = feed.doc.get_map(MEMBERS).len() != members_before;
         let (new_messages, repair) = self.scan(server)?;
         self.persist(server)?;
         Ok(Imported {
             new_messages,
             pending,
             repair,
+            members_changed,
         })
+    }
+
+    /// Adds a join or leave record written on this device. Returns the CRDT
+    /// update to broadcast to the other peers.
+    pub fn record_membership(&mut self, record: &Membership) -> Result<Vec<u8>> {
+        record.verify()?;
+        let feed = self.feed(record.server)?;
+        let before = feed.doc.oplog_vv();
+        feed.doc
+            .get_map(MEMBERS)
+            .insert(&record.key(), record.to_bytes())?;
+        feed.doc.commit();
+        let update = feed.doc.export(ExportMode::updates(&before))?;
+        self.persist(record.server)?;
+        Ok(update)
+    }
+
+    /// Each person's newest valid join or leave record in a server, ordered
+    /// by name. People who never wrote one (versions from before records)
+    /// aren't listed.
+    pub fn members(&mut self, server: ServerId) -> Result<Vec<Membership>> {
+        let feed = self.feed(server)?;
+        let LoroValue::Map(map) = feed.doc.get_map(MEMBERS).get_value() else {
+            return Ok(Vec::new());
+        };
+        let mut newest: HashMap<PublicKey, Membership> = HashMap::new();
+        for (key, value) in map.iter() {
+            let LoroValue::Binary(bytes) = value else {
+                continue;
+            };
+            // Anyone can write to the doc: keep only records signed by
+            // their member, for this server, under their own key.
+            let Ok(record) = Membership::from_bytes(bytes) else {
+                continue;
+            };
+            if record.server != server || record.key() != *key {
+                continue;
+            }
+            match newest.get(&record.member) {
+                Some(have) if !record.supersedes(have) => {}
+                _ => {
+                    newest.insert(record.member, record);
+                }
+            }
+        }
+        let mut out: Vec<_> = newest.into_values().collect();
+        out.sort_by_key(|m| m.name.to_lowercase());
+        Ok(out)
     }
 
     /// This peer's version of a feed, to send to a peer we sync with.
@@ -940,6 +1064,94 @@ mod tests {
         assert_eq!(store.servers().unwrap(), vec![kept]);
         assert!(store.messages(s.id, 10).is_err());
         assert_eq!(store.deletion(s.id).unwrap().unwrap().server(), s.id);
+    }
+
+    #[test]
+    fn joins_and_leaves_converge() {
+        let (mut a, mut b) = (
+            Store::open_in_memory().unwrap(),
+            Store::open_in_memory().unwrap(),
+        );
+        let s = server(&mut a);
+        b.add_server(&s).unwrap();
+        let (ka, kb) = (a.secret_key().unwrap(), b.secret_key().unwrap());
+        a.record_membership(&Membership::new(&ka, s.id, "alice", true, 1).unwrap())
+            .unwrap();
+        b.record_membership(&Membership::new(&kb, s.id, "bob", true, 2).unwrap())
+            .unwrap();
+        // Bob leaves while they are apart, then both sync.
+        b.record_membership(&Membership::new(&kb, s.id, "bob", false, 3).unwrap())
+            .unwrap();
+        let to_b = a.export_since(s.id, &b.version(s.id).unwrap()).unwrap();
+        let to_a = b.export_since(s.id, &a.version(s.id).unwrap()).unwrap();
+        assert!(b.import(s.id, &to_b).unwrap().members_changed);
+        assert!(a.import(s.id, &to_a).unwrap().members_changed);
+        let state = |st: &mut Store| -> Vec<(String, bool)> {
+            st.members(s.id)
+                .unwrap()
+                .into_iter()
+                .map(|m| (m.name, m.joined))
+                .collect()
+        };
+        assert_eq!(
+            state(&mut a),
+            [("alice".into(), true), ("bob".into(), false)]
+        );
+        assert_eq!(state(&mut a), state(&mut b));
+        // Bob rejoins: his newer record wins everywhere.
+        let update = b
+            .record_membership(&Membership::new(&kb, s.id, "bob", true, 4).unwrap())
+            .unwrap();
+        a.import(s.id, &update).unwrap();
+        assert_eq!(
+            state(&mut a),
+            [("alice".into(), true), ("bob".into(), true)]
+        );
+        // Nobody can write a record for someone else.
+        let mut forged = Membership::new(&ka, s.id, "bob", false, 9).unwrap();
+        forged.member = kb.public();
+        let feed = a.feed(s.id).unwrap();
+        feed.doc
+            .get_map(MEMBERS)
+            .insert(&forged.key(), forged.to_bytes())
+            .unwrap();
+        feed.doc.commit();
+        assert_eq!(
+            state(&mut a),
+            [("alice".into(), true), ("bob".into(), true)]
+        );
+    }
+
+    #[test]
+    fn first_poster_deletes_an_old_server() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (creator, friend) = (SecretKey::generate(), SecretKey::generate());
+        let s = Server {
+            id: ServerId::random(),
+            name: "old".into(),
+            owner: None,
+        };
+        store.add_server(&s).unwrap();
+        // No messages yet: nobody can.
+        assert!(!store.can_delete(&s, &creator.public()).unwrap());
+        store.append(&msg(&creator, &s, "first", 1)).unwrap();
+        store.append(&msg(&friend, &s, "second", 2)).unwrap();
+        assert!(store.can_delete(&s, &creator.public()).unwrap());
+        assert!(!store.can_delete(&s, &friend.public()).unwrap());
+        let by_friend = LegacyServerDeletion::new(&friend, s.id, 9);
+        assert!(store.delete_legacy_server(&by_friend).is_err());
+        assert_eq!(store.servers().unwrap().len(), 1);
+        let by_creator = LegacyServerDeletion::new(&creator, s.id, 9);
+        store.delete_legacy_server(&by_creator).unwrap();
+        assert!(store.servers().unwrap().is_empty());
+        assert!(store.is_deleted(s.id).unwrap());
+        // A server with a recorded creator can't be deleted this way.
+        let owned = server(&mut store);
+        let key = store.secret_key().unwrap();
+        store.append(&msg(&key, &owned, "hi", 1)).unwrap();
+        let d = LegacyServerDeletion::new(&key, owned.id, 9);
+        assert!(store.delete_legacy_server(&d).is_err());
+        assert!(store.can_delete(&owned, &key.public()).unwrap());
     }
 
     #[test]
