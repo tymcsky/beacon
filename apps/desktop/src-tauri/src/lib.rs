@@ -11,6 +11,7 @@
 mod call;
 mod logs;
 mod media;
+mod ptt;
 mod updater;
 
 use beacon_core::{ChatMessage, Server, ServerId};
@@ -436,6 +437,7 @@ pub fn run() {
             forward_events(app.handle().clone(), node.clone());
             app.manage(node);
             updater::spawn(app.handle().clone());
+            ptt::spawn(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -480,6 +482,8 @@ pub fn run() {
             call::watch,
             call::request_keyframe,
             call::ui_log,
+            ptt::set_push_to_talk,
+            ptt::ptt_local_key,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Beacon")

@@ -242,6 +242,27 @@
         <input type="checkbox" id="ns-input" checked />
         <span>Noise suppression<span class="muted"> · filters keyboard, fans and background noise from your mic</span></span>
       </label>
+      <div class="field">Input mode
+        <div class="seg" role="radiogroup" aria-label="Input mode">
+          <label><input type="radio" name="input-mode" value="vad" checked /> Voice activity</label>
+          <label><input type="radio" name="input-mode" value="ptt" /> Push to talk</label>
+        </div>
+      </div>
+      <div id="ptt-options" hidden>
+        <div class="field">Push-to-talk key
+          <div class="ptt-key-row">
+            <button type="button" class="btn sm" id="ptt-key">Set key</button>
+            <span class="muted small" id="ptt-key-hint">Works while a game is focused. Mouse side buttons work too.</span>
+          </div>
+        </div>
+        <label class="field"><span>Release delay <span class="muted" id="ptt-delay-value"></span></span>
+          <input type="range" id="ptt-delay" min="0" max="1000" step="20" value="200" />
+        </label>
+      </div>
+      <label class="check">
+        <input type="checkbox" id="typing-input" checked />
+        <span>Suppress keyboard clicks<span class="muted"> · keeps typing and key presses off the call when you're not talking</span></span>
+      </label>
       <div class="settings-section">Video</div>
       <label class="field">Camera
         <select id="camera-select"></select>
