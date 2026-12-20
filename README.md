@@ -1,7 +1,7 @@
 # Beacon
 
-A peer-to-peer, simplified Discord written in Rust, built for gaming with a
-group of friends: group video chat and screensharing first, text second.
+A peer-to-peer group chat app written in Rust, built for gaming with a group
+of friends: group video chat and screensharing first, text second.
 
 ## Scope
 
@@ -18,7 +18,7 @@ group of friends: group video chat and screensharing first, text second.
 | Video and screenshare | WebCodecs in the webview, iroh QUIC | Hardware H.264 encode/decode where available; frames ride the same iroh connections as everything else |
 | Photos, GIFs, videos | `iroh-blobs` | BLAKE3-verified blob transfer between peers; every peer that has a file can serve it |
 | Storage and sync | `loro`, `rusqlite` | CRDTs merge offline edits without conflicts; SQLite for local persistence |
-| Desktop UI | Tauri v2 | Discord-style HTML/CSS/JS frontend in a native webview, backed by the Rust crates; no web hosting needed |
+| Desktop UI | Tauri v2 | HTML/CSS/JS frontend in a native webview, backed by the Rust crates; no web hosting needed |
 
 ## Workspace layout
 
@@ -51,6 +51,17 @@ cargo build                      # whole workspace
 cargo install tauri-cli --version "^2"
 cd apps/desktop/src-tauri
 cargo tauri dev                  # run the desktop app
+```
+
+### Releasing
+
+Pushing a version tag builds the Windows installer on GitHub Actions and
+publishes it on the repo's Releases page (`.github/workflows/release.yml`).
+Bump `version` in `Cargo.toml` and `apps/desktop/src-tauri/tauri.conf.json`,
+merge to `main`, then:
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
 ```
 
 ### Logs
@@ -132,7 +143,7 @@ Built for low latency and low bandwidth:
   (learning only from speech, with a soft limiter for shouts). Between words
   the gate fades out and then sends nothing at all, so a silent caller costs
   nothing. Speech is 20 ms **fullband (20 kHz) Opus at 64 kbps**, complexity
-  10, the rate Discord uses by default. In-band FEC is sized to the loss
+  10, a common rate for voice chat. In-band FEC is sized to the loss
   listeners actually report (each measures it and tells the sender; the
   encoder protects for the worst), and is off on a clean link so every bit
   goes to quality. Frames are sent as **QUIC datagrams**:
