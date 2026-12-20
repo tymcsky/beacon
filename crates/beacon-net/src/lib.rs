@@ -28,7 +28,8 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use beacon_core::{
-    Attachment, ChatMessage, PublicKey, Server, ServerDeletion, ServerId, ServerOwner,
+    Attachment, ChatMessage, LegacyServerDeletion, PublicKey, Server, ServerDeletion, ServerId,
+    ServerOwner,
 };
 use beacon_store::Store;
 use bytes::Bytes;
@@ -128,6 +129,10 @@ enum Wire {
     /// Someone's profile (an encoded [`beacon_core::Profile`]). Versions
     /// from before profiles can't decode this and ignore it.
     Profile(Vec<u8>),
+    /// A server from before creators were recorded was deleted by the
+    /// author of its first message (an encoded
+    /// [`beacon_core::LegacyServerDeletion`]).
+    DeleteLegacy(Vec<u8>),
 }
 
 /// A sync request. Older peers send only the server and version and ignore
@@ -157,6 +162,9 @@ enum SyncResponse {
     History(Vec<u8>),
     /// The server was deleted (an encoded [`ServerDeletion`]).
     Deleted(Vec<u8>),
+    /// The server, from before creators were recorded, was deleted (an
+    /// encoded [`beacon_core::LegacyServerDeletion`]).
+    DeletedLegacy(Vec<u8>),
 }
 
 /// An invite to a server: its id, name and owner, plus peers to connect to.
@@ -446,7 +454,7 @@ impl Node {
             }
         }
         let server = ticket.server;
-        if self.store(|s| s.deletion(server.id))?.is_some() {
+        if self.store(|s| s.is_deleted(server.id))? {
             bail!("{} was deleted by the person who made it", server.name);
         }
         let added = self.store(|s| {
@@ -489,6 +497,14 @@ impl Node {
         self.store(|s| s.remove_server(server))
     }
 
+    /// True when this peer may delete `server` for everyone: it made the
+    /// server or, for a server from before creators were recorded, wrote
+    /// its first message.
+    pub fn can_delete(&self, server: &Server) -> bool {
+        let me = self.id();
+        self.store(|s| s.can_delete(server, &me)).unwrap_or(false)
+    }
+
     /// Deletes a server for every member. Only its creator can.
     pub async fn delete_server(&self, server: ServerId) -> Result<()> {
         let info = self
@@ -496,15 +512,21 @@ impl Node {
             .into_iter()
             .find(|s| s.id == server)
             .ok_or_else(|| anyhow!("unknown server {server}"))?;
-        let owner = match info.owner {
-            Some(owner) if info.is_owned_by(&self.id()) => owner,
-            _ => bail!("only the person who made {} can delete it", info.name),
+        if !self.can_delete(&info) {
+            bail!("only the person who made {} can delete it", info.name);
+        }
+        let key = self.inner.endpoint.secret_key();
+        let now = beacon_core::now_ms();
+        let (wire, deletion) = match info.owner {
+            Some(owner) => {
+                let d = ServerDeletion::new(key, owner, now)?;
+                (Wire::Delete(d.to_bytes()), Ok(d))
+            }
+            None => {
+                let d = LegacyServerDeletion::new(key, server, now);
+                (Wire::DeleteLegacy(d.to_bytes()), Err(d))
+            }
         };
-        let deletion = ServerDeletion::new(
-            self.inner.endpoint.secret_key(),
-            owner,
-            beacon_core::now_ms(),
-        )?;
         let sender = self
             .inner
             .topics
@@ -513,7 +535,7 @@ impl Node {
             .get(&server)
             .map(|t| t.sender.clone());
         if let Some(sender) = sender {
-            let wire = postcard::to_stdvec(&Wire::Delete(deletion.to_bytes()))?;
+            let wire = postcard::to_stdvec(&wire)?;
             // Members who miss this hear it at their next sync with anyone
             // who did.
             if let Err(err) = sender.broadcast(Bytes::from(wire)).await {
@@ -521,8 +543,48 @@ impl Node {
             }
         }
         self.forget_server(server, true);
-        self.store(|s| s.delete_server(&deletion))?;
+        match deletion {
+            Ok(d) => self.store(|s| s.delete_server(&d).map(|_| ()))?,
+            Err(d) => self.store(|s| s.delete_legacy_server(&d))?,
+        }
         Ok(())
+    }
+
+    /// Applies the deletion of a server from before creators were
+    /// recorded, heard from a peer. Ignored unless it is valid, for
+    /// `server`, and by the author of the server's first message.
+    fn on_legacy_deletion(&self, server: ServerId, bytes: &[u8]) {
+        let deletion = match LegacyServerDeletion::from_bytes(bytes) {
+            Ok(d) if d.server == server => d,
+            _ => {
+                debug!(%server, "ignoring invalid deletion");
+                return;
+            }
+        };
+        let Some(info) = self
+            .servers()
+            .ok()
+            .and_then(|all| all.into_iter().find(|s| s.id == server))
+        else {
+            return;
+        };
+        if !self
+            .store(|s| s.can_delete(&info, &deletion.by))
+            .unwrap_or(false)
+        {
+            debug!(%server, "ignoring deletion by someone who didn't make the server");
+            return;
+        }
+        self.forget_server(server, true);
+        match self.store(|s| s.delete_legacy_server(&deletion)) {
+            Ok(()) => {
+                let _ = self.inner.events.send(Event::ServerDeleted {
+                    server,
+                    name: info.name,
+                });
+            }
+            Err(err) => warn!(%server, "could not delete server: {err:#}"),
+        }
     }
 
     /// Applies an owner's deletion heard from a peer. Ignores it unless it
@@ -722,7 +784,7 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
         let Some(inner) = inner.upgrade() else { return };
         let node = inner.node();
         // Deleted, and only lingering so gossip can pass that on.
-        if node.store(|s| s.deletion(server)).ok().flatten().is_some() {
+        if node.store(|s| s.is_deleted(server)).unwrap_or(false) {
             continue;
         }
         let event = match event {
@@ -754,6 +816,7 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
                 },
                 Ok(Wire::Presence(presence)) => node.on_presence(server, presence),
                 Ok(Wire::Delete(bytes)) => node.on_deletion(server, &bytes),
+                Ok(Wire::DeleteLegacy(bytes)) => node.on_legacy_deletion(server, &bytes),
                 Ok(Wire::Profile(bytes)) => node.on_profile(server, &bytes),
                 Err(_) => debug!(%server, "ignoring undecodable gossip message"),
             },
@@ -825,6 +888,10 @@ impl Node {
                     self.on_deletion(server, &deletion);
                     return Ok(());
                 }
+                SyncResponse::DeletedLegacy(deletion) => {
+                    self.on_legacy_deletion(server, &deletion);
+                    return Ok(());
+                }
             },
             // An older peer: bare history.
             None => response,
@@ -859,6 +926,8 @@ impl Node {
         // the server id is what makes someone a member.
         let response = if v2 && let Some(deletion) = self.store(|s| s.deletion(server))? {
             SyncResponse::Deleted(deletion.to_bytes())
+        } else if v2 && let Some(deletion) = self.store(|s| s.legacy_deletion(server))? {
+            SyncResponse::DeletedLegacy(deletion.to_bytes())
         } else {
             let history = self.store(|s| s.export_since(server, &version))?;
             if !v2 {

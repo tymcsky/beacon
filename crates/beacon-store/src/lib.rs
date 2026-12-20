@@ -19,8 +19,8 @@ use std::{
 };
 
 use beacon_core::{
-    BlobHash, ChatMessage, MessageId, Profile, PublicKey, SecretKey, Server, ServerDeletion,
-    ServerId, ServerOwner,
+    BlobHash, ChatMessage, LegacyServerDeletion, MessageId, Profile, PublicKey, SecretKey, Server,
+    ServerDeletion, ServerId, ServerOwner,
 };
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -261,6 +261,10 @@ impl Store {
                  id         BLOB PRIMARY KEY,
                  deletion   BLOB NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS deleted_legacy_servers (
+                 id         BLOB PRIMARY KEY,
+                 deletion   BLOB NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS profiles (
                  peer_id    BLOB PRIMARY KEY,
                  profile    BLOB NOT NULL,
@@ -481,6 +485,70 @@ impl Store {
             )
             .optional()?;
         Ok(bytes.and_then(|b| ServerDeletion::from_bytes(&b).ok()))
+    }
+
+    /// Who wrote the first message in a server's feed, as far as this
+    /// device has seen. Servers from before creators were recorded treat
+    /// them as the creator.
+    pub fn first_author(&mut self, server: ServerId) -> Result<Option<PublicKey>> {
+        Ok(self
+            .feed(server)?
+            .messages
+            .values()
+            .next()
+            .map(|m| m.author))
+    }
+
+    /// True when `key` may delete `server` for everyone: it is the
+    /// server's recorded creator or, for a server from before creators were
+    /// recorded, the author of its first message.
+    pub fn can_delete(&mut self, server: &Server, key: &PublicKey) -> Result<bool> {
+        if server.owner.is_some() {
+            return Ok(server.is_owned_by(key));
+        }
+        Ok(self.first_author(server.id)?.as_ref() == Some(key))
+    }
+
+    /// Records the deletion of a server from before creators were recorded,
+    /// and removes it. Refused unless the server is one, this device has
+    /// it, and the deletion is by the author of its first message.
+    pub fn delete_legacy_server(&mut self, deletion: &LegacyServerDeletion) -> Result<()> {
+        deletion.verify()?;
+        let server = self
+            .servers()?
+            .into_iter()
+            .find(|s| s.id == deletion.server)
+            .ok_or(Error::UnknownServer(deletion.server))?;
+        if server.owner.is_some() || !self.can_delete(&server, &deletion.by)? {
+            return Err(beacon_core::Error::BadSignature.into());
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO deleted_legacy_servers (id, deletion) VALUES (?1, ?2)",
+            params![&server.id.0[..], deletion.to_bytes()],
+        )?;
+        self.conn
+            .execute("DELETE FROM servers WHERE id = ?1", [&server.id.0[..]])?;
+        self.feeds.remove(&server.id);
+        Ok(())
+    }
+
+    /// The deletion of a server from before creators were recorded, if this
+    /// device accepted one.
+    pub fn legacy_deletion(&self, server: ServerId) -> Result<Option<LegacyServerDeletion>> {
+        let bytes: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT deletion FROM deleted_legacy_servers WHERE id = ?1",
+                [&server.0[..]],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(bytes.and_then(|b| LegacyServerDeletion::from_bytes(&b).ok()))
+    }
+
+    /// True when the server was deleted for everyone, in either way.
+    pub fn is_deleted(&self, server: ServerId) -> Result<bool> {
+        Ok(self.deletion(server)?.is_some() || self.legacy_deletion(server)?.is_some())
     }
 
     /// Leaves a server and deletes its history from this device.
@@ -940,6 +1008,38 @@ mod tests {
         assert_eq!(store.servers().unwrap(), vec![kept]);
         assert!(store.messages(s.id, 10).is_err());
         assert_eq!(store.deletion(s.id).unwrap().unwrap().server(), s.id);
+    }
+
+    #[test]
+    fn first_poster_deletes_an_old_server() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (creator, friend) = (SecretKey::generate(), SecretKey::generate());
+        let s = Server {
+            id: ServerId::random(),
+            name: "old".into(),
+            owner: None,
+        };
+        store.add_server(&s).unwrap();
+        // No messages yet: nobody can.
+        assert!(!store.can_delete(&s, &creator.public()).unwrap());
+        store.append(&msg(&creator, &s, "first", 1)).unwrap();
+        store.append(&msg(&friend, &s, "second", 2)).unwrap();
+        assert!(store.can_delete(&s, &creator.public()).unwrap());
+        assert!(!store.can_delete(&s, &friend.public()).unwrap());
+        let by_friend = LegacyServerDeletion::new(&friend, s.id, 9);
+        assert!(store.delete_legacy_server(&by_friend).is_err());
+        assert_eq!(store.servers().unwrap().len(), 1);
+        let by_creator = LegacyServerDeletion::new(&creator, s.id, 9);
+        store.delete_legacy_server(&by_creator).unwrap();
+        assert!(store.servers().unwrap().is_empty());
+        assert!(store.is_deleted(s.id).unwrap());
+        // A server with a recorded creator can't be deleted this way.
+        let owned = server(&mut store);
+        let key = store.secret_key().unwrap();
+        store.append(&msg(&key, &owned, "hi", 1)).unwrap();
+        let d = LegacyServerDeletion::new(&key, owned.id, 9);
+        assert!(store.delete_legacy_server(&d).is_err());
+        assert!(store.can_delete(&owned, &key.public()).unwrap());
     }
 
     #[test]
