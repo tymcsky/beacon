@@ -245,15 +245,10 @@ button:disabled { cursor: default; }
 }
 .topbar .avatar { width: 40px; height: 40px; }
 .topbar-title { flex: 1; min-width: 0; }
-.title-btn {
-  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
-  font-size: 18px; font-weight: 700; padding: 1px 6px; margin-left: -6px; border-radius: var(--r-sm);
+.topbar .title {
+  margin: 0; padding: 1px 0; font-size: 18px; font-weight: 700;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.title-btn span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.title-btn .icon { color: var(--text-2); transition: transform 0.15s; }
-.title-btn:hover:not(:disabled) { background: var(--bg-3); }
-.title-btn[aria-expanded="true"] .icon { transform: rotate(180deg); }
-.title-btn:disabled .icon { display: none; }
 .subtitle { font-size: 12.5px; color: var(--text-2); display: flex; align-items: center; gap: 6px; }
 .subtitle .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-3); }
 .subtitle.live .dot { background: var(--green); }
@@ -823,8 +818,7 @@ dialog input:focus-visible, dialog textarea:focus-visible, .composer input:focus
 .dm-hint { font-size: 12.5px; color: var(--text-3); padding: 2px 8px; margin: 0; }
 .server.dm .avatar { border-radius: 50%; }
 .server.dm.active { background: var(--bg-3); color: var(--text); font-weight: 600; }
-.app.in-dm #invite, .app.in-dm #server-options, .app.in-dm #toggle-members,
-.app.in-dm .title-btn .icon { display: none; }
+.app.in-dm #invite, .app.in-dm #server-options, .app.in-dm #toggle-members { display: none; }
 .app.in-dm { grid-template-columns: var(--sidebar-w) minmax(0, 1fr) 0; }
 .app.in-dm .members { display: none; }
 .app.in-dm .topbar-actions { display: flex; }
