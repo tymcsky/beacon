@@ -47,11 +47,14 @@ use tracing::{debug, warn};
 
 pub mod avatar;
 pub mod call;
+pub mod chat;
 pub mod media;
 mod preview;
+pub use beacon_store::{FeedMessage, MessageState, Reaction};
 pub use call::{
     CALL_ALPN, Call, CallEvent, CallPeer, MediaSink, MediaState, Track, TrackInfo, VideoFrame,
 };
+pub use chat::{MAX_SEARCH_RESULTS, MentionReason};
 pub use media::{MEDIA_ALPN, MediaProgress};
 
 /// ALPN of the history sync protocol.
@@ -85,6 +88,15 @@ pub const DEFAULT_HISTORY: usize = 500;
 pub enum Event {
     /// A message was added to a feed, by us or by a peer.
     Message(ChatMessage),
+    /// A message was edited, reacted to, pinned or unpinned, by us or by a
+    /// peer. Carries its new state.
+    MessageChanged(FeedMessage),
+    /// A message from someone else mentions us, replies to us, or says
+    /// @everyone or @here. Sent once, after its [`Event::Message`].
+    Mention {
+        message: ChatMessage,
+        reason: MentionReason,
+    },
     /// The number of directly connected peers in a server changed.
     Peers { server: ServerId, online: usize },
     /// Something about calls changed.
@@ -723,6 +735,18 @@ impl Node {
         attachments: Vec<Attachment>,
         preview_urls: &[String],
     ) -> Result<ChatMessage> {
+        self.send_message(server, body, attachments, preview_urls, None, vec![])
+            .await
+    }
+
+    /// Signs a new message, keeping its media and fetching its previews.
+    pub(crate) async fn build_message(
+        &self,
+        server: ServerId,
+        body: &str,
+        attachments: Vec<Attachment>,
+        preview_urls: &[String],
+    ) -> Result<ChatMessage> {
         let name = self.display_name()?;
         let key = self.inner.endpoint.secret_key().clone();
         self.keep_attachments(server, &attachments).await?;
@@ -734,7 +758,7 @@ impl Node {
                 previews.push(p);
             }
         }
-        let msg = ChatMessage::with_media(
+        Ok(ChatMessage::with_media(
             &key,
             server,
             &name,
@@ -742,25 +766,7 @@ impl Node {
             attachments,
             previews,
             beacon_core::now_ms(),
-        )?;
-        let update = self.store(|s| s.append(&msg))?;
-        let sender = self
-            .inner
-            .topics
-            .lock()
-            .unwrap()
-            .get(&server)
-            .map(|t| t.sender.clone());
-        if let Some(sender) = sender {
-            let wire = postcard::to_stdvec(&Wire::Update(update))?;
-            // With no neighbors yet, the message stays local and goes out
-            // with the next sync.
-            if let Err(err) = sender.broadcast(Bytes::from(wire)).await {
-                warn!(%server, "broadcast failed: {err}");
-            }
-        }
-        let _ = self.inner.events.send(Event::Message(msg.clone()));
-        Ok(msg)
+        )?)
     }
 
     /// Stops networking. The store is closed when the last clone drops.
@@ -896,9 +902,10 @@ impl Node {
         if imported.members_changed {
             let _ = self.inner.events.send(Event::Members { server });
         }
-        for msg in imported.new_messages {
-            let _ = self.inner.events.send(Event::Message(msg));
+        for msg in &imported.new_messages {
+            let _ = self.inner.events.send(Event::Message(msg.clone()));
         }
+        self.announce_imported(server, &imported);
         if let Some(repair) = imported.repair {
             // Someone overwrote or removed messages we have: put them back
             // for everyone.

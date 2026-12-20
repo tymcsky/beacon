@@ -832,3 +832,144 @@ async fn profile_photos_are_checked_and_reencoded() {
     b.shutdown().await.unwrap();
     c.shutdown().await.unwrap();
 }
+
+async fn wait_changed(
+    rx: &mut broadcast::Receiver<Event>,
+    what: &str,
+    mut f: impl FnMut(&FeedMessage) -> bool,
+) -> FeedMessage {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::MessageChanged(m) = rx.recv().await.unwrap()
+                && f(&m)
+            {
+                return m;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+async fn wait_mention(rx: &mut broadcast::Receiver<Event>, body: &str) -> MentionReason {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::Mention { message, reason } = rx.recv().await.unwrap()
+                && message.body == body
+            {
+                return reason;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for a mention in {body:?}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replies_mentions_edits_reactions_and_pins() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mut a_rx = a.subscribe();
+    let mut b_rx = b.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut a_rx, server.id).await;
+
+    let q = a.send(server.id, "who's on tonight?").await.unwrap();
+    recv_body(&mut b_rx, server.id, "who's on tonight?").await;
+
+    // Bob replies to Alice, mentioning her: she hears it as a mention.
+    let r = b
+        .send_message(
+            server.id,
+            "@alice me",
+            vec![],
+            &[],
+            Some(q.id),
+            vec![a.id()],
+        )
+        .await
+        .unwrap();
+    recv_body(&mut a_rx, server.id, "@alice me").await;
+    assert_eq!(
+        wait_mention(&mut a_rx, "@alice me").await,
+        MentionReason::Direct
+    );
+    let got = a.message(server.id, r.id).unwrap().unwrap();
+    assert_eq!(got.state.reply_to, Some(q.id));
+    assert_eq!(got.state.mentions, vec![a.id()]);
+    // A plain reply counts too, and so does @everyone.
+    b.send_message(server.id, "same", vec![], &[], Some(q.id), vec![])
+        .await
+        .unwrap();
+    assert_eq!(wait_mention(&mut a_rx, "same").await, MentionReason::Reply);
+    b.send(server.id, "@everyone gg").await.unwrap();
+    assert_eq!(
+        wait_mention(&mut a_rx, "@everyone gg").await,
+        MentionReason::Everyone
+    );
+    // Nobody is told about their own messages.
+    assert_eq!(
+        b.mentions_me(&b.message(server.id, r.id).unwrap().unwrap()),
+        None
+    );
+
+    // Bob edits; Alice can't.
+    b.edit_message(server.id, r.id, "me, in 10", vec![])
+        .await
+        .unwrap();
+    let m = wait_changed(&mut a_rx, "the edit", |m| m.state.body == "me, in 10").await;
+    assert!(m.state.edited_at_ms.is_some());
+    assert!(
+        a.edit_message(server.id, r.id, "nope", vec![])
+            .await
+            .is_err()
+    );
+
+    // Alice reacts and pins; Bob sees both.
+    a.react(server.id, r.id, "🔥", true).await.unwrap();
+    a.set_pinned(server.id, q.id, true).await.unwrap();
+    wait_changed(&mut b_rx, "the reaction", |m| m.state.reactions.len() == 1).await;
+    wait_changed(&mut b_rx, "the pin", |m| m.state.pinned.is_some()).await;
+    assert_eq!(b.pinned(server.id).unwrap()[0].message.id, q.id);
+
+    // Apart, both change things; after a sync they agree.
+    b.shutdown().await.unwrap();
+    drop(b);
+    a.react(server.id, r.id, "🔥", false).await.unwrap();
+    a.react(server.id, r.id, "😂", true).await.unwrap();
+    let b = node(&dir, "bob").await;
+    let mut b_rx = b.subscribe();
+    b.edit_message(server.id, r.id, "on in 5", vec![])
+        .await
+        .unwrap();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_changed(&mut b_rx, "the offline reactions", |m| {
+        m.state
+            .reactions
+            .iter()
+            .map(|r| r.emoji.as_str())
+            .collect::<Vec<_>>()
+            == ["😂"]
+    })
+    .await;
+    wait_until("alice gets the offline edit", || {
+        a.message(server.id, r.id).unwrap().unwrap().state.body == "on in 5"
+    })
+    .await;
+    assert_eq!(
+        a.message(server.id, r.id).unwrap(),
+        b.message(server.id, r.id).unwrap()
+    );
+    // Search sees the current text.
+    assert_eq!(a.search(Some(server.id), "in 5").unwrap().len(), 1);
+    assert!(a.search(None, "in 10").unwrap().is_empty());
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}

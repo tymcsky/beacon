@@ -7,14 +7,17 @@
 //! Photos, GIFs, videos and link previews are in [`media`]. Profile photos
 //! are set with [`set_avatar`] and change with `profile:photo` events.
 //! Automatic updates are in [`updater`], with an `update:ready` event.
+//! Replies, mentions, edits, reactions, pins and search are in [`chat`],
+//! with `chat:update` (a message's new state) and `chat:mention` events.
 
 mod call;
+mod chat;
 mod logs;
 mod media;
 mod updater;
 
 use beacon_core::{ChatMessage, Server, ServerId};
-use beacon_net::{DEFAULT_HISTORY, Event, NetMode, Node};
+use beacon_net::{DEFAULT_HISTORY, Event, FeedMessage, NetMode, Node};
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 
@@ -77,25 +80,71 @@ struct MessageDto {
     server_id: String,
     author_id: String,
     author_name: String,
+    /// The current text, edits included.
     body: String,
     sent_at_ms: u64,
     mine: bool,
     attachments: Vec<media::AttachmentDto>,
     previews: Vec<media::PreviewDto>,
+    /// When it was last edited, if ever.
+    edited_at_ms: Option<u64>,
+    /// The message it replies to.
+    reply_to: Option<chat::ReplyDto>,
+    /// Ids of the people it mentions.
+    mentions: Vec<String>,
+    /// It mentions us, replies to us, or says @everyone or @here.
+    mentions_me: bool,
+    reactions: Vec<chat::ReactionDto>,
+    /// Who pinned it and when, while it's pinned.
+    pinned: Option<chat::PinDto>,
 }
 
 impl MessageDto {
+    /// A message with its current state, as this device has it.
     fn new(node: &Node, m: ChatMessage) -> Self {
+        let feed = node
+            .message(m.server, m.id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| FeedMessage {
+                state: beacon_net::MessageState {
+                    body: m.body.clone(),
+                    ..Default::default()
+                },
+                message: m,
+            });
+        Self::from_feed(node, feed)
+    }
+
+    fn from_feed(node: &Node, f: FeedMessage) -> Self {
+        let me = node.id();
+        let mentions_me = node.mentions_me(&f).is_some();
+        let FeedMessage { message: m, state } = f;
         Self {
             id: m.id.to_string(),
             server_id: m.server.to_string(),
             author_id: m.author.to_string(),
-            mine: m.author == node.id(),
+            mine: m.author == me,
             author_name: beacon_core::display_safe(&m.author_name, beacon_core::MAX_NAME_CHARS),
-            body: beacon_core::body_safe(&m.body),
+            body: beacon_core::body_safe(&state.body),
             sent_at_ms: m.sent_at_ms,
             attachments: m.attachments.into_iter().map(Into::into).collect(),
             previews: m.previews.into_iter().map(Into::into).collect(),
+            edited_at_ms: state.edited_at_ms,
+            reply_to: state
+                .reply_to
+                .map(|id| chat::ReplyDto::new(node, m.server, id)),
+            mentions: state.mentions.iter().map(|k| k.to_string()).collect(),
+            mentions_me,
+            reactions: state
+                .reactions
+                .into_iter()
+                .map(|r| chat::ReactionDto::new(r, &me))
+                .collect(),
+            pinned: state.pinned.map(|(by, at_ms)| chat::PinDto {
+                by_id: by.to_string(),
+                at_ms,
+            }),
         }
     }
 }
@@ -266,11 +315,11 @@ async fn delete_server(node: State<'_, Node>, server_id: String) -> CmdResult<()
 #[tauri::command]
 fn messages(node: State<'_, Node>, server_id: String) -> CmdResult<Vec<MessageDto>> {
     let msgs = node
-        .messages(self::server_id(&server_id)?, DEFAULT_HISTORY)
+        .history(self::server_id(&server_id)?, DEFAULT_HISTORY)
         .map_err(err)?;
     Ok(msgs
         .into_iter()
-        .map(|m| MessageDto::new(&node, m))
+        .map(|m| MessageDto::from_feed(&node, m))
         .collect())
 }
 
@@ -281,14 +330,19 @@ async fn send_message(
     body: String,
     attachments: Option<Vec<media::AttachmentDto>>,
     previews: Option<Vec<String>>,
+    reply_to: Option<String>,
+    mentions: Option<Vec<String>>,
 ) -> CmdResult<MessageDto> {
     let attachments = media::attachments(attachments.unwrap_or_default())?;
+    let reply_to = reply_to.map(|id| chat::message_id(&id)).transpose()?;
     let msg = node
-        .send_with_media(
+        .send_message(
             self::server_id(&server_id)?,
             &body,
             attachments,
             &previews.unwrap_or_default(),
+            reply_to,
+            chat::keys(mentions.unwrap_or_default()),
         )
         .await
         .map_err(err)?;
@@ -312,6 +366,16 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
             };
             let sent = match event {
                 Event::Message(m) => app.emit("chat:message", MessageDto::new(&node, m)),
+                Event::MessageChanged(m) => {
+                    app.emit("chat:update", MessageDto::from_feed(&node, m))
+                }
+                Event::Mention { message, reason } => app.emit(
+                    "chat:mention",
+                    chat::MentionDto {
+                        message: MessageDto::new(&node, message),
+                        reason: chat::reason(reason),
+                    },
+                ),
                 Event::Call(e) => call::emit_event(&app, &app.state::<call::CallApp>(), e),
                 Event::MediaProgress(p) => app.emit("media:progress", media::ProgressDto::from(p)),
                 Event::Members { server } => app.emit(
@@ -458,6 +522,11 @@ pub fn run() {
             server_info,
             messages,
             send_message,
+            chat::edit_message,
+            chat::react,
+            chat::set_pinned,
+            chat::pinned_messages,
+            chat::search_messages,
             media::add_media,
             media::fetch_media,
             media::has_media,

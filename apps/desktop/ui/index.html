@@ -38,6 +38,11 @@
     <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13a1 1 0 0 0 1.5.9l10.2-6.5a1 1 0 0 0 0-1.8L9.5 4.6A1 1 0 0 0 8 5.5z" fill="currentColor"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
     <symbol id="i-retry" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.5 6.2L3 16M3 21v-5h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></g></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 3h6l-1 6 4 4v2H6v-2l4-4zM12 15v6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-reply" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 6 6v5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16zM13.5 6.5l4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-smile" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M8 14a5 5 0 0 0 8 0"/></g><circle cx="9" cy="9.5" r="1.2" fill="currentColor"/><circle cx="15" cy="9.5" r="1.2" fill="currentColor"/></symbol>
     <symbol id="i-volume" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></g></symbol>
   </svg>
 
@@ -102,6 +107,12 @@
         <button role="menuitem" data-action="delete" class="danger" hidden><svg class="icon"><use href="#i-trash"/></svg> Delete server</button>
       </div>
       <div class="topbar-actions">
+        <button id="open-search" class="icon-btn" title="Search messages (Ctrl+F)" aria-label="Search messages" aria-pressed="false" disabled>
+          <svg class="icon"><use href="#i-search"/></svg>
+        </button>
+        <button id="open-pins" class="icon-btn" title="Pinned messages" aria-label="Pinned messages" aria-pressed="false" disabled>
+          <svg class="icon"><use href="#i-pin"/></svg>
+        </button>
         <button id="server-options" class="icon-btn" title="Server settings" aria-label="Server settings" aria-haspopup="dialog" disabled>
           <svg class="icon"><use href="#i-gear"/></svg>
         </button>
@@ -153,6 +164,12 @@
         <button id="empty-add" class="btn primary">Create or join a server</button>
       </div>
       <ol class="messages" id="messages" aria-live="polite"></ol>
+      <div id="reply-bar" class="reply-bar" hidden>
+        <svg class="icon sm"><use href="#i-reply"/></svg>
+        <span>Replying to <strong id="reply-name"></strong></span>
+        <button id="reply-cancel" class="icon-btn sm" type="button" title="Cancel reply (Esc)" aria-label="Cancel reply"><svg class="icon sm"><use href="#i-x"/></svg></button>
+      </div>
+      <ul id="mention-list" class="mention-list" role="listbox" aria-label="People to mention" hidden></ul>
       <div id="composer-tray" class="composer-tray" hidden>
         <div id="pending-media" class="pending-media"></div>
         <div id="pending-previews" class="pending-previews"></div>
@@ -181,7 +198,26 @@
       <ul id="member-list" class="member-list"></ul>
       <p class="members-note">Everyone who has posted in this server.</p>
     </aside>
+    <!-- Search and pinned messages, shown in place of the members list. -->
+    <aside class="side-panel" id="side-panel" aria-label="Search and pins" hidden>
+      <div class="side-head">
+        <h3 id="side-title">Search</h3>
+        <button id="side-close" class="icon-btn" title="Close (Esc)" aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button>
+      </div>
+      <form id="search-form" class="search-form" role="search">
+        <svg class="icon sm"><use href="#i-search"/></svg>
+        <input id="search-input" type="search" placeholder="Search messages" aria-label="Search messages" autocomplete="off" maxlength="200" />
+      </form>
+      <div id="search-scope" class="search-scope" role="radiogroup" aria-label="Where to search">
+        <button type="button" role="radio" data-scope="server" aria-checked="true">This server</button>
+        <button type="button" role="radio" data-scope="all" aria-checked="false">All servers</button>
+      </div>
+      <p id="search-help" class="side-help">Try <code>from:name</code>, <code>has:image</code>, <code>has:link</code> or <code>is:pinned</code>.</p>
+      <ol id="side-results" class="side-results"></ol>
+    </aside>
   </div>
+
+  <div id="emoji-picker" class="emoji-picker" role="dialog" aria-label="Add a reaction" hidden></div>
 
   <div id="error" class="toast" role="alert" hidden></div>
 
@@ -358,6 +394,7 @@
 
   <script src="main.js"></script>
   <script src="media.js"></script>
+  <script src="chat.js"></script>
   <script src="call.js"></script>
 </body>
 </html>
