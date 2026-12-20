@@ -446,3 +446,32 @@ mod sim {
         }
     }
 }
+
+#[cfg(test)]
+mod muted {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::opus::{Encoder, MAX_PACKET};
+
+    /// A muted friend sends silence, then DTX updates: the listener must
+    /// hear silence, not concealment noise between them.
+    #[test]
+    fn muted_sender_is_silent() {
+        let mut enc = Encoder::new(32_000, 10).unwrap();
+        let mut jb = JitterBuffer::new().unwrap();
+        let mut buf = [0u8; MAX_PACKET];
+        let t0 = Instant::now();
+        let mut out = [0i16; FRAME_SAMPLES];
+        let pcm = [0i16; FRAME_SAMPLES];
+        for i in 0..250u32 {
+            let now = t0 + Duration::from_millis(i as u64 * 20);
+            if let Some(n) = enc.encode(&pcm, &mut buf).unwrap() {
+                jb.push(i, &buf[..n], now);
+            }
+            jb.pop(&mut out, now);
+            let peak = out.iter().map(|s| s.unsigned_abs()).max().unwrap();
+            assert!(peak < 50, "frame {i}: peak {peak}");
+        }
+    }
+}
