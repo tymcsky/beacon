@@ -789,3 +789,7 @@ dialog input:focus-visible, dialog textarea:focus-visible, .composer input:focus
 #ptt-key { min-width: 120px; font-family: var(--mono, ui-monospace, monospace); }
 #ptt-key.listening { border-color: var(--accent); color: var(--accent); }
 input[type="range"]#ptt-delay { width: 100%; accent-color: var(--accent); padding: 0; height: auto; }
+.channel-person .avatar { transition: box-shadow 120ms; }
+.channel-person.speaking { color: var(--text); }
+.channel-person.speaking .avatar { box-shadow: 0 0 0 2px var(--green); }
+#overlay-options { display: flex; flex-direction: column; gap: 10px; }
