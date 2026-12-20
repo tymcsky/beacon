@@ -128,6 +128,32 @@ BEACON_DB=/tmp/bob.db   cargo run         # in another
 
 Set `BEACON_LOCAL_ONLY=1` to skip relays and address lookup (LAN only).
 
+## Direct messages
+
+Anyone in a server with you can message you one to one, from the speech
+bubble on their entry in the members list. Conversations show under
+"Direct messages" in the sidebar, with photos, GIFs, videos and link
+previews just like a server's feed.
+
+- **Private by construction.** A conversation never goes through gossip or
+  any third peer. Its history is a loro feed held only by the two of you
+  and synced over a direct iroh QUIC connection (`beacon/dm/0` ALPN), which
+  is end-to-end encrypted and authenticates both ends. Each message is
+  signed for that conversation only, and a feed accepts messages from its
+  two people and nobody else.
+- **Who can start one.** Only someone who posted in a server with you, or
+  whose newest join record says they are in one, or who you already talk
+  to. Anyone else is refused before anything is read. Conversation ids can
+  be worked out from the two keys, so they are refused on the server sync
+  protocol and can't be joined as a server.
+- **Offline friends.** One sync sends both sides what they lack and
+  acknowledges it. A message to someone offline waits (dimmed, with a note
+  above the composer) and goes out the moment you see each other online in
+  any shared server, when either app starts, or on a retry every two
+  minutes while something is undelivered.
+- **Deleting** a conversation removes it from your device only; it comes
+  back, with its history, if they write again.
+
 ## Voice and video calls
 
 Each server has one call. Joining it is announced on the server's gossip

@@ -832,3 +832,100 @@ async fn profile_photos_are_checked_and_reencoded() {
     b.shutdown().await.unwrap();
     c.shutdown().await.unwrap();
 }
+
+async fn wait_delivered(rx: &mut broadcast::Receiver<Event>, dm: ServerId) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::DmDelivered { dm: d } = rx.recv().await.unwrap()
+                && d == dm
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for delivery");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_messages_reach_only_the_two_and_wait_for_offline_friends() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mut a_rx = a.subscribe();
+    let mut b_rx = b.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut a_rx, server.id).await;
+    wait_until("bob to see alice in the server", || {
+        b.store(|s| s.shares_server(&a.id())).unwrap()
+    })
+    .await;
+
+    // Bob writes to Alice; it reaches her and is marked delivered.
+    let dm = b.open_dm(a.id()).unwrap();
+    assert_eq!(dm.id, beacon_core::dm_id(&a.id(), &b.id()));
+    assert!(!b.servers().unwrap().iter().any(|s| s.id == dm.id));
+    b.send(dm.id, "psst").await.unwrap();
+    let got = recv_body(&mut a_rx, dm.id, "psst").await;
+    assert_eq!(got.author, b.id());
+    wait_delivered(&mut b_rx, dm.id).await;
+    let theirs = a.dms().unwrap();
+    assert_eq!(theirs.len(), 1);
+    assert_eq!(theirs[0].peer, b.id());
+    assert_eq!(a.peer_name(&b.id()), "bob");
+
+    // Alice answers.
+    a.send(dm.id, "what").await.unwrap();
+    recv_body(&mut b_rx, dm.id, "what").await;
+    assert_eq!(bodies(&a, dm.id), ["psst", "what"]);
+    assert_eq!(bodies(&a, dm.id), bodies(&b, dm.id));
+
+    // A stranger, in no server with Alice, can't start a conversation...
+    let c = node(&dir, "carol").await;
+    assert!(c.open_dm(a.id()).is_err());
+    c.inner.lookup.add_endpoint_info(a.inner.endpoint.addr());
+    let (cd, _) = c.store(|s| s.open_dm(a.id())).unwrap();
+    c.send(cd.id, "hi, I'm totally bob").await.unwrap();
+    assert!(c.dm_sync(cd.id).await.is_err());
+    assert_eq!(a.dms().unwrap().len(), 1);
+    // ...nor read Alice and Bob's over the server sync protocol, though
+    // anyone can work out its id.
+    let _ = c.sync_with(dm.id, a.id()).await;
+    assert!(c.messages(dm.id, 10).is_err());
+    // ...nor slip it in as a server.
+    let fake = Ticket {
+        server: Server {
+            id: dm.id,
+            name: "gotcha".into(),
+            owner: None,
+        },
+        peers: vec![c.inner.endpoint.addr()],
+    };
+    assert!(a.join(&fake.to_string()).await.is_err());
+    c.shutdown().await.unwrap();
+
+    // Alice goes offline. Bob's message waits, undelivered.
+    a.shutdown().await.unwrap();
+    drop(a);
+    b.send(dm.id, "you there?").await.unwrap();
+    let before = b.dm(dm.id).unwrap().unwrap().delivered_ms;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(b.dm(dm.id).unwrap().unwrap().delivered_ms, before);
+
+    // She comes back: once they see each other, it arrives.
+    let a = node(&dir, "alice").await;
+    let mut a_rx = a.subscribe();
+    let mut b_rx = b.subscribe();
+    a.join(&b.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    recv_body(&mut a_rx, dm.id, "you there?").await;
+    wait_delivered(&mut b_rx, dm.id).await;
+    assert_eq!(bodies(&a, dm.id), bodies(&b, dm.id));
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}

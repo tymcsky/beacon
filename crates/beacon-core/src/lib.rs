@@ -746,6 +746,24 @@ impl Profile {
     }
 }
 
+/// The id of the direct message conversation between `a` and `b`: the same
+/// whichever of the two asks. It names the conversation's feed, the way a
+/// server id names a server's, and its messages are signed for it, so a
+/// direct message can't be passed off as a post in a server or in another
+/// conversation. Anyone can work it out from the two keys, so it is never
+/// used as a gossip topic or served to anyone but `a` and `b`.
+pub fn dm_id(a: &PublicKey, b: &PublicKey) -> ServerId {
+    let (lo, hi) = if a.as_bytes() <= b.as_bytes() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let mut h = blake3::Hasher::new_derive_key("beacon direct messages v1");
+    h.update(lo.as_bytes());
+    h.update(hi.as_bytes());
+    ServerId(*h.finalize().as_bytes())
+}
+
 /// Milliseconds since the Unix epoch, for message timestamps.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -757,6 +775,15 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dm_id_is_the_same_from_both_sides() {
+        let a = SecretKey::generate().public();
+        let b = SecretKey::generate().public();
+        let c = SecretKey::generate().public();
+        assert_eq!(dm_id(&a, &b), dm_id(&b, &a));
+        assert_ne!(dm_id(&a, &b), dm_id(&a, &c));
+    }
 
     #[test]
     fn sign_and_verify_roundtrip() {

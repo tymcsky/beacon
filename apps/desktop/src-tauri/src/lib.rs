@@ -6,13 +6,16 @@
 //! `server:deleted`. Calls are in [`call`], with `call:*` events.
 //! Photos, GIFs, videos and link previews are in [`media`]. Profile photos
 //! are set with [`set_avatar`] and change with `profile:photo` events.
+//! Direct messages use the same `messages` and `send_message` commands with
+//! a conversation's id in place of a server's; conversations are listed by
+//! [`list_dms`], and `dm:delivered` says when the other person got ours.
 
 mod call;
 mod logs;
 mod media;
 
 use beacon_core::{ChatMessage, Server, ServerId};
-use beacon_net::{DEFAULT_HISTORY, Event, NetMode, Node};
+use beacon_net::{DEFAULT_HISTORY, Dm, Event, NetMode, Node};
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 
@@ -96,6 +99,56 @@ impl MessageDto {
             previews: m.previews.into_iter().map(Into::into).collect(),
         }
     }
+}
+
+/// A direct message conversation.
+#[derive(Serialize, Clone)]
+struct DmDto {
+    id: String,
+    peer_id: String,
+    /// The name they last went by in anything we have from them.
+    name: String,
+    /// Send time of our newest message they have; ours after it are still
+    /// on their way.
+    delivered_ms: u64,
+    /// Send time of the newest message in it, 0 if none.
+    last_ms: u64,
+}
+
+impl DmDto {
+    fn new(node: &Node, d: Dm) -> Self {
+        Self {
+            id: d.id.to_string(),
+            peer_id: d.peer.to_string(),
+            name: node.peer_name(&d.peer),
+            delivered_ms: d.delivered_ms,
+            last_ms: d.last_ms,
+        }
+    }
+}
+
+#[tauri::command]
+fn list_dms(node: State<'_, Node>) -> CmdResult<Vec<DmDto>> {
+    Ok(node
+        .dms()
+        .map_err(err)?
+        .into_iter()
+        .map(|d| DmDto::new(&node, d))
+        .collect())
+}
+
+/// Opens the conversation with someone in a server with us.
+#[tauri::command]
+fn open_dm(node: State<'_, Node>, peer_id: String) -> CmdResult<DmDto> {
+    let peer: beacon_core::PublicKey = peer_id.parse().map_err(err)?;
+    let dm = node.open_dm(peer).map_err(err)?;
+    Ok(DmDto::new(&node, dm))
+}
+
+/// Deletes a conversation from this device.
+#[tauri::command]
+fn close_dm(node: State<'_, Node>, dm_id: String) -> CmdResult<()> {
+    node.close_dm(server_id(&dm_id)?).map_err(err)
 }
 
 #[derive(Serialize, Clone)]
@@ -310,6 +363,10 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
             };
             let sent = match event {
                 Event::Message(m) => app.emit("chat:message", MessageDto::new(&node, m)),
+                Event::DmDelivered { dm } => match node.dm(dm) {
+                    Ok(Some(d)) => app.emit("dm:delivered", DmDto::new(&node, d)),
+                    _ => Ok(()),
+                },
                 Event::Call(e) => call::emit_event(&app, &app.state::<call::CallApp>(), e),
                 Event::MediaProgress(p) => app.emit("media:progress", media::ProgressDto::from(p)),
                 Event::Members { server } => app.emit(
@@ -451,6 +508,9 @@ pub fn run() {
             server_info,
             messages,
             send_message,
+            list_dms,
+            open_dm,
+            close_dm,
             media::add_media,
             media::fetch_media,
             media::has_media,

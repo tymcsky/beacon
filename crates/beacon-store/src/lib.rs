@@ -9,12 +9,15 @@
 //! On disk, each feed is a snapshot plus the updates made since it. After
 //! [`COMPACT_AFTER`] updates the store writes a fresh snapshot.
 //!
+//! Direct messages between two people use the same kind of feed, kept in
+//! their own tables, with only the two of them allowed to write in it.
+//!
 //! The store also keeps this device's identity (its endpoint secret key and
 //! display name), the servers it has joined and the peers it has seen in
 //! each, so it can rejoin them after a restart.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
 };
 
@@ -45,6 +48,8 @@ pub enum Error {
     UnknownServer(ServerId),
     #[error("message is for server {0}, not this feed")]
     WrongServer(ServerId),
+    #[error("{0} is already used by another feed")]
+    IdInUse(ServerId),
     #[error(transparent)]
     Core(#[from] beacon_core::Error),
 }
@@ -78,9 +83,52 @@ pub struct StoredProfile {
     pub bad: bool,
 }
 
-/// One server's text feed in memory.
+/// A direct message conversation with one person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dm {
+    /// The conversation's feed id ([`beacon_core::dm_id`]).
+    pub id: ServerId,
+    /// The other person.
+    pub peer: PublicKey,
+    /// Send time of the newest of our messages the other person is known
+    /// to have. Ours sent after it are still waiting for them.
+    pub delivered_ms: u64,
+    /// Send time of the newest message either of us wrote, 0 if none.
+    pub last_ms: u64,
+}
+
+/// The tables a feed is kept in: servers' and direct messages' are apart,
+/// so neither can be mistaken for the other.
+struct Tables {
+    snapshots: &'static str,
+    updates: &'static str,
+    messages: &'static str,
+    /// The column naming the feed in each of them.
+    id: &'static str,
+}
+
+const SERVER_TABLES: Tables = Tables {
+    snapshots: "feed_snapshots",
+    updates: "feed_updates",
+    messages: "messages",
+    id: "server_id",
+};
+
+const DM_TABLES: Tables = Tables {
+    snapshots: "dm_snapshots",
+    updates: "dm_updates",
+    messages: "dm_messages",
+    id: "dm_id",
+};
+
+/// One server's text feed, or one direct message conversation, in memory.
 struct Feed {
     server: ServerId,
+    /// For a direct message conversation, the only two people whose
+    /// messages it may hold.
+    pair: Option<[PublicKey; 2]>,
+    /// Everyone who wrote a valid message here.
+    authors: HashSet<PublicKey>,
     doc: LoroDoc,
     /// Valid messages, ordered by send time then id.
     messages: BTreeMap<(u64, MessageId), ChatMessage>,
@@ -105,9 +153,11 @@ struct Scan {
 }
 
 impl Feed {
-    fn new(server: ServerId) -> Self {
+    fn new(server: ServerId, pair: Option<[PublicKey; 2]>) -> Self {
         Self {
             server,
+            pair,
+            authors: HashSet::new(),
             doc: LoroDoc::new(),
             messages: BTreeMap::new(),
             valid: HashMap::new(),
@@ -125,6 +175,7 @@ impl Feed {
         }
         self.rejected.remove(&key);
         self.valid.insert(key, bytes);
+        self.authors.insert(msg.author);
         self.messages.insert((msg.sent_at_ms, msg.id), msg);
         true
     }
@@ -152,10 +203,12 @@ impl Feed {
                 continue;
             }
             // Peers can put anything in the doc. Keep only entries that are
-            // signed messages for this server, stored under their own id.
+            // signed messages for this server, stored under their own id,
+            // and in a direct message conversation, by one of its two people.
             let msg = bytes
                 .and_then(|b| ChatMessage::from_bytes(b).ok())
-                .filter(|m| m.server == self.server && m.id.to_string() == *key);
+                .filter(|m| m.server == self.server && m.id.to_string() == *key)
+                .filter(|m| self.pair.is_none_or(|pair| pair.contains(&m.author)));
             match msg {
                 Some(msg) => {
                     let bytes = bytes.unwrap_or_default().to_vec();
@@ -180,6 +233,14 @@ impl Feed {
 
     /// Writes the valid bytes back into tampered entries. Returns the
     /// update to send to the other peers, if anything changed.
+    fn tables(&self) -> &'static Tables {
+        if self.pair.is_some() {
+            &DM_TABLES
+        } else {
+            &SERVER_TABLES
+        }
+    }
+
     fn repair(&mut self, damaged: &[String]) -> Result<Option<Vec<u8>>> {
         if damaged.is_empty() {
             return Ok(None);
@@ -270,6 +331,28 @@ impl Store {
                  id         BLOB PRIMARY KEY,
                  deletion   BLOB NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS dms (
+                 id            BLOB PRIMARY KEY,
+                 peer_id       BLOB NOT NULL,
+                 opened_at     INTEGER NOT NULL,
+                 delivered_ms  INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS dm_snapshots (
+                 dm_id  BLOB PRIMARY KEY REFERENCES dms(id) ON DELETE CASCADE,
+                 data   BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS dm_updates (
+                 seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+                 dm_id  BLOB NOT NULL REFERENCES dms(id) ON DELETE CASCADE,
+                 data   BLOB NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS dm_updates_dm ON dm_updates(dm_id, seq);
+             CREATE TABLE IF NOT EXISTS dm_messages (
+                 dm_id  BLOB NOT NULL REFERENCES dms(id) ON DELETE CASCADE,
+                 id     BLOB NOT NULL,
+                 data   BLOB NOT NULL,
+                 PRIMARY KEY (dm_id, id)
+             );
              CREATE TABLE IF NOT EXISTS profiles (
                  peer_id    BLOB PRIMARY KEY,
                  profile    BLOB NOT NULL,
@@ -289,7 +372,11 @@ impl Store {
             feeds: HashMap::new(),
         };
         for server in store.servers()? {
-            store.load_feed(server.id)?;
+            store.load_feed(server.id, None)?;
+        }
+        let me = store.secret_key()?.public();
+        for dm in store.dm_rows()? {
+            store.load_feed(dm.0, Some([me, dm.1]))?;
         }
         Ok(store)
     }
@@ -438,6 +525,11 @@ impl Store {
     /// An owner that doesn't match the server id is dropped. A server we
     /// already have but didn't know the owner of learns it.
     pub fn add_server(&mut self, server: &Server) -> Result<bool> {
+        // A crafted invite could name a conversation's id, to have it
+        // served as a server's.
+        if self.is_dm(server.id) {
+            return Err(Error::IdInUse(server.id));
+        }
         let owner = server
             .owner
             .filter(|o| o.owns(server.id))
@@ -452,7 +544,7 @@ impl Store {
             ],
         )? > 0;
         if added {
-            self.feeds.insert(server.id, Feed::new(server.id));
+            self.feeds.insert(server.id, Feed::new(server.id, None));
         } else if owner.is_some() {
             self.conn.execute(
                 "UPDATE servers SET owner = ?2 WHERE id = ?1 AND owner IS NULL",
@@ -558,10 +650,182 @@ impl Store {
 
     /// Leaves a server and deletes its history from this device.
     pub fn remove_server(&mut self, server: ServerId) -> Result<()> {
+        if self.is_dm(server) {
+            return Err(Error::UnknownServer(server));
+        }
         self.conn
             .execute("DELETE FROM servers WHERE id = ?1", [&server.0[..]])?;
         self.feeds.remove(&server);
         Ok(())
+    }
+
+    // ---- direct messages ----
+
+    fn dm_rows(&self) -> Result<Vec<(ServerId, PublicKey, u64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, peer_id, delivered_ms FROM dms ORDER BY opened_at, rowid")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        let me = self.secret_key()?.public();
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, peer, delivered) = row?;
+            let (Ok(id), Ok(peer)) = (
+                <[u8; 32]>::try_from(id.as_slice()),
+                <[u8; 32]>::try_from(peer.as_slice()),
+            ) else {
+                continue;
+            };
+            let Ok(peer) = PublicKey::from_bytes(&peer) else {
+                continue;
+            };
+            // Checked on the way out, so a row can't stand for someone else.
+            if ServerId(id) != beacon_core::dm_id(&me, &peer) {
+                continue;
+            }
+            out.push((ServerId(id), peer, delivered.max(0) as u64));
+        }
+        Ok(out)
+    }
+
+    /// True when `id` is a direct message conversation on this device.
+    pub fn is_dm(&self, id: ServerId) -> bool {
+        self.feeds.get(&id).is_some_and(|f| f.pair.is_some())
+    }
+
+    /// Opens the conversation with `peer`, or returns the one already open.
+    /// Returns it and whether it is new.
+    pub fn open_dm(&mut self, peer: PublicKey) -> Result<(Dm, bool)> {
+        let me = self.secret_key()?.public();
+        let id = beacon_core::dm_id(&me, &peer);
+        if let Some(dm) = self.dm(id)? {
+            return Ok((dm, false));
+        }
+        if peer == me || self.feeds.contains_key(&id) {
+            return Err(Error::IdInUse(id));
+        }
+        self.conn.execute(
+            "INSERT INTO dms (id, peer_id, opened_at) VALUES (?1, ?2, ?3)",
+            params![
+                &id.0[..],
+                &peer.as_bytes()[..],
+                beacon_core::now_ms() as i64
+            ],
+        )?;
+        self.feeds.insert(id, Feed::new(id, Some([me, peer])));
+        let dm = self.dm(id)?.ok_or(Error::UnknownServer(id))?;
+        Ok((dm, true))
+    }
+
+    /// The conversation `id`, if it is one on this device.
+    pub fn dm(&self, id: ServerId) -> Result<Option<Dm>> {
+        Ok(self.dms()?.into_iter().find(|d| d.id == id))
+    }
+
+    /// Every open conversation, most recently active first.
+    pub fn dms(&self) -> Result<Vec<Dm>> {
+        let mut out: Vec<Dm> = self
+            .dm_rows()?
+            .into_iter()
+            .map(|(id, peer, delivered_ms)| Dm {
+                id,
+                peer,
+                delivered_ms,
+                last_ms: self
+                    .feeds
+                    .get(&id)
+                    .and_then(|f| f.messages.keys().next_back())
+                    .map_or(0, |k| k.0),
+            })
+            .collect();
+        out.sort_by_key(|d| std::cmp::Reverse(d.last_ms));
+        Ok(out)
+    }
+
+    /// Notes that the other person has our messages up to `sent_ms`.
+    pub fn set_dm_delivered(&self, id: ServerId, sent_ms: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE dms SET delivered_ms = MAX(delivered_ms, ?2) WHERE id = ?1",
+            params![&id.0[..], sent_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Send time of the newest message `author` wrote in a feed, 0 if none.
+    pub fn last_sent_by(&mut self, id: ServerId, author: &PublicKey) -> Result<u64> {
+        Ok(self
+            .feed(id)?
+            .messages
+            .values()
+            .rev()
+            .find(|m| m.author == *author)
+            .map_or(0, |m| m.sent_at_ms))
+    }
+
+    /// Deletes a conversation and its history from this device.
+    pub fn remove_dm(&mut self, id: ServerId) -> Result<()> {
+        if !self.is_dm(id) {
+            return Err(Error::UnknownServer(id));
+        }
+        self.conn
+            .execute("DELETE FROM dms WHERE id = ?1", [&id.0[..]])?;
+        self.feeds.remove(&id);
+        Ok(())
+    }
+
+    /// True when `peer` is in a server with us: they wrote in it, or their
+    /// newest join record says they are in it. Only they may start a
+    /// conversation with us.
+    pub fn shares_server(&mut self, peer: &PublicKey) -> Result<bool> {
+        let ids: Vec<ServerId> = self.servers()?.into_iter().map(|s| s.id).collect();
+        for id in ids {
+            if self
+                .feeds
+                .get(&id)
+                .is_some_and(|f| f.authors.contains(peer))
+            {
+                return Ok(true);
+            }
+            if self
+                .members(id)?
+                .iter()
+                .any(|m| m.member == *peer && m.joined)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The name `peer` last went by in any feed or join record here.
+    pub fn peer_name(&mut self, peer: &PublicKey) -> Result<Option<String>> {
+        let mut best: Option<(u64, String)> = None;
+        let mut consider = |at: u64, name: &str| {
+            if !name.trim().is_empty() && best.as_ref().is_none_or(|b| at > b.0) {
+                best = Some((at, name.to_string()));
+            }
+        };
+        let ids: Vec<ServerId> = self.feeds.keys().copied().collect();
+        for id in ids {
+            let feed = &self.feeds[&id];
+            if let Some(m) = feed.messages.values().rev().find(|m| m.author == *peer) {
+                consider(m.sent_at_ms, &m.author_name);
+            }
+            if feed.pair.is_none() {
+                for m in self.members(id)? {
+                    if m.member == *peer {
+                        consider(m.at_ms, &m.name);
+                    }
+                }
+            }
+        }
+        Ok(best.map(|b| b.1))
     }
 
     /// Records a peer seen in a server, so it can bootstrap a rejoin later.
@@ -606,12 +870,13 @@ impl Store {
             .ok_or(Error::UnknownServer(server))
     }
 
-    fn load_feed(&mut self, server: ServerId) -> Result<()> {
-        let mut feed = Feed::new(server);
+    fn load_feed(&mut self, server: ServerId, pair: Option<[PublicKey; 2]>) -> Result<()> {
+        let mut feed = Feed::new(server, pair);
+        let t = feed.tables();
         let snapshot: Option<Vec<u8>> = self
             .conn
             .query_row(
-                "SELECT data FROM feed_snapshots WHERE server_id = ?1",
+                &format!("SELECT data FROM {} WHERE {} = ?1", t.snapshots, t.id),
                 [&server.0[..]],
                 |r| r.get(0),
             )
@@ -619,9 +884,10 @@ impl Store {
         let mut blobs = Vec::new();
         blobs.extend(snapshot);
         {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT data FROM feed_updates WHERE server_id = ?1 ORDER BY seq")?;
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT data FROM {} WHERE {} = ?1 ORDER BY seq",
+                t.updates, t.id
+            ))?;
             let rows = stmt.query_map([&server.0[..]], |r| r.get::<_, Vec<u8>>(0))?;
             for row in rows {
                 blobs.push(row?);
@@ -634,14 +900,16 @@ impl Store {
         // Messages this device already checked, kept apart from the doc so
         // no peer can take them away.
         {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT data FROM messages WHERE server_id = ?1")?;
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT data FROM {} WHERE {} = ?1",
+                t.messages, t.id
+            ))?;
             let rows = stmt.query_map([&server.0[..]], |r| r.get::<_, Vec<u8>>(0))?;
             for row in rows {
                 let bytes = row?;
                 if let Ok(msg) = ChatMessage::from_bytes(&bytes)
                     && msg.server == server
+                    && pair.is_none_or(|p| p.contains(&msg.author))
                 {
                     feed.remember(msg, bytes);
                 }
@@ -661,12 +929,16 @@ impl Store {
             .ok_or(Error::UnknownServer(server))?;
         let scan = feed.scan();
         let repair = feed.repair(&scan.damaged)?;
+        let t = feed.tables();
         if !scan.new.is_empty() {
             let tx = self.conn.transaction()?;
             for msg in &scan.new {
                 if let Some(bytes) = feed.valid.get(&msg.id.to_string()) {
                     tx.execute(
-                        "INSERT OR IGNORE INTO messages (server_id, id, data) VALUES (?1, ?2, ?3)",
+                        &format!(
+                            "INSERT OR IGNORE INTO {} ({}, id, data) VALUES (?1, ?2, ?3)",
+                            t.messages, t.id
+                        ),
                         params![&server.0[..], &msg.id.0[..], bytes],
                     )?;
                 }
@@ -691,12 +963,13 @@ impl Store {
         }
         let update = feed.doc.export(ExportMode::updates(&feed.saved))?;
         feed.saved = now;
+        let t = feed.tables();
         self.conn.execute(
-            "INSERT INTO feed_updates (server_id, data) VALUES (?1, ?2)",
+            &format!("INSERT INTO {} ({}, data) VALUES (?1, ?2)", t.updates, t.id),
             params![&server.0[..], update],
         )?;
         let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM feed_updates WHERE server_id = ?1",
+            &format!("SELECT COUNT(*) FROM {} WHERE {} = ?1", t.updates, t.id),
             [&server.0[..]],
             |r| r.get(0),
         )?;
@@ -708,15 +981,21 @@ impl Store {
 
     /// Replaces a feed's snapshot and updates with one fresh snapshot.
     pub fn compact(&mut self, server: ServerId) -> Result<()> {
-        let snapshot = self.feed(server)?.doc.export(ExportMode::Snapshot)?;
+        let feed = self.feed(server)?;
+        let snapshot = feed.doc.export(ExportMode::Snapshot)?;
+        let t = feed.tables();
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO feed_snapshots (server_id, data) VALUES (?1, ?2)
-             ON CONFLICT(server_id) DO UPDATE SET data = excluded.data",
+            &format!(
+                "INSERT INTO {s} ({id}, data) VALUES (?1, ?2)
+                 ON CONFLICT({id}) DO UPDATE SET data = excluded.data",
+                s = t.snapshots,
+                id = t.id
+            ),
             params![&server.0[..], snapshot],
         )?;
         tx.execute(
-            "DELETE FROM feed_updates WHERE server_id = ?1",
+            &format!("DELETE FROM {} WHERE {} = ?1", t.updates, t.id),
             [&server.0[..]],
         )?;
         tx.commit()?;
@@ -802,6 +1081,11 @@ impl Store {
         let mut out: Vec<_> = newest.into_values().collect();
         out.sort_by_key(|m| m.name.to_lowercase());
         Ok(out)
+    }
+
+    /// The version of a feed with nothing in it.
+    pub fn empty_version() -> Vec<u8> {
+        VersionVector::default().encode()
     }
 
     /// This peer's version of a feed, to send to a peer we sync with.
@@ -1205,5 +1489,114 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM feed_updates", [], |r| r.get(0))
             .unwrap();
         assert!(updates < COMPACT_AFTER);
+    }
+
+    /// Two people's copies of a conversation converge, and only the two of
+    /// them can write in it.
+    #[test]
+    fn direct_messages_sync_and_stay_between_two() {
+        let mut a = Store::open_in_memory().unwrap();
+        let mut b = Store::open_in_memory().unwrap();
+        let ka = a.secret_key().unwrap();
+        let kb = b.secret_key().unwrap();
+        let (da, new) = a.open_dm(kb.public()).unwrap();
+        assert!(new);
+        let (db, _) = b.open_dm(ka.public()).unwrap();
+        assert_eq!(da.id, db.id);
+        assert!(!a.open_dm(kb.public()).unwrap().1);
+
+        let hi = ChatMessage::new(&ka, da.id, "a", "hi", 1).unwrap();
+        let update = a.append(&hi).unwrap();
+        b.import(db.id, &update).unwrap();
+        let yo = ChatMessage::new(&kb, db.id, "b", "yo", 2).unwrap();
+        b.append(&yo).unwrap();
+        let theirs = b.export_since(db.id, &a.version(da.id).unwrap()).unwrap();
+        a.import(da.id, &theirs).unwrap();
+        let bodies = |s: &mut Store, id| -> Vec<String> {
+            s.messages(id, 10)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.body)
+                .collect()
+        };
+        assert_eq!(bodies(&mut a, da.id), ["hi", "yo"]);
+        assert_eq!(bodies(&mut b, db.id), ["hi", "yo"]);
+        assert_eq!(a.last_sent_by(da.id, &ka.public()).unwrap(), 1);
+        assert_eq!(a.dms().unwrap()[0].last_ms, 2);
+
+        // A third person's message, signed for this conversation, is
+        // ignored even if one of the two passes it on.
+        let kc = SecretKey::generate();
+        let sneaky = ChatMessage::new(&kc, da.id, "c", "let me in", 3).unwrap();
+        let doc = LoroDoc::new();
+        doc.import(
+            &a.export_since(da.id, &VersionVector::default().encode())
+                .unwrap(),
+        )
+        .unwrap();
+        let before = doc.oplog_vv();
+        doc.get_map(MESSAGES)
+            .insert(&sneaky.id.to_string(), sneaky.to_bytes())
+            .unwrap();
+        doc.commit();
+        let forged = doc.export(ExportMode::updates(&before)).unwrap();
+        let imported = a.import(da.id, &forged).unwrap();
+        assert!(imported.new_messages.is_empty());
+        assert_eq!(bodies(&mut a, da.id), ["hi", "yo"]);
+    }
+
+    /// A conversation's id can't be joined as a server, and conversations
+    /// survive a restart.
+    #[test]
+    fn direct_messages_are_kept_apart_from_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("beacon.db");
+        let peer = SecretKey::generate().public();
+        let id;
+        {
+            let mut store = Store::open(&path).unwrap();
+            let key = store.secret_key().unwrap();
+            id = store.open_dm(peer).unwrap().0.id;
+            let fake = Server {
+                id,
+                name: "gotcha".into(),
+                owner: None,
+            };
+            assert!(store.add_server(&fake).is_err());
+            assert!(store.remove_server(id).is_err());
+            assert!(store.servers().unwrap().is_empty());
+            assert!(store.open_dm(key.public()).is_err());
+            store
+                .append(&ChatMessage::new(&key, id, "me", "later", 5).unwrap())
+                .unwrap();
+            store.set_dm_delivered(id, 5).unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        let dms = store.dms().unwrap();
+        assert_eq!(dms.len(), 1);
+        assert_eq!((dms[0].id, dms[0].peer, dms[0].delivered_ms), (id, peer, 5));
+        assert_eq!(store.messages(id, 10).unwrap()[0].body, "later");
+        store.remove_dm(id).unwrap();
+        assert!(store.dms().unwrap().is_empty());
+        assert!(!store.is_dm(id));
+    }
+
+    #[test]
+    fn only_people_in_a_server_with_us_share_one() {
+        let mut store = Store::open_in_memory().unwrap();
+        let s = server(&mut store);
+        let friend = SecretKey::generate();
+        let stranger = SecretKey::generate();
+        let joined = Membership::new(&friend, s.id, "pal", true, 1).unwrap();
+        store.record_membership(&joined).unwrap();
+        assert!(store.shares_server(&friend.public()).unwrap());
+        assert!(!store.shares_server(&stranger.public()).unwrap());
+        assert_eq!(
+            store.peer_name(&friend.public()).unwrap().as_deref(),
+            Some("pal")
+        );
+        let left = Membership::new(&friend, s.id, "pal", false, 2).unwrap();
+        store.record_membership(&left).unwrap();
+        assert!(!store.shares_server(&friend.public()).unwrap());
     }
 }
