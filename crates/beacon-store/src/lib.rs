@@ -19,8 +19,8 @@ use std::{
 };
 
 use beacon_core::{
-    BlobHash, ChatMessage, LegacyServerDeletion, MessageId, Profile, PublicKey, SecretKey, Server,
-    ServerDeletion, ServerId, ServerOwner,
+    BlobHash, ChatMessage, LegacyServerDeletion, Membership, MessageId, Profile, PublicKey,
+    SecretKey, Server, ServerDeletion, ServerId, ServerOwner,
 };
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -29,6 +29,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub const COMPACT_AFTER: i64 = 200;
 
 const MESSAGES: &str = "messages";
+/// Map of signed [`Membership`] records, by [`Membership::key`]. Versions
+/// from before it only read [`MESSAGES`], and sync this along untouched.
+const MEMBERS: &str = "members";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -59,6 +62,8 @@ pub struct Imported {
     /// When a peer overwrote or removed messages this device knows, the
     /// update that puts them back. Send it to the other peers.
     pub repair: Option<Vec<u8>>,
+    /// True when someone's join or leave record arrived.
+    pub members_changed: bool,
 }
 
 /// A person's newest known profile, and where its photo stands here.
@@ -737,15 +742,66 @@ impl Store {
     /// Merges history from another peer: a live update or a sync response.
     pub fn import(&mut self, server: ServerId, bytes: &[u8]) -> Result<Imported> {
         let feed = self.feed(server)?;
+        let members_before = feed.doc.get_map(MEMBERS).len();
         let status = feed.doc.import(bytes)?;
         let pending = status.pending.is_some();
+        let members_changed = feed.doc.get_map(MEMBERS).len() != members_before;
         let (new_messages, repair) = self.scan(server)?;
         self.persist(server)?;
         Ok(Imported {
             new_messages,
             pending,
             repair,
+            members_changed,
         })
+    }
+
+    /// Adds a join or leave record written on this device. Returns the CRDT
+    /// update to broadcast to the other peers.
+    pub fn record_membership(&mut self, record: &Membership) -> Result<Vec<u8>> {
+        record.verify()?;
+        let feed = self.feed(record.server)?;
+        let before = feed.doc.oplog_vv();
+        feed.doc
+            .get_map(MEMBERS)
+            .insert(&record.key(), record.to_bytes())?;
+        feed.doc.commit();
+        let update = feed.doc.export(ExportMode::updates(&before))?;
+        self.persist(record.server)?;
+        Ok(update)
+    }
+
+    /// Each person's newest valid join or leave record in a server, ordered
+    /// by name. People who never wrote one (versions from before records)
+    /// aren't listed.
+    pub fn members(&mut self, server: ServerId) -> Result<Vec<Membership>> {
+        let feed = self.feed(server)?;
+        let LoroValue::Map(map) = feed.doc.get_map(MEMBERS).get_value() else {
+            return Ok(Vec::new());
+        };
+        let mut newest: HashMap<PublicKey, Membership> = HashMap::new();
+        for (key, value) in map.iter() {
+            let LoroValue::Binary(bytes) = value else {
+                continue;
+            };
+            // Anyone can write to the doc: keep only records signed by
+            // their member, for this server, under their own key.
+            let Ok(record) = Membership::from_bytes(bytes) else {
+                continue;
+            };
+            if record.server != server || record.key() != *key {
+                continue;
+            }
+            match newest.get(&record.member) {
+                Some(have) if !record.supersedes(have) => {}
+                _ => {
+                    newest.insert(record.member, record);
+                }
+            }
+        }
+        let mut out: Vec<_> = newest.into_values().collect();
+        out.sort_by_key(|m| m.name.to_lowercase());
+        Ok(out)
     }
 
     /// This peer's version of a feed, to send to a peer we sync with.
@@ -1008,6 +1064,62 @@ mod tests {
         assert_eq!(store.servers().unwrap(), vec![kept]);
         assert!(store.messages(s.id, 10).is_err());
         assert_eq!(store.deletion(s.id).unwrap().unwrap().server(), s.id);
+    }
+
+    #[test]
+    fn joins_and_leaves_converge() {
+        let (mut a, mut b) = (
+            Store::open_in_memory().unwrap(),
+            Store::open_in_memory().unwrap(),
+        );
+        let s = server(&mut a);
+        b.add_server(&s).unwrap();
+        let (ka, kb) = (a.secret_key().unwrap(), b.secret_key().unwrap());
+        a.record_membership(&Membership::new(&ka, s.id, "alice", true, 1).unwrap())
+            .unwrap();
+        b.record_membership(&Membership::new(&kb, s.id, "bob", true, 2).unwrap())
+            .unwrap();
+        // Bob leaves while they are apart, then both sync.
+        b.record_membership(&Membership::new(&kb, s.id, "bob", false, 3).unwrap())
+            .unwrap();
+        let to_b = a.export_since(s.id, &b.version(s.id).unwrap()).unwrap();
+        let to_a = b.export_since(s.id, &a.version(s.id).unwrap()).unwrap();
+        assert!(b.import(s.id, &to_b).unwrap().members_changed);
+        assert!(a.import(s.id, &to_a).unwrap().members_changed);
+        let state = |st: &mut Store| -> Vec<(String, bool)> {
+            st.members(s.id)
+                .unwrap()
+                .into_iter()
+                .map(|m| (m.name, m.joined))
+                .collect()
+        };
+        assert_eq!(
+            state(&mut a),
+            [("alice".into(), true), ("bob".into(), false)]
+        );
+        assert_eq!(state(&mut a), state(&mut b));
+        // Bob rejoins: his newer record wins everywhere.
+        let update = b
+            .record_membership(&Membership::new(&kb, s.id, "bob", true, 4).unwrap())
+            .unwrap();
+        a.import(s.id, &update).unwrap();
+        assert_eq!(
+            state(&mut a),
+            [("alice".into(), true), ("bob".into(), true)]
+        );
+        // Nobody can write a record for someone else.
+        let mut forged = Membership::new(&ka, s.id, "bob", false, 9).unwrap();
+        forged.member = kb.public();
+        let feed = a.feed(s.id).unwrap();
+        feed.doc
+            .get_map(MEMBERS)
+            .insert(&forged.key(), forged.to_bytes())
+            .unwrap();
+        feed.doc.commit();
+        assert_eq!(
+            state(&mut a),
+            [("alice".into(), true), ("bob".into(), true)]
+        );
     }
 
     #[test]

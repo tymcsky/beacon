@@ -235,6 +235,71 @@ async fn first_poster_deletes_an_old_server() {
     c.shutdown().await.unwrap();
 }
 
+/// Waits until `node` sees `who` in `server` as joined (or not).
+async fn wait_member(node: &Node, server: ServerId, who: PublicKey, joined: bool) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let found = node
+                .members(server)
+                .unwrap()
+                .into_iter()
+                .any(|m| m.member == who && m.joined == joined);
+            if found {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for joined = {joined}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_reaches_everyone_and_rejoining_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let server = a.create_server("squad").await.unwrap();
+    let ticket = a.ticket(server.id).unwrap().to_string();
+    let b = node(&dir, "bob").await;
+    let c = node(&dir, "carol").await;
+    let mut b_rx = b.subscribe();
+    let mut c_rx = c.subscribe();
+    b.join(&ticket).await.unwrap();
+    c.join(&ticket).await.unwrap();
+    wait_online(&mut b_rx, server.id).await;
+    wait_online(&mut c_rx, server.id).await;
+    for n in [&a, &b, &c] {
+        for who in [a.id(), b.id(), c.id()] {
+            wait_member(n, server.id, who, true).await;
+        }
+    }
+
+    // Carol is offline when Bob leaves.
+    c.shutdown().await.unwrap();
+    drop(c);
+    b.leave(server.id).await.unwrap();
+    assert!(b.servers().unwrap().is_empty());
+    wait_member(&a, server.id, b.id(), false).await;
+
+    // Carol comes back and learns it from Alice.
+    let c = node(&dir, "carol").await;
+    c.inner.lookup.add_endpoint_info(a.inner.endpoint.addr());
+    c.sync_with(server.id, a.id()).await.unwrap();
+    wait_member(&c, server.id, b.id(), false).await;
+
+    // Bob rejoins: his newer join wins over his leave everywhere.
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_member(&a, server.id, b.id(), true).await;
+    c.sync_with(server.id, a.id()).await.unwrap();
+    wait_member(&c, server.id, b.id(), true).await;
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    c.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn live_messages_and_catch_up() {
     let dir = tempfile::tempdir().unwrap();
