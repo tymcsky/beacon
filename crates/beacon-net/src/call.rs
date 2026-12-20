@@ -85,6 +85,9 @@ const KEYFRAME_MIN_GAP: Duration = Duration::from_millis(500);
 /// keyframe.
 const REORDER_WAIT: Duration = Duration::from_millis(150);
 
+/// The most any encoder may be asked for, whatever the app sets.
+const MAX_TRACK_BPS: u32 = 20_000_000;
+
 const CLOSE_BYE: u32 = 0;
 const CLOSE_REFUSED: u32 = 1;
 const CLOSE_DUPLICATE: u32 = 2;
@@ -616,7 +619,8 @@ impl Call {
 
     /// Sets the most bitrate the encoder of `track` may use.
     pub fn set_max_bitrate(&self, track: Track, bps: u32) {
-        self.0.tracks[track.idx()].lock().unwrap().max_bps = bps.max(track.min_bps());
+        self.0.tracks[track.idx()].lock().unwrap().max_bps =
+            bps.clamp(track.min_bps(), MAX_TRACK_BPS);
         self.0.update_bitrates();
     }
 
@@ -1267,13 +1271,20 @@ async fn control_reader(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: 
             }
             Control::Watch { track, on } => {
                 link.watching[track.idx()].store(on, Ordering::Relaxed);
+                // Read before taking the link's lock: never hold both.
+                let max = call.tracks[track.idx()].lock().unwrap().max_bps as f64;
                 {
                     let mut tx = link.tx[track.idx()].lock().unwrap();
                     tx.need_key = true;
                     tx.inflight.clear();
                     tx.cancel.send_modify(|g| *g += 1);
                     if on && tx.est_bps == 0.0 {
-                        tx.est_bps = track.start_bps();
+                        // Start at half the chosen cap (at least the
+                        // default start), then probe up from there.
+                        tx.est_bps = track.start_bps().max(max / 2.0);
+                        if max > 0.0 {
+                            tx.est_bps = tx.est_bps.min(max);
+                        }
                     }
                 }
                 if on {

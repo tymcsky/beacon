@@ -129,8 +129,17 @@ Built for low latency and low bandwidth:
 - **Video and screenshare** are captured and encoded in the webview with
   WebCodecs, preferring the GPU's H.264 encoder (`latencyMode: realtime`),
   so encoding a 1080p screen barely touches the CPU the game is using.
-  Screens are sent at up to 1080p60 (60 fps only when the encoder supports
-  two temporal layers, else 30), cameras at 640x360 30 fps.
+  Cameras are sent at 640x360 30 fps.
+- **You pick the screenshare quality.** The share button asks for a preset
+  and a bitrate limit (remembered for next time). Auto ceilings are tuned
+  for realtime H.264: 720p30 1.5 Mbps, 720p60 2.5, 1080p30 3, 1080p60 4.5
+  (default), 1440p60 8, and "sharp text" 1080p15 at 1.2 Mbps with the
+  encoder told to keep detail over motion. The capturer downscales to the
+  preset (never upscales), the H.264 level follows the pixel rate, and a
+  smaller screen gets a proportionally lower ceiling. Mesh means one copy
+  per watcher, so the dialog shows the upload cost, and the per-peer
+  estimator still lowers each copy when a link can't keep up. Manual limits
+  go up to 12 Mbps; Rust clamps any encoder target to 20 Mbps.
 - **One QUIC stream per video frame.** A frame not acknowledged within its
   deadline (300 ms, keyframes 800 ms) is reset instead of queueing behind
   newer ones; frames that depended on it are cancelled and the next frame to
