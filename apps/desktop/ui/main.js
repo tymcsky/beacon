@@ -9,6 +9,7 @@ const safe = (fn) => (...args) => fn(...args).catch(() => {});
 const state = {
   me: null,
   servers: [], // [{ id, name, online }]
+  friends: [], // [{ id, name, added_at_ms }]
   dms: [], // direct message conversations: [{ id, peer_id, name, delivered_ms, last_ms }]
   current: null, // server id, or a conversation's id
   seen: new Set(), // message ids shown in the current feed
@@ -216,14 +217,37 @@ function renderServers() {
 function renderDms(list) {
   const label = document.createElement("div");
   label.className = "section-label dm-label";
-  label.textContent = "Direct messages";
+  const text = document.createElement("span");
+  text.textContent = "Direct messages";
+  const add = document.createElement("button");
+  add.className = "icon-btn xs";
+  add.title = "Add a friend";
+  add.setAttribute("aria-label", "Add a friend");
+  add.append(svgIcon("user-plus"));
+  add.addEventListener("click", openFriends);
+  label.append(text, add);
   list.append(label);
-  if (!state.dms.length) {
+  // Friends we haven't talked to yet show after the conversations.
+  const talking = new Set(state.dms.map((d) => d.peer_id));
+  const quiet = state.friends.filter((f) => !talking.has(f.id) && f.id !== state.me?.id);
+  if (!state.dms.length && !quiet.length) {
     const hint = document.createElement("p");
     hint.className = "dm-hint";
-    hint.textContent = "Message a friend from a server's member list.";
+    hint.textContent = "Add a friend, or message someone from a server's member list.";
     list.append(hint);
     return;
+  }
+  const quietEls = [];
+  for (const f of quiet) {
+    const b = document.createElement("button");
+    b.className = "server dm quiet";
+    b.title = `Message ${f.name}`;
+    const name = document.createElement("span");
+    name.className = "server-name";
+    name.textContent = f.name;
+    b.append(newAvatar(f.id, f.name), name);
+    b.addEventListener("click", () => openDm(f.id));
+    quietEls.push(b);
   }
   for (const d of state.dms) {
     const active = d.id === state.current;
@@ -238,7 +262,53 @@ function renderDms(list) {
     b.addEventListener("click", () => selectServer(d.id, "chat"));
     list.append(b);
   }
+  list.append(...quietEls);
 }
+
+const isFriend = (id) => state.friends.some((f) => f.id === id);
+
+async function loadFriends() {
+  state.friends = await invoke("list_friends").catch(() => state.friends);
+  renderServers();
+  renderHeader();
+  renderMembers();
+}
+
+// The add-a-friend dialog: our code to send, and a box for theirs.
+const openFriends = safe(async () => {
+  const mine = $("my-friend-code");
+  mine.value = "Getting an address friends can reach…";
+  $("friend-code-input").value = "";
+  $("friends-dialog").showModal();
+  $("friend-code-input").focus();
+  mine.value = await call("friend_code");
+});
+
+$("copy-friend-code").addEventListener("click", safe(async () => {
+  const ta = $("my-friend-code");
+  ta.select();
+  try {
+    await navigator.clipboard.writeText(ta.value);
+  } catch {
+    document.execCommand("copy");
+  }
+  $("copy-friend-code").textContent = "Copied";
+  setTimeout(() => ($("copy-friend-code").textContent = "Copy"), 1500);
+}));
+
+$("add-friend-form").addEventListener("submit", safe(async (e) => {
+  e.preventDefault();
+  const id = await call("add_friend_code", { code: $("friend-code-input").value.trim() });
+  $("friends-dialog").close();
+  await loadFriends();
+  await openDm(id);
+}));
+
+const toggleFriend = safe(async (id) => {
+  if (isFriend(id)) await call("remove_friend", { peerId: id });
+  else await call("add_friend", { peerId: id });
+  await loadFriends();
+});
 
 function currentDm() {
   return state.dms.find((d) => d.id === state.current) || null;
@@ -326,12 +396,22 @@ function renderHeader() {
   $("app").classList.toggle("in-dm", !!d);
   $("server-avatar").classList.toggle("square", !d);
   $("close-dm").hidden = !d;
+  $("dm-friend").hidden = !d;
+  if (d) {
+    const friend = isFriend(d.peer_id);
+    $("dm-friend").title = friend ? `Remove ${d.name} from friends` : `Add ${d.name} as a friend`;
+    $("dm-friend").setAttribute("aria-pressed", String(friend));
+  }
   if (d) {
     $("server-name").textContent = d.name;
     $("server-name").title = d.peer_id;
     avatar($("server-avatar"), d.peer_id, d.name);
     $("server-avatar").hidden = false;
-    $("online").replaceChildren(`Direct message · only you and ${d.name} can see this`);
+    $("online").replaceChildren(
+      isFriend(d.peer_id)
+        ? `Friend · only you and ${d.name} can see this`
+        : `Direct message · only you and ${d.name} can see this`,
+    );
     $("online").classList.remove("live");
     for (const id of ["invite", "server-options", "server-menu-btn"]) $(id).disabled = true;
     for (const id of ["message-input", "send", "attach"]) $(id).disabled = false;
@@ -345,6 +425,7 @@ function renderHeader() {
     return;
   }
   $("server-name").removeAttribute("title");
+  $("dm-note").hidden = true;
   const s = currentServer();
   $("server-name").textContent = s ? s.name : "Welcome to Beacon";
   avatar($("server-avatar"), s?.id ?? "", s?.name ?? "");
@@ -611,9 +692,30 @@ function renderMembers() {
           : "";
     text.append(name, sub);
     li.append(wrap, text);
-    if (!me) li.append(messageButton(id, p.name));
+    if (!me) {
+      const actions = document.createElement("span");
+      actions.className = "member-actions";
+      actions.append(friendButton(id, p.name), messageButton(id, p.name));
+      li.append(actions);
+    }
     list.append(li);
   }
+}
+
+// Adds or removes someone as a friend.
+function friendButton(id, name) {
+  const b = document.createElement("button");
+  const friend = isFriend(id);
+  b.className = "icon-btn sm dm-btn" + (friend ? " on" : "");
+  b.title = friend ? `Remove ${name} from friends` : `Add ${name} as a friend`;
+  b.setAttribute("aria-label", b.title);
+  b.setAttribute("aria-pressed", String(friend));
+  b.append(svgIcon("user-plus"));
+  b.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleFriend(id);
+  });
+  return b;
 }
 
 // A button that opens a direct message conversation with someone.
@@ -810,7 +912,12 @@ function renderSettings(info) {
       : `Left ${fmtTime(m.at_ms)}`;
     text.append(name, sub);
     li.append(newAvatar(m.id, m.name, "sm"), text);
-    if (m.joined && m.id !== state.me?.id) li.append(messageButton(m.id, m.name));
+    if (m.joined && m.id !== state.me?.id) {
+      const actions = document.createElement("span");
+      actions.className = "member-actions";
+      actions.append(friendButton(m.id, m.name), messageButton(m.id, m.name));
+      li.append(actions);
+    }
     list.append(li);
   }
   $("ss-delete-row").hidden = !info.can_delete;
@@ -1007,6 +1114,13 @@ listen("dm:delivered", ({ payload }) => {
   if (payload.id === state.current) renderDelivery();
 });
 
+$("dm-friend").addEventListener("click", () => {
+  const d = currentDm();
+  if (d) toggleFriend(d.peer_id);
+});
+
+listen("friends:changed", () => loadFriends());
+
 $("close-dm").addEventListener("click", () => {
   const d = currentDm();
   if (!d) return;
@@ -1051,5 +1165,6 @@ window.addEventListener("DOMContentLoaded", async () => {
   renderMe();
   state.current = localStorage.getItem("beacon.server") || null;
   state.dms = await call("list_dms");
+  state.friends = await call("list_friends");
   await loadServers();
 });

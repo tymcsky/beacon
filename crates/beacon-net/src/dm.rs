@@ -23,9 +23,10 @@
 //! starts), and a timer retries every few minutes while anything is
 //! undelivered.
 //!
-//! Only someone who is in a server with us (they posted in it, or their
-//! newest join record says they are in it), or who we already have a
-//! conversation with, can start one. Everyone else is refused before
+//! Only a friend we added (see [`crate::friends`]), someone who is in a
+//! server with us (they posted in it, or their newest join record says they
+//! are in it), or someone we already have a conversation with, can start
+//! one. Everyone else is refused before
 //! anything is read.
 
 use std::{sync::Weak, time::Duration};
@@ -114,8 +115,8 @@ impl Node {
         if let Some(dm) = self.dm(id)? {
             return Ok(dm);
         }
-        if !self.store(|s| s.shares_server(&peer))? {
-            bail!("you can only message people who are in a server with you");
+        if !self.may_message_us(&peer)? {
+            bail!("you can only message friends and people who are in a server with you");
         }
         let (dm, _) = self.store(|s| s.open_dm(peer))?;
         // Picks up anything they sent before we opened it on our side.
@@ -171,7 +172,7 @@ impl Node {
         });
     }
 
-    /// Called when `peer` shows up online, e.g. as a gossip neighbor: if we
+    /// Called when `peer` shows up online, or was just added as a friend, e.g. as a gossip neighbor: if we
     /// have a conversation with them, catch up both ways.
     pub(crate) fn on_peer_online(&self, peer: PublicKey) {
         let id = beacon_core::dm_id(&self.id(), &peer);
@@ -240,8 +241,8 @@ impl Node {
         let me = self.id();
         let id = beacon_core::dm_id(&me, &peer);
         let existed = self.is_dm(id);
-        if !existed && (peer == me || !self.store(|s| s.shares_server(&peer))?) {
-            bail!("not in a server with us");
+        if !existed && !self.may_message_us(&peer)? {
+            bail!("not a friend or in a server with us");
         }
         let (mut send, mut recv) = conn.accept_bi().await?;
         let hello: Hello = postcard::from_bytes(&read_frame(&mut recv, MAX_HELLO).await?)?;

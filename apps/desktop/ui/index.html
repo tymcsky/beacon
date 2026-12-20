@@ -96,6 +96,9 @@
         <button role="menuitem" data-action="delete" class="danger" hidden><svg class="icon"><use href="#i-trash"/></svg> Delete server</button>
       </div>
       <div class="topbar-actions">
+        <button id="dm-friend" class="icon-btn" title="Add as a friend" aria-label="Friend" aria-pressed="false" hidden>
+          <svg class="icon"><use href="#i-user-plus"/></svg>
+        </button>
         <button id="close-dm" class="icon-btn" title="Delete conversation" aria-label="Delete conversation" hidden>
           <svg class="icon"><use href="#i-trash"/></svg>
         </button>
@@ -335,6 +338,26 @@
       <button id="confirm-delete" class="btn danger">Delete for everyone</button>
       <button class="btn ghost" data-close>Cancel</button>
     </div>
+  </dialog>
+
+  <dialog id="friends-dialog">
+    <h2>Add a friend</h2>
+    <p class="muted">Friends can message each other without sharing a server. Send them your code and paste theirs below. Messages go through once you've both added each other.</p>
+    <div class="field">Your friend code
+      <textarea id="my-friend-code" rows="3" readonly></textarea>
+    </div>
+    <div class="row">
+      <button id="copy-friend-code" class="btn sm">Copy</button>
+    </div>
+    <form method="dialog" id="add-friend-form">
+      <label class="field">Their friend code
+        <textarea id="friend-code-input" rows="3" placeholder="Paste a code (starts with beaconfriend…)" required></textarea>
+      </label>
+      <div class="row">
+        <button type="submit" class="btn primary">Add friend</button>
+        <button type="button" class="btn ghost" data-close>Cancel</button>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="close-dm-dialog">

@@ -152,6 +152,52 @@ fn close_dm(node: State<'_, Node>, dm_id: String) -> CmdResult<()> {
 }
 
 #[derive(Serialize, Clone)]
+struct FriendDto {
+    id: String,
+    name: String,
+    added_at_ms: u64,
+}
+
+#[tauri::command]
+fn list_friends(node: State<'_, Node>) -> CmdResult<Vec<FriendDto>> {
+    Ok(node
+        .friends()
+        .map_err(err)?
+        .into_iter()
+        .map(|f| FriendDto {
+            id: f.peer.to_string(),
+            name: node.peer_name(&f.peer),
+            added_at_ms: f.added_at_ms,
+        })
+        .collect())
+}
+
+/// Our friend code, once friends outside our network can reach us.
+#[tauri::command]
+async fn friend_code(node: State<'_, Node>) -> CmdResult<String> {
+    node.online().await;
+    Ok(node.friend_code().map_err(err)?.to_string())
+}
+
+/// Adds a friend from their code. Returns their id.
+#[tauri::command]
+fn add_friend_code(node: State<'_, Node>, code: String) -> CmdResult<String> {
+    Ok(node.add_friend_code(&code).map_err(err)?.to_string())
+}
+
+/// Adds someone from a server we share as a friend.
+#[tauri::command]
+fn add_friend(node: State<'_, Node>, peer_id: String) -> CmdResult<()> {
+    node.add_friend(peer_id.parse().map_err(err)?).map_err(err)
+}
+
+#[tauri::command]
+fn remove_friend(node: State<'_, Node>, peer_id: String) -> CmdResult<()> {
+    node.remove_friend(&peer_id.parse().map_err(err)?)
+        .map_err(err)
+}
+
+#[derive(Serialize, Clone)]
 struct PeersDto {
     server_id: String,
     online: usize,
@@ -363,6 +409,7 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
             };
             let sent = match event {
                 Event::Message(m) => app.emit("chat:message", MessageDto::new(&node, m)),
+                Event::Friends => app.emit("friends:changed", ()),
                 Event::DmDelivered { dm } => match node.dm(dm) {
                     Ok(Some(d)) => app.emit("dm:delivered", DmDto::new(&node, d)),
                     _ => Ok(()),
@@ -511,6 +558,11 @@ pub fn run() {
             list_dms,
             open_dm,
             close_dm,
+            list_friends,
+            friend_code,
+            add_friend_code,
+            add_friend,
+            remove_friend,
             media::add_media,
             media::fetch_media,
             media::has_media,
