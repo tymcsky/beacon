@@ -209,3 +209,42 @@ mod tests {
         dec.conceal(&mut out).unwrap();
     }
 }
+
+#[cfg(test)]
+mod plc {
+    use super::*;
+
+    /// unsafe-libopus 0.2.0 concealed every lost frame as full-scale noise
+    /// (the constant clicking in calls). Concealment must stay quiet after
+    /// silence and fade out after speech.
+    #[test]
+    fn concealment_is_quiet_and_fades() {
+        for amp in [0.0f32, 6000.0] {
+            let mut enc = Encoder::new(32_000, 10).unwrap();
+            let mut dec = Decoder::new().unwrap();
+            let mut buf = [0u8; MAX_PACKET];
+            let mut out = [0i16; FRAME_SAMPLES];
+            for f in 0..20 {
+                let mut pcm = [0i16; FRAME_SAMPLES];
+                for (i, s) in pcm.iter_mut().enumerate() {
+                    let t = (f * FRAME_SAMPLES + i) as f32 / 48_000.0;
+                    *s = ((t * 300.0 * std::f32::consts::TAU).sin() * amp) as i16;
+                }
+                if let Some(n) = enc.encode(&pcm, &mut buf).unwrap() {
+                    dec.decode(&buf[..n], &mut out).unwrap();
+                }
+            }
+            let mut peaks = vec![];
+            for _ in 0..6 {
+                dec.conceal(&mut out).unwrap();
+                peaks.push(out.iter().map(|s| s.unsigned_abs()).max().unwrap());
+            }
+            let limit = (amp * 1.3) as u16 + 50;
+            assert!(peaks.iter().all(|&p| p <= limit), "amp {amp}: {peaks:?}");
+            assert!(
+                peaks[5] <= 50,
+                "amp {amp}: concealment doesn't fade: {peaks:?}"
+            );
+        }
+    }
+}

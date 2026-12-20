@@ -11,4 +11,5 @@ cpal = "0.18"
 nnnoiseless = { version = "0.5", default-features = false }
 tracing = "0.1"
 # libopus 1.3.1 translated to Rust: no C compiler or CMake needed to build.
-unsafe-libopus = "0.2"
+# Pinned: 0.2.0 conceals lost frames as full-scale noise (see opus.rs tests).
+unsafe-libopus = "=0.1.3"
