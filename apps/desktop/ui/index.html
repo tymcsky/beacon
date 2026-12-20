@@ -37,7 +37,6 @@
     <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13a1 1 0 0 0 1.5.9l10.2-6.5a1 1 0 0 0 0-1.8L9.5 4.6A1 1 0 0 0 8 5.5z" fill="currentColor"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
     <symbol id="i-retry" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.5 6.2L3 16M3 21v-5h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-    <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
     <symbol id="i-volume" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></g></symbol>
   </svg>
 
@@ -151,23 +150,11 @@
           <svg class="icon"><use href="#i-attach"/></svg>
         </button>
         <input id="file-input" type="file" accept="image/*,video/*" multiple hidden />
-        <button id="gif-btn" class="gif-btn" type="button" title="GIFs shared in your servers" aria-label="GIFs" aria-haspopup="dialog" aria-expanded="false" disabled>GIF</button>
         <input id="message-input" placeholder="Message" aria-label="Message" maxlength="4000" autocomplete="off" disabled />
         <button id="send" class="send" type="submit" title="Send" aria-label="Send" disabled>
           <svg class="icon"><use href="#i-send"/></svg>
         </button>
       </form>
-      <div id="gif-picker" class="gif-picker" role="dialog" aria-label="GIFs" hidden>
-        <div class="gif-head">
-          <input id="gif-search" type="search" placeholder="Search GIFs your group has shared" aria-label="Search GIFs" autocomplete="off" maxlength="100" />
-          <div class="gif-tabs" role="tablist">
-            <button type="button" class="gif-tab active" data-tab="all" role="tab" aria-selected="true">All</button>
-            <button type="button" class="gif-tab" data-tab="starred" role="tab" aria-selected="false">Starred</button>
-          </div>
-        </div>
-        <div id="gif-grid" class="gif-grid"></div>
-        <p id="gif-empty" class="gif-empty" hidden></p>
-      </div>
       <div id="drop-zone" class="drop-zone" hidden>
         <div class="drop-card">
           <svg class="icon"><use href="#i-attach"/></svg>
@@ -315,7 +302,6 @@
 
   <script src="main.js"></script>
   <script src="media.js"></script>
-  <script src="gifs.js"></script>
   <script src="call.js"></script>
 </body>
 </html>

@@ -680,61 +680,6 @@ dialog input:focus-visible, dialog textarea:focus-visible, .composer input:focus
 }
 .tiles:not(:has(.screen)) .tile { aspect-ratio: 16 / 9; }
 
-/* ---- GIF picker ---- */
-
-.gif-btn {
-  display: grid; place-items: center; height: 26px; padding: 0 7px; border-radius: var(--r-sm);
-  border: 1.5px solid currentColor; color: var(--text-2);
-  font-size: 11px; font-weight: 700; letter-spacing: 0.04em;
-  transition: background 0.15s, color 0.15s;
-}
-.gif-btn:hover:not(:disabled), .gif-btn.active { color: var(--text); background: var(--bg-3); }
-.gif-btn.active { color: var(--accent); }
-.gif-btn:disabled { color: var(--text-3); }
-
-.gif-picker {
-  position: absolute; left: 16px; bottom: 72px; z-index: 6;
-  display: flex; flex-direction: column;
-  width: min(420px, calc(100% - 32px)); height: min(460px, calc(100% - 96px));
-  background: var(--bg-2); border: 1px solid var(--bg-3); border-radius: var(--r-lg);
-  box-shadow: var(--shadow); overflow: hidden;
-}
-.gif-head { display: flex; flex-direction: column; gap: 8px; padding: 12px 12px 8px; border-bottom: 1px solid var(--line); }
-.gif-head input {
-  font: inherit; font-size: 14px; color: inherit; background: var(--bg-0); border: 1px solid var(--bg-3);
-  border-radius: var(--r-md); padding: 8px 12px; width: 100%; outline: 0;
-}
-.gif-head input:focus { border-color: color-mix(in srgb, var(--accent) 60%, transparent); }
-.gif-tabs { display: flex; gap: 4px; }
-.gif-tab {
-  padding: 4px 10px; border-radius: 999px; font-size: 12.5px; color: var(--text-2);
-  transition: background 0.15s, color 0.15s;
-}
-.gif-tab:hover { background: var(--bg-3); color: var(--text); }
-.gif-tab.active { background: var(--accent-soft); color: var(--accent-hi); }
-
-.gif-grid { flex: 1; min-height: 0; overflow-y: auto; display: flex; gap: 6px; padding: 8px 10px 10px; align-items: flex-start; }
-.gif-col { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
-.gif-tile {
-  position: relative; width: 100%; border-radius: var(--r-sm); overflow: hidden; cursor: pointer;
-  background: var(--bg-3); outline: 0;
-}
-.gif-tile img { display: block; width: 100%; height: 100%; object-fit: cover; }
-.gif-tile.loading { animation: gif-pulse 1.4s ease-in-out infinite; }
-.gif-tile:hover, .gif-tile:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
-.gif-tile.unavailable { opacity: 0.35; cursor: default; }
-@keyframes gif-pulse { 50% { background: var(--bg-4); } }
-.gif-star {
-  position: absolute; top: 6px; right: 6px; display: grid; place-items: center; width: 26px; height: 26px;
-  border-radius: 50%; background: rgba(12, 12, 14, 0.72); color: var(--text-2);
-  opacity: 0; transition: opacity 0.12s, color 0.12s;
-}
-.gif-star .icon { width: 14px; height: 14px; }
-.gif-tile:hover .gif-star, .gif-tile:focus-within .gif-star, .gif-star.on { opacity: 1; }
-.gif-star:hover { color: var(--text); }
-.gif-star.on { color: var(--amber); }
-.gif-empty { padding: 24px 28px 32px; text-align: center; color: var(--text-3); font-size: 13px; line-height: 1.5; }
-
 /* Focus and drag. Clicking a tile focuses it (.tiles.focused, .tile.focus):
    it fills the call view and the rest move to .tile-strip beside it, or
    below it in a narrow window. Tiles can be dragged to reorder them. */

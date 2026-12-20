@@ -78,7 +78,7 @@
   --danger-soft: #3a1f1f; --danger-text: #f28b8a;
   color: var(--text);
 }
-:root[data-theme="daylight"] :is(.media-item, .pending-item, .gif-star) {
+:root[data-theme="daylight"] :is(.media-item, .pending-item) {
   --text: #ededf0; --text-2: #a4a4ad;
   color: var(--text);
 }

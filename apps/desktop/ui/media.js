@@ -699,5 +699,5 @@ const MediaUI = (() => {
     renderTray();
   }
 
-  return { renderMessage, takeOutgoing, onServer, mediaUrl, ensure, fmtBytes };
+  return { renderMessage, takeOutgoing, onServer, mediaUrl };
 })();
