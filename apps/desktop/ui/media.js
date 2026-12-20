@@ -46,8 +46,67 @@ const MediaUI = (() => {
   }
 
   // Links in messages open in the default browser, never inside Beacon.
+  // Links that look like a way to deliver malware or fake a site ask first.
   function openLink(url) {
-    invoke("open_link", { url }).catch(showError);
+    const why = linkRisk(url);
+    if (!why) {
+      invoke("open_link", { url }).catch(showError);
+      return;
+    }
+    const dlg = document.getElementById("link-dialog");
+    document.getElementById("link-why").textContent = why;
+    document.getElementById("link-url").textContent = url;
+    const ok = document.getElementById("confirm-link");
+    const go = () => {
+      dlg.close();
+      invoke("open_link", { url }).catch(showError);
+    };
+    ok.addEventListener("click", go, { once: true });
+    dlg.addEventListener("close", () => ok.removeEventListener("click", go), { once: true });
+    dlg.showModal();
+  }
+
+  // File types that run code, or archives that usually carry it.
+  const RISKY_FILE =
+    /\.(exe|msi|msix|msixbundle|appx|appxbundle|bat|cmd|com|scr|pif|cpl|dll|sys|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|hta|jar|lnk|url|reg|msc|iso|img|vhd|vhdx|zip|rar|7z|cab|apk|dmg|pkg|deb|rpm|sh|appimage|run|bin)$/i;
+
+  // Why a link deserves a second look, or "" if it doesn't.
+  function linkRisk(raw) {
+    let u;
+    try {
+      u = new URL(raw);
+    } catch {
+      return "This link looks malformed.";
+    }
+    const host = u.hostname;
+    let file = "";
+    try {
+      file = decodeURIComponent(u.pathname.split("/").pop() || "");
+    } catch {
+      file = u.pathname.split("/").pop() || "";
+    }
+    if (RISKY_FILE.test(file)) {
+      return `It downloads "${file}", a kind of file that can install or run programs on your computer. Only open it if you trust the person who sent it and expected this file.`;
+    }
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(host) || host.startsWith("[")) {
+      return "It points to a bare IP address instead of a named website, which is common for malware downloads.";
+    }
+    if (host.split(".").some((part) => part.startsWith("xn--"))) {
+      return "Its address uses look-alike characters, so it may not be the site it appears to be.";
+    }
+    if (u.protocol === "http:" && /(login|signin|sign-in|account|password|verify|wallet)/i.test(u.href)) {
+      return "It asks for account details over an unencrypted connection.";
+    }
+    return "";
+  }
+
+  // The real host of a link, to show beside text the sender chose.
+  function hostOf(url) {
+    try {
+      return new URL(url).hostname.replace(/^www\./, "");
+    } catch {
+      return "";
+    }
   }
 
   function trimUrl(url) {
@@ -88,11 +147,21 @@ const MediaUI = (() => {
     return frag;
   }
 
-  document.addEventListener("click", (e) => {
+  // Every link click goes through openLink. Middle and Ctrl/Shift clicks
+  // too: left to the webview, they would open the page in a new window
+  // inside Beacon instead of the browser.
+  function onLinkClick(e) {
     const a = e.target.closest("a[href]");
-    if (!a || !/^https?:/i.test(a.getAttribute("href"))) return;
+    if (!a) return;
     e.preventDefault();
-    openLink(a.href);
+    if (e.type === "auxclick" && e.button !== 1) return;
+    if (/^https?:/i.test(a.getAttribute("href"))) openLink(a.href);
+  }
+  document.addEventListener("click", onLinkClick);
+  document.addEventListener("auxclick", onLinkClick);
+  // Dragging a link out could drop it somewhere that runs it.
+  document.addEventListener("dragstart", (e) => {
+    if (e.target.closest?.("a[href]")) e.preventDefault();
   });
 
   // ---- fetching ----
@@ -306,7 +375,13 @@ const MediaUI = (() => {
     }
     const card = el("div", "link-card" + (p.image && p.large_image ? " large" : ""));
     const text = el("div", "link-text");
-    if (p.site_name) text.append(el("div", "link-site", p.site_name));
+    // The site name comes from the sender, so it could claim to be any
+    // site: show where the link really goes beside it.
+    const host = hostOf(p.url);
+    const site = p.site_name && p.site_name.toLowerCase() !== host.toLowerCase()
+      ? `${p.site_name} · ${host}`
+      : host || p.site_name;
+    if (site) text.append(el("div", "link-site", site));
     if (p.title) {
       const t = el("a", "link-title", p.title);
       t.href = p.url;

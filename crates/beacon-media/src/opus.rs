@@ -16,6 +16,8 @@ pub const FRAME_MS: u32 = 20;
 /// is a few hundred bytes; this leaves room for VBR peaks plus FEC and stays
 /// inside one QUIC datagram.
 pub const MAX_PACKET: usize = 1000;
+/// Largest packet handed to the decoder.
+const MAX_DECODE_PACKET: usize = 1275;
 
 /// Voice encoder.
 pub struct Encoder(*mut unsafe_ffi::OpusEncoder);
@@ -164,6 +166,11 @@ impl Decoder {
     }
 
     fn run(&mut self, packet: &[u8], out: &mut [i16; FRAME_SAMPLES], fec: bool) -> Result<()> {
+        // Packets come from the network: never hand libopus more than a
+        // valid Opus packet can be (RFC 6716, 3.4: 1275 bytes per frame).
+        if packet.len() > MAX_DECODE_PACKET {
+            bail!("opus packet too large: {} bytes", packet.len());
+        }
         let (ptr, len) = if packet.is_empty() {
             (std::ptr::null(), 0)
         } else {

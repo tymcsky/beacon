@@ -494,6 +494,47 @@ fn check_body(body: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Text written by a peer, made safe to show: control characters and
+/// bidirectional overrides are dropped (they can flip how a name or link
+/// reads, e.g. to pass "exe.jpg" off as "gpj.exe"), and whitespace runs
+/// become one space. Use for names and other single-line labels.
+pub fn display_safe(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars * 4));
+    let mut space = false;
+    for c in s.chars() {
+        if is_hidden_format(c) {
+            continue;
+        }
+        if c.is_whitespace() || c.is_control() {
+            space = !out.is_empty();
+            continue;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Like [`display_safe`], for multi-line text such as message bodies:
+/// keeps line breaks and tabs, drops other control characters and
+/// bidirectional overrides.
+pub fn body_safe(s: &str) -> String {
+    s.chars()
+        .filter(|&c| !is_hidden_format(c) && (!c.is_control() || c == '\n' || c == '\t'))
+        .collect()
+}
+
+/// Bidirectional embedding, override and isolate characters.
+fn is_hidden_format(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 /// A person's profile photo, as a blob to fetch from peers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AvatarRef {
@@ -762,6 +803,14 @@ mod tests {
         let mut tampered = d;
         tampered.deleted_at_ms = 8;
         assert!(ServerDeletion::from_bytes(&tampered.to_bytes()).is_err());
+    }
+
+    #[test]
+    fn display_safe_strips_tricks() {
+        assert_eq!(display_safe("  tyler\n\t x ", 64), "tyler x");
+        assert_eq!(display_safe("pic\u{202E}gpj.exe", 64), "picgpj.exe");
+        assert_eq!(display_safe("abcdef", 3), "abc");
+        assert_eq!(body_safe("a\nb\u{0007}\u{2067}c"), "a\nbc");
     }
 
     #[test]

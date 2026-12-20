@@ -402,7 +402,41 @@ function noteMember(m) {
   noteMember.timer = setTimeout(renderMembers, 0);
 }
 
+// Names are chosen freely, so two people can show the same one, e.g. to
+// pass as someone else. Ids that share a name get a short tag of their id
+// wherever the name shows, so the copy can be told apart.
+function twinIds() {
+  const byName = new Map();
+  for (const [id, p] of state.members) {
+    const key = (p.name || "").trim().toLowerCase();
+    if (!byName.has(key)) byName.set(key, []);
+    byName.get(key).push(id);
+  }
+  if (state.me?.name) {
+    const mine = byName.get(state.me.name.trim().toLowerCase());
+    if (mine && !mine.includes(state.me.id)) mine.push(state.me.id);
+  }
+  return new Set([...byName.values()].filter((ids) => ids.length > 1).flat());
+}
+
+function idTag(id) {
+  const tag = document.createElement("span");
+  tag.className = "id-tag";
+  tag.textContent = `#${id.slice(0, 6)}`;
+  tag.title = "Someone else here uses this name too. This tag shows which person this is.";
+  return tag;
+}
+
+function markTwins(twins) {
+  for (const name of $("messages").querySelectorAll(".message .author")) {
+    const id = name.closest(".message")?.dataset.author;
+    if (id && twins.has(id) && !name.querySelector(".id-tag")) name.append(" ", idTag(id));
+  }
+}
+
 function renderMembers() {
+  const twins = twinIds();
+  markTwins(twins);
   const list = $("member-list");
   list.replaceChildren();
   const s = currentServer();
@@ -428,6 +462,7 @@ function renderMembers() {
     name.className = "member-name";
     name.textContent = p.name;
     name.title = id;
+    if (twins.has(id)) name.append(" ", idTag(id));
     const sub = document.createElement("div");
     sub.className = "member-sub";
     sub.textContent = me ? "You" : p.last ? `Last posted ${fmtTime(p.last)}` : "";
