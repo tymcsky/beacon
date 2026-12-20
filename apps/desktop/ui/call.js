@@ -296,7 +296,14 @@ const CallUI = (() => {
     t.inflight++;
     t.chain = t.chain
       .then(() => window.__TAURI__.core.invoke("video_frame", buf))
-      .catch(() => {})
+      .catch((e) => {
+        // Usually nothing (we just left), but say so once per track, or a
+        // broken send path is invisible.
+        if (!t.sendFailed) {
+          t.sendFailed = true;
+          uiLog("error", `${t.kind} frames can't reach the network: ${e?.message || e}`);
+        }
+      })
       .finally(() => t.inflight--);
   }
 

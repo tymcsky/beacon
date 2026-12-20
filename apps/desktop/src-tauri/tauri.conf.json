@@ -19,7 +19,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' beacon-media: http://beacon-media.localhost blob: data:; media-src 'self' beacon-media: http://beacon-media.localhost blob:"
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' beacon-media: http://beacon-media.localhost blob: data:; media-src 'self' beacon-media: http://beacon-media.localhost blob:"
     }
   },
   "bundle": {
