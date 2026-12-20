@@ -1719,6 +1719,10 @@ const CallUI = (() => {
 
   const { listen } = window.__TAURI__.event;
 
+  // "Leave call" in the tray menu, maybe while the window is hidden.
+  listen("tray:leave-call", () => {
+    if (st.server) leave();
+  });
   listen("call:presence", ({ payload }) => {
     st.presence.set(payload.server_id, payload.peers);
     renderServers();
