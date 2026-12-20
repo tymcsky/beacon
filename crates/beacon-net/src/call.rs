@@ -32,7 +32,17 @@
 //! nobody is. For each peer and track the sender estimates what the link
 //! can carry from how long frames take to be acknowledged (a rise over the
 //! fastest time seen means a queue is building) and from missed deadlines,
-//! and the encoder's bitrate follows the slowest watcher. Frames of an
+//! and the encoder's bitrate follows the slowest watcher.
+//!
+//! So that one weak link or small tile doesn't decide the picture for
+//! everyone, the app can offer a second, smaller encoding of a track (its
+//! [`Rendition::Low`]). Watchers say how large they show a track, and each
+//! gets the small one while its tile is small or its link can't keep up with
+//! the others. To the watcher a switch is just a keyframe of another size, so
+//! this works with versions from before it. A watcher that shows nothing
+//! (minimized, or reading chat) gets no video at all until it looks again.
+//!
+//! Frames of an
 //! enhancement temporal layer are skipped for a peer whose link is backed
 //! up, halving its frame rate without breaking the stream. Peers reached
 //! only through a relay get a lower bitrate cap, since public relays are
@@ -49,6 +59,7 @@ use std::{
 
 use beacon_core::{SecretKey, Signature};
 use iroh::endpoint::{RecvStream, SendStream, VarInt};
+use n0_future::FuturesUnordered;
 use tokio::sync::{mpsc, watch};
 
 use super::*;
@@ -68,9 +79,11 @@ const PRESENCE_TTL: Duration = Duration::from_secs(40);
 /// Announcements this far from our clock are ignored (replays).
 const PRESENCE_MAX_SKEW_MS: u64 = 120_000;
 /// If the peer that should dial us hasn't after this long, we dial.
-const DIAL_FALLBACK_AFTER: Duration = Duration::from_secs(6);
+const DIAL_FALLBACK_AFTER: Duration = Duration::from_secs(3);
 /// How often links are checked: paths, bitrates, missing connections.
 const TICK: Duration = Duration::from_secs(2);
+/// How often encoder bitrates are worked out again.
+const RATE_TICK: Duration = Duration::from_millis(250);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 /// When both sides dial at once, one connection is refused as a duplicate.
 /// That only makes sense this soon after our own link or dial started. Later,
@@ -119,6 +132,17 @@ const KEYFRAME_MIN_GAP: Duration = Duration::from_millis(500);
 /// How long a gap in received frames is waited out before asking for a
 /// keyframe.
 const REORDER_WAIT: Duration = Duration::from_millis(150);
+
+/// What a new call's video may start at in all, over every watcher of a
+/// track; each estimate grows from its share of this.
+const START_TOTAL_BPS: f64 = 8_000_000.0;
+/// A watcher whose link takes less than this share of what the best one does
+/// gets the small rendition instead of slowing everyone down.
+const WEAK: f64 = 0.45;
+/// How long a weak watcher stays on the small rendition before the full one
+/// is tried again. Doubles each time that fails.
+const WEAK_HOLD: Duration = Duration::from_secs(10);
+const WEAK_HOLD_MAX: Duration = Duration::from_secs(120);
 
 /// The most any encoder may be asked for, whatever the app sets.
 const MAX_TRACK_BPS: u32 = 20_000_000;
@@ -179,6 +203,31 @@ impl Track {
     }
 }
 
+/// One of the encodings of a track we may make, each watcher getting one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rendition {
+    #[default]
+    Full,
+    /// Smaller and cheaper: for small tiles and weak links.
+    Low,
+}
+
+impl Rendition {
+    pub const ALL: [Rendition; 2] = [Rendition::Full, Rendition::Low];
+
+    fn idx(self) -> usize {
+        self as usize
+    }
+}
+
+/// The small rendition the app can make of a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LowRendition {
+    pub height: u32,
+    /// The most its encoder should use.
+    pub max_bps: u32,
+}
+
 /// How a video track is encoded, so receivers can set up a decoder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackInfo {
@@ -232,6 +281,9 @@ impl MediaState {
 #[derive(Debug, Clone)]
 pub struct VideoFrame {
     pub track: Track,
+    /// Which of the sender's encodings this is. Not sent: what a watcher
+    /// receives is one stream, and always says `Full`.
+    pub rendition: Rendition,
     pub keyframe: bool,
     /// Temporal layer (0 is the base). Higher layers can be skipped.
     pub layer: u8,
@@ -290,11 +342,13 @@ pub enum CallEvent {
     /// The encoder for a track should send a keyframe now.
     KeyframeNeeded {
         track: Track,
+        rendition: Rendition,
     },
     /// The encoder for a track should run at this bitrate. 0 means nobody
     /// is watching: stop encoding.
     Bitrate {
         track: Track,
+        rendition: Rendition,
         bps: u32,
     },
     /// The worst voice packet loss any listener reports, in percent: tune
@@ -438,6 +492,13 @@ enum Control {
         name: String,
         cert: Option<Vec<u8>>,
     },
+    /// How tall, in pixels, the sender shows our track, so we needn't send
+    /// more than that. 0: it isn't visible now, so send no video, though a
+    /// screen's sound goes on. Versions from before this skip it.
+    Size {
+        track: Track,
+        height: u16,
+    },
 }
 
 // ---- node API ----
@@ -459,6 +520,8 @@ impl Node {
             dialing: Mutex::new(HashMap::new()),
             local: Mutex::new(MediaState::default()),
             tracks: Default::default(),
+            upload_limit: AtomicU32::new(0),
+            wants: Mutex::new(HashMap::new()),
             keyframe_asked: Default::default(),
             audio_loss: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
@@ -466,11 +529,12 @@ impl Node {
         });
         *self.inner.call.lock().unwrap() = Some(state.clone());
         let tick = tokio::spawn(call_tick(Arc::downgrade(&state)));
+        let rates = tokio::spawn(rate_tick(Arc::downgrade(&state)));
         state
             .tasks
             .lock()
             .unwrap()
-            .push(AbortOnDropHandle::new(tick));
+            .extend([tick, rates].map(AbortOnDropHandle::new));
 
         self.announce(server, true).await;
         self.emit_presence(server);
@@ -706,9 +770,72 @@ impl fmt::Debug for Call {
 struct LocalTrack {
     /// The most the encoder should use, set by the app.
     max_bps: u32,
-    /// Last bitrate told to the encoder.
+    /// The small rendition, if the app can make one.
+    low: Option<LowRendition>,
+    /// What each rendition's encoder was last told.
+    encoders: [EncoderRate; 2],
+}
+
+impl LocalTrack {
+    fn max_bps(&self, rendition: Rendition) -> u32 {
+        match (rendition, self.low) {
+            (Rendition::Low, Some(low)) => low.max_bps,
+            _ if self.max_bps == 0 => 2_500_000,
+            _ => self.max_bps,
+        }
+    }
+}
+
+#[derive(Default)]
+struct EncoderRate {
     target: u32,
     last_emit: Option<Instant>,
+}
+
+impl EncoderRate {
+    /// Takes a newly worked out bitrate. Returns what to tell the encoder,
+    /// if it's time to: small changes wait, and raises are gradual, since
+    /// every watcher's copy grows at once.
+    fn change(&mut self, target: u32) -> Option<u32> {
+        let since = self.last_emit.map(|i| i.elapsed());
+        let target = match (self.target, target) {
+            (a, b) if a == b && since.is_some() => return None,
+            (0, b) | (_, b @ 0) => b,
+            (a, b) if b < a => {
+                if b >= a * 9 / 10 || since.is_some_and(|s| s < Duration::from_millis(250)) {
+                    return None;
+                }
+                b
+            }
+            (a, b) => {
+                if b <= a * 23 / 20 || since.is_some_and(|s| s < Duration::from_secs(1)) {
+                    return None;
+                }
+                b.min(a + a / 2)
+            }
+        };
+        self.target = target;
+        self.last_emit = Some(Instant::now());
+        Some(target)
+    }
+}
+
+/// What we want of a peer's track. Kept apart from the link, which may be
+/// replaced by a new one to the same peer.
+#[derive(Debug, Clone, Copy)]
+struct Want {
+    on: bool,
+    /// How tall we show it, once the app has said.
+    height: Option<u16>,
+}
+
+impl Default for Want {
+    fn default() -> Self {
+        Self {
+            on: true,
+            height: None,
+        }
+    }
 }
 
 pub(crate) struct CallState {
@@ -721,7 +848,11 @@ pub(crate) struct CallState {
     dialing: Mutex<HashMap<PublicKey, Instant>>,
     local: Mutex<MediaState>,
     tracks: [Mutex<LocalTrack>; 2],
-    keyframe_asked: [Mutex<Option<Instant>>; 2],
+    /// The most all our video may use, over every watcher. 0: no limit.
+    upload_limit: AtomicU32,
+    wants: Mutex<HashMap<(PublicKey, Track), Want>>,
+    /// By track, then rendition.
+    keyframe_asked: [[Mutex<Option<Instant>>; 2]; 2],
     /// Voice loss last given to the app.
     audio_loss: Mutex<Option<u8>>,
     tasks: Mutex<Vec<AbortOnDropHandle<()>>>,
@@ -785,9 +916,7 @@ impl Call {
         }
         for track in Track::ALL {
             if old.track(track) != state.track(track) {
-                let mut t = self.0.tracks[track.idx()].lock().unwrap();
-                t.target = 0;
-                t.last_emit = None;
+                self.0.tracks[track.idx()].lock().unwrap().encoders = Default::default();
             }
         }
         self.0.update_bitrates();
@@ -800,8 +929,43 @@ impl Call {
         self.0.update_bitrates();
     }
 
+    /// Says whether the app can make a small rendition of `track`. When it
+    /// can, watchers with a small tile or a weak link get that one.
+    pub fn set_low_rendition(&self, track: Track, low: Option<LowRendition>) {
+        self.0.tracks[track.idx()].lock().unwrap().low = low.map(|l| LowRendition {
+            max_bps: l.max_bps.clamp(track.min_bps(), MAX_TRACK_BPS),
+            ..l
+        });
+        self.0.update_bitrates();
+    }
+
+    /// Caps what all our video may use together, over every watcher
+    /// (0: no limit). Below each encoder's minimum it can't be kept.
+    pub fn set_upload_limit(&self, bps: u32) {
+        self.0.upload_limit.store(bps, Ordering::Relaxed);
+        self.0.update_bitrates();
+    }
+
+    /// Tells a peer how tall we show its track, in pixels, so it needn't
+    /// send more. 0 while it isn't visible: no video comes, but a screen's
+    /// sound does.
+    pub fn set_video_size(&self, peer: PublicKey, track: Track, height: u16) {
+        let mut wants = self.0.wants.lock().unwrap();
+        wants.entry((peer, track)).or_default().height = Some(height);
+        drop(wants);
+        if let Some(link) = self.0.links.lock().unwrap().get(&peer) {
+            let _ = link
+                .shared
+                .control
+                .try_send(Control::Size { track, height });
+        }
+    }
+
     /// Starts or stops receiving a peer's track.
     pub fn set_watch(&self, peer: PublicKey, track: Track, on: bool) {
+        let mut wants = self.0.wants.lock().unwrap();
+        wants.entry((peer, track)).or_default().on = on;
+        drop(wants);
         if let Some(link) = self.0.links.lock().unwrap().get(&peer) {
             let _ = link.shared.control.try_send(Control::Watch { track, on });
             let mut rx = link.shared.rx[track.idx()].lock().unwrap();
@@ -890,18 +1054,22 @@ impl CallState {
     }
 
     /// Asks our encoder for a keyframe, at most every [`KEYFRAME_MIN_GAP`].
-    fn request_keyframe(&self, track: Track) {
-        let mut asked = self.keyframe_asked[track.idx()].lock().unwrap();
+    fn request_keyframe(&self, track: Track, rendition: Rendition) {
+        let mut asked = self.keyframe_asked[track.idx()][rendition.idx()]
+            .lock()
+            .unwrap();
         if asked.is_some_and(|t| t.elapsed() < KEYFRAME_MIN_GAP) {
             return;
         }
         *asked = Some(Instant::now());
         drop(asked);
-        self.emit(CallEvent::KeyframeNeeded { track });
+        self.emit(CallEvent::KeyframeNeeded { track, rendition });
     }
 
-    /// Picks each encoder's bitrate: what the slowest watcher can take.
+    /// Picks the rendition each watcher gets, and each encoder's bitrate:
+    /// what its slowest watcher can take, within the upload limit.
     fn update_bitrates(&self) {
+        let now = Instant::now();
         let local = self.local.lock().unwrap().clone();
         let links: Vec<_> = self
             .links
@@ -910,41 +1078,62 @@ impl CallState {
             .values()
             .map(|l| l.shared.clone())
             .collect();
+        // By track, then rendition: its bitrate, and how many get it.
+        let mut plan = [[(0u32, 0u32); 2]; 2];
         for track in Track::ALL {
             if local.track(track).is_none() {
                 continue;
             }
-            let mut slowest: Option<f64> = None;
-            for link in &links {
-                if !link.watching[track.idx()].load(Ordering::Relaxed) {
-                    continue;
-                }
-                let mut est = link.tx[track.idx()].lock().unwrap().est_bps;
+            // Read before taking a link's lock: never hold both.
+            let (low, max) = {
+                let t = self.tracks[track.idx()].lock().unwrap();
+                (t.low, Rendition::ALL.map(|r| t.max_bps(r)))
+            };
+            let cap = |link: &LinkShared| {
                 if link.relayed.load(Ordering::Relaxed) {
-                    est = est.min(track.relay_cap_bps());
+                    track.relay_cap_bps()
+                } else {
+                    f64::MAX
                 }
-                slowest = Some(slowest.map_or(est, |s: f64| s.min(est)));
+            };
+            let watchers: Vec<_> = links
+                .iter()
+                .filter(|l| l.watching[track.idx()].load(Ordering::Relaxed))
+                .map(|l| (&l.tx[track.idx()], cap(l)))
+                .collect();
+            plan[track.idx()] = plan_track(now, &watchers, low.as_ref(), track.min_bps(), max);
+        }
+        let limit = self.upload_limit.load(Ordering::Relaxed) as f64;
+        let total: f64 = plan
+            .iter()
+            .flatten()
+            .map(|(bps, n)| *bps as f64 * *n as f64)
+            .sum();
+        let share = if limit > 0.0 && total > limit {
+            limit / total
+        } else {
+            1.0
+        };
+        for track in Track::ALL {
+            if local.track(track).is_none() {
+                continue;
             }
-            let mut t = self.tracks[track.idx()].lock().unwrap();
-            let max = if t.max_bps == 0 { 2_500_000 } else { t.max_bps };
-            let target = match slowest {
-                None => 0,
-                Some(est) => (est as u32).clamp(track.min_bps(), max.max(track.min_bps())),
-            };
-            let since = t.last_emit.map(|i| i.elapsed());
-            let emit = match (t.target, target) {
-                (a, b) if a == b => false,
-                (0, _) | (_, 0) => true,
-                (a, b) if b < a => {
-                    b < a * 9 / 10 && since.is_none_or(|s| s >= Duration::from_millis(250))
+            for rendition in Rendition::ALL {
+                let (bps, n) = plan[track.idx()][rendition.idx()];
+                let target = if n == 0 {
+                    0
+                } else {
+                    ((bps as f64 * share) as u32).max(track.min_bps())
+                };
+                let change = self.tracks[track.idx()].lock().unwrap().encoders[rendition.idx()]
+                    .change(target);
+                if let Some(bps) = change {
+                    self.emit(CallEvent::Bitrate {
+                        track,
+                        rendition,
+                        bps,
+                    });
                 }
-                (a, b) => b > a * 23 / 20 && since.is_none_or(|s| s >= Duration::from_secs(1)),
-            };
-            if emit || t.last_emit.is_none() {
-                t.target = target;
-                t.last_emit = Some(Instant::now());
-                drop(t);
-                self.emit(CallEvent::Bitrate { track, bps: target });
             }
         }
     }
@@ -957,10 +1146,30 @@ impl CallState {
         }
         let (id, gen_rx) = {
             let mut tx = link.tx[ti].lock().unwrap();
+            if tx.hidden() {
+                return;
+            }
+            if frame.rendition == tx.rendition {
+                if tx.active != tx.rendition {
+                    // Moving to this rendition, from its next keyframe on.
+                    if !frame.keyframe {
+                        drop(tx);
+                        self.request_keyframe(frame.track, frame.rendition);
+                        return;
+                    }
+                    tx.active = tx.rendition;
+                    // Its frames are of another size: learn anew how long
+                    // they take.
+                    tx.min_ack = None;
+                }
+            } else if frame.rendition != tx.active || tx.need_key {
+                // Until then the old one goes on, unless it's broken off.
+                return;
+            }
             if tx.need_key {
                 if !frame.keyframe {
                     drop(tx);
-                    self.request_keyframe(frame.track);
+                    self.request_keyframe(frame.track, frame.rendition);
                     return;
                 }
                 tx.need_key = false;
@@ -1019,6 +1228,13 @@ impl CallState {
         // end: past this, control messages to it are dropped.
         let name = safe_name(&name);
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
+        let rx = Track::ALL.map(|track| {
+            let wants = self.wants.lock().unwrap();
+            Mutex::new(TrackRx {
+                wanted: wants.get(&(peer, track)).is_none_or(|w| w.on),
+                ..Default::default()
+            })
+        });
         let shared = Arc::new(LinkShared {
             id: peer,
             conn: conn.clone(),
@@ -1028,7 +1244,7 @@ impl CallState {
             remote: Mutex::new(MediaState::default()),
             watching: Default::default(),
             tx: Default::default(),
-            rx: Default::default(),
+            rx,
             relayed: AtomicBool::new(true),
             rtt_ms: AtomicU32::new(0),
             stats: LinkStats::default(),
@@ -1084,6 +1300,7 @@ impl CallState {
         };
         if removed.is_some() {
             info!(peer = %peer.fmt_short(), "call link down");
+            self.wants.lock().unwrap().retain(|(p, _), _| *p != peer);
             self.emit(CallEvent::PeerLeft { peer });
             self.update_audio_loss();
             self.update_bitrates();
@@ -1303,6 +1520,8 @@ impl LinkShared {
             audio_loss_out = self.remote_loss.load(Ordering::Relaxed),
             watching_cam = self.watching[0].load(Ordering::Relaxed),
             watching_screen = self.watching[1].load(Ordering::Relaxed),
+            cam_sent = self.tx[0].lock().unwrap().describe(),
+            screen_sent = self.tx[1].lock().unwrap().describe(),
             cam_kbps = est(Track::Camera),
             screen_kbps = est(Track::Screen),
             cam_queue_ms = queue(Track::Camera),
@@ -1332,6 +1551,19 @@ struct TrackTx {
     queue: Duration,
     last_decrease: Instant,
     last_increase: Instant,
+    /// The rendition this peer should get, and the one it is getting until
+    /// the other's next keyframe.
+    rendition: Rendition,
+    active: Rendition,
+    /// How tall the peer shows this track, if it said. 0: not at all.
+    height: Option<u16>,
+    /// The estimate has come down since the full rendition was started.
+    backed_off: bool,
+    /// Too weak for the full rendition until then, and for how long that is
+    /// tried next time.
+    weak_until: Option<Instant>,
+    weak_hold: Duration,
+    promoted_at: Option<Instant>,
     /// Bumped to cancel every frame in flight.
     cancel: watch::Sender<u64>,
 }
@@ -1352,12 +1584,87 @@ impl Default for TrackTx {
             queue: Duration::ZERO,
             last_decrease: now,
             last_increase: now,
+            rendition: Rendition::Full,
+            active: Rendition::Full,
+            height: None,
+            backed_off: false,
+            weak_until: None,
+            weak_hold: WEAK_HOLD,
+            promoted_at: None,
             cancel: watch::channel(0).0,
         }
     }
 }
 
 impl TrackTx {
+    /// The peer isn't showing this track now.
+    fn hidden(&self) -> bool {
+        self.height == Some(0)
+    }
+
+    /// The small rendition fills the peer's tile without upscaling.
+    fn small(&self, low: &LowRendition) -> bool {
+        self.height.is_some_and(|h| h as u32 <= low.height)
+    }
+
+    fn weak(&self, now: Instant) -> bool {
+        self.weak_until.is_some_and(|t| now < t)
+    }
+
+    /// For the log.
+    fn describe(&self) -> &'static str {
+        match self.rendition {
+            _ if self.hidden() => "hidden",
+            Rendition::Full => "full",
+            Rendition::Low => "low",
+        }
+    }
+
+    /// Picks the rendition for this peer. `cap` is the most its path may
+    /// carry, and `best` the most any peer that could use the full rendition
+    /// takes (0 if there is none).
+    fn choose(&mut self, now: Instant, cap: f64, best: f64, low: Option<&LowRendition>) {
+        let Some(low) = low else {
+            self.rendition = Rendition::Full;
+            self.weak_until = None;
+            return;
+        };
+        let full = self.rendition == Rendition::Full;
+        if full && !self.small(low) && self.backed_off && self.est_bps.min(cap) < best * WEAK {
+            // Trying the full one again failed soon after: wait longer.
+            let failed = self
+                .promoted_at
+                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(30));
+            self.weak_hold = if failed {
+                (self.weak_hold * 2).min(WEAK_HOLD_MAX)
+            } else {
+                WEAK_HOLD
+            };
+            self.weak_until = Some(now + self.weak_hold);
+        }
+        // With nobody better off there's nobody to slow down: the full
+        // encoder then just follows this peer.
+        let weak = best > 0.0 && (self.weak(now) || cap < best * WEAK);
+        if self.small(low) || weak {
+            self.rendition = Rendition::Low;
+            return;
+        }
+        if !full && best > 0.0 {
+            if self.est_bps < low.max_bps as f64 * 0.9 {
+                // Struggles even with the small one.
+                self.weak_until = Some(now + self.weak_hold);
+                return;
+            }
+            // The estimate only grew as far as the small one needs. Try what
+            // the others get, so they aren't slowed while we find out.
+            self.est_bps = self.est_bps.max(best);
+            self.backed_off = false;
+            self.promoted_at = Some(now);
+        }
+        self.weak_until = None;
+        self.rendition = Rendition::Full;
+    }
+
     /// A frame was acknowledged `took` after it was sent. `min` and `max`
     /// bound the estimate.
     fn on_ack(&mut self, now: Instant, took: Duration, min: f64, max: f64, keyframe: bool) {
@@ -1409,6 +1716,7 @@ impl TrackTx {
     fn decrease(&mut self, now: Instant, factor: f64, min: f64) {
         self.est_bps = (self.est_bps * factor).max(min.min(self.est_bps));
         self.last_decrease = now;
+        self.backed_off = true;
     }
 
     /// A frame missed its deadline.
@@ -1420,6 +1728,43 @@ impl TrackTx {
         self.inflight.clear();
         self.cancel.send_modify(|g| *g += 1);
     }
+}
+
+/// Gives each watcher of a track (and the most its path may carry) its
+/// rendition. Returns, for each rendition, the bitrate its slowest watcher
+/// can take, within `min` and its `max`, and how many watchers it has.
+fn plan_track(
+    now: Instant,
+    watchers: &[(&Mutex<TrackTx>, f64)],
+    low: Option<&LowRendition>,
+    min: u32,
+    max: [u32; 2],
+) -> [(u32, u32); 2] {
+    let mut best = 0f64;
+    for (tx, cap) in watchers {
+        let tx = tx.lock().unwrap();
+        if !tx.hidden() && !tx.weak(now) && !low.is_some_and(|l| tx.small(l)) {
+            best = best.max(tx.est_bps.min(*cap));
+        }
+    }
+    let mut slowest = [f64::MAX; 2];
+    let mut plan = [(0, 0); 2];
+    for (tx, cap) in watchers {
+        let mut tx = tx.lock().unwrap();
+        if tx.hidden() {
+            continue;
+        }
+        tx.choose(now, *cap, best, low);
+        let r = tx.rendition.idx();
+        slowest[r] = slowest[r].min(tx.est_bps.min(*cap));
+        plan[r].1 += 1;
+    }
+    for r in Rendition::ALL.map(Rendition::idx) {
+        if plan[r].1 > 0 {
+            plan[r].0 = (slowest[r] as u32).clamp(min, max[r].max(min));
+        }
+    }
+    plan
 }
 
 /// Receiving one track from one peer, in order.
@@ -1545,6 +1890,18 @@ impl TrackRx {
 
 // ---- tasks ----
 
+/// Keeps the encoders' bitrates current: a link that backs up should get
+/// less within a moment, not at the next [`TICK`].
+async fn rate_tick(call: Weak<CallState>) {
+    let mut tick = tokio::time::interval(RATE_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let Some(call) = call.upgrade() else { return };
+        call.update_bitrates();
+    }
+}
+
 async fn call_tick(call: Weak<CallState>) {
     let mut tick = tokio::time::interval(TICK);
     loop {
@@ -1598,7 +1955,6 @@ async fn call_tick(call: Weak<CallState>) {
                 quality,
             });
         }
-        call.update_bitrates();
         // Anyone announced in the call that we have no link to.
         let present: Vec<_> = {
             let presence = inner.presence.lock().unwrap();
@@ -1664,11 +2020,17 @@ async fn dial(
         let name = node.display_name()?;
         (node, call.server, name)
     };
-    // `peer` is an account: try each of its PCs. Only the one in the call
-    // takes it; the others refuse at once.
+    // `peer` is an account: try all its PCs at once. Only the one in the
+    // call takes it. One after another, a PC that is off would use up the
+    // whole timeout before the right one was tried.
+    let mut dials: FuturesUnordered<_> = node
+        .endpoints_of(&peer)
+        .into_iter()
+        .map(|endpoint| dial_endpoint(&node, endpoint, server, &name))
+        .collect();
     let mut last = anyhow!("no address for them");
-    for endpoint in node.endpoints_of(&peer) {
-        match dial_endpoint(&node, endpoint, server, &name).await {
+    while let Some(result) = dials.next().await {
+        match result {
             Ok(r) => return Ok(r),
             Err(e) => last = e,
         }
@@ -1851,6 +2213,11 @@ async fn control_reader(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: 
                         let mut rx = link.rx[track.idx()].lock().unwrap();
                         rx.reset();
                         if rx.wanted {
+                            // Size first, so it starts with the right one.
+                            let want = call.wants.lock().unwrap().get(&(link.id, track)).copied();
+                            if let Some(height) = want.and_then(|w| w.height) {
+                                let _ = link.control.try_send(Control::Size { track, height });
+                            }
                             let _ = link.control.try_send(Control::Watch { track, on: true });
                         }
                     }
@@ -1863,29 +2230,55 @@ async fn control_reader(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: 
             Control::Watch { track, on } => {
                 link.watching[track.idx()].store(on, Ordering::Relaxed);
                 // Read before taking the link's lock: never hold both.
-                let max = call.tracks[track.idx()].lock().unwrap().max_bps as f64;
-                {
+                let (max, others) = {
+                    let t = call.tracks[track.idx()].lock().unwrap();
+                    (t.max_bps as f64, t.encoders[0].target as f64)
+                };
+                let watchers = call.links.lock().unwrap().len().max(1) as f64;
+                let rendition = {
                     let mut tx = link.tx[track.idx()].lock().unwrap();
                     tx.need_key = true;
                     tx.inflight.clear();
                     tx.cancel.send_modify(|g| *g += 1);
                     if on && tx.est_bps == 0.0 {
                         // Start at half the chosen cap (at least the
-                        // default start), then probe up from there.
-                        tx.est_bps = track.start_bps().max(max / 2.0);
+                        // default start), then probe up from there. In a
+                        // big call start with a share of a modest total, but
+                        // not below what the others get already.
+                        tx.est_bps = track
+                            .start_bps()
+                            .max(max / 2.0)
+                            .min(START_TOTAL_BPS / watchers)
+                            .max(others);
                         if max > 0.0 {
                             tx.est_bps = tx.est_bps.min(max);
                         }
                     }
-                }
+                    tx.rendition
+                };
                 if on {
-                    call.request_keyframe(track);
+                    call.request_keyframe(track, rendition);
                 }
                 call.update_bitrates();
             }
             Control::Keyframe { track } => {
-                link.tx[track.idx()].lock().unwrap().need_key = true;
-                call.request_keyframe(track);
+                let rendition = {
+                    let mut tx = link.tx[track.idx()].lock().unwrap();
+                    tx.need_key = true;
+                    tx.rendition
+                };
+                call.request_keyframe(track, rendition);
+            }
+            Control::Size { track, height } => {
+                {
+                    let mut tx = link.tx[track.idx()].lock().unwrap();
+                    if tx.hidden() {
+                        // Frames were left out meanwhile.
+                        tx.need_key = true;
+                    }
+                    tx.height = Some(height);
+                }
+                call.update_bitrates();
             }
             Control::AudioLoss { percent } => {
                 link.remote_loss.store(percent as u32, Ordering::Relaxed);
@@ -1961,7 +2354,8 @@ async fn recv_frame(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: Recv
     let data = recv.read_to_end(MAX_FRAME).await;
     let rtt = Duration::from_millis(link.rtt_ms.load(Ordering::Relaxed).min(1000) as u64);
     let mut want_key = false;
-    let ready = {
+    let Some(call) = call.upgrade() else { return };
+    {
         let mut rx = link.rx[track.idx()].lock().unwrap();
         rx.receiving.remove(&id);
         // Forget streams that never finished (they were reset, or the
@@ -1969,13 +2363,14 @@ async fn recv_frame(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: Recv
         while rx.receiving.len() > 256 {
             rx.receiving.pop_first();
         }
-        match data {
+        let ready = match data {
             Ok(data) => {
                 link.stats.frames_rx.fetch_add(1, Ordering::Relaxed);
                 rx.accept(
                     id,
                     VideoFrame {
                         track,
+                        rendition: Rendition::Full,
                         keyframe,
                         layer,
                         timestamp_us,
@@ -1993,12 +2388,13 @@ async fn recv_frame(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: Recv
                 rx.lost(id, &mut false);
                 vec![]
             }
+        };
+        // Still under the lock: each frame has its own task, and after it two
+        // of them could hand their frames over in the wrong order.
+        for frame in ready {
+            link.frames_shown[frame.track.idx()].fetch_add(1, Ordering::Relaxed);
+            call.sink.video(link.id, frame);
         }
-    };
-    let Some(call) = call.upgrade() else { return };
-    for frame in ready {
-        link.frames_shown[frame.track.idx()].fetch_add(1, Ordering::Relaxed);
-        call.sink.video(link.id, frame);
     }
     if want_key {
         let mut rx = link.rx[track.idx()].lock().unwrap();
@@ -2094,11 +2490,7 @@ async fn send_frame(
     let Some(call) = call.upgrade() else { return };
     let max = {
         let t = call.tracks[track.idx()].lock().unwrap();
-        if t.max_bps == 0 {
-            2_500_000.0
-        } else {
-            t.max_bps as f64
-        }
+        t.max_bps(frame.rendition) as f64
     };
     let min = track.min_bps() as f64;
     let mut tx = link.tx[track.idx()].lock().unwrap();
@@ -2113,8 +2505,9 @@ async fn send_frame(
             link.stats.frames_late.fetch_add(1, Ordering::Relaxed);
             debug!(peer = %link.id.fmt_short(), ?track, id, "frame missed its deadline");
             tx.on_loss(Instant::now(), min);
+            let rendition = tx.rendition;
             drop(tx);
-            call.request_keyframe(track);
+            call.request_keyframe(track, rendition);
         }
         Outcome::Failed | Outcome::Cancelled => {
             tx.inflight.remove(&id);
@@ -2137,6 +2530,7 @@ mod tests {
     fn frame(key: bool) -> VideoFrame {
         VideoFrame {
             track: Track::Camera,
+            rendition: Rendition::Full,
             keyframe: key,
             layer: 0,
             timestamp_us: 0,
@@ -2374,5 +2768,178 @@ mod tests {
         assert_eq!(tx.est_bps, 80e3);
         run_acks(&mut tx, now, 30, |_| 20);
         assert_eq!(tx.est_bps, 1.5e6);
+    }
+
+    /// A watcher's link in [`simulate`]: what it can carry, with a queue
+    /// that fills when it's given more.
+    struct SimLink {
+        capacity: f64,
+        queued_bits: f64,
+        tx: Mutex<TrackTx>,
+        /// Bits it got over the last half of the run, and how long frames
+        /// took there at worst.
+        bits: f64,
+        worst_ms: u64,
+        switches: u32,
+    }
+
+    /// Plays `secs` of 30 fps video to links of these capacities.
+    fn simulate(capacities: &[f64], low: Option<LowRendition>, secs: u32) -> Vec<SimLink> {
+        let max = [1_500_000, low.map_or(1, |l| l.max_bps)];
+        let mut links: Vec<_> = capacities
+            .iter()
+            .map(|&capacity| SimLink {
+                capacity,
+                queued_bits: 0.0,
+                tx: Mutex::new(TrackTx {
+                    est_bps: 900_000.0,
+                    ..Default::default()
+                }),
+                bits: 0.0,
+                worst_ms: 0,
+                switches: 0,
+            })
+            .collect();
+        let mut rates: [EncoderRate; 2] = Default::default();
+        let start = Instant::now();
+        let mut told_at = [start; 2];
+        for i in 0..secs * 30 {
+            let now = start + Duration::from_millis(i as u64 * 33);
+            if i % 8 == 0 {
+                let watchers: Vec<_> = links.iter().map(|l| (&l.tx, f64::MAX)).collect();
+                let plan = plan_track(now, &watchers, low.as_ref(), 80_000, max);
+                for r in 0..2 {
+                    // Real time hardly passes here: stand in for it.
+                    rates[r].last_emit = rates[r]
+                        .last_emit
+                        .and(Instant::now().checked_sub(now - told_at[r]));
+                    if rates[r].change(plan[r].0).is_some() {
+                        told_at[r] = now;
+                    }
+                }
+            }
+            for l in &mut links {
+                let mut tx = l.tx.lock().unwrap();
+                if tx.active != tx.rendition {
+                    tx.active = tx.rendition;
+                    tx.min_ack = None;
+                    l.switches += 1;
+                }
+                let r = tx.active.idx();
+                let bits = rates[r].target as f64 / 30.0;
+                l.queued_bits = (l.queued_bits - l.capacity / 30.0).max(0.0) + bits;
+                let took = Duration::from_secs_f64(0.03 + l.queued_bits / l.capacity);
+                if took > DELTA_DEADLINE {
+                    // Late: cancelled, with everything queued.
+                    l.queued_bits = 0.0;
+                    tx.on_loss(now, 80e3);
+                } else {
+                    tx.on_ack(now, took, 80e3, max[r] as f64, false);
+                }
+                if i >= secs * 15 {
+                    l.bits += bits;
+                    l.worst_ms = l.worst_ms.max(took.as_millis() as u64);
+                }
+            }
+        }
+        links
+    }
+
+    const LOW: LowRendition = LowRendition {
+        height: 360,
+        max_bps: 400_000,
+    };
+
+    /// Five friends with good links and one with a bad one: only the bad one
+    /// gets a worse picture.
+    #[test]
+    fn one_weak_link_doesnt_slow_the_others() {
+        let capacities = [10e6, 10e6, 10e6, 10e6, 10e6, 500e3];
+        let kbps = |l: &SimLink| l.bits / 30.0 / 1000.0;
+        let before = simulate(&capacities, None, 60);
+        let after = simulate(&capacities, Some(LOW), 60);
+        for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+            println!(
+                "{:>5.1} Mbps link: {:>5.0} kbps before, {:>5.0} after, {} switches",
+                capacities[i] / 1e6,
+                kbps(b),
+                kbps(a),
+                a.switches
+            );
+        }
+        assert!(kbps(&before[0]) < 600.0, "{}", kbps(&before[0]));
+        for l in &after[..5] {
+            assert!(kbps(l) > 1300.0, "{}", kbps(l));
+            assert_eq!(l.switches, 0);
+        }
+        assert!(kbps(&after[5]) > 250.0, "{}", kbps(&after[5]));
+        // It is tried again now and then, not over and over.
+        assert!(after[5].switches <= 7, "{}", after[5].switches);
+    }
+
+    /// Alone, or all equally weak: everyone stays on the full encoder, which
+    /// follows them, rather than paying for two.
+    #[test]
+    fn equal_links_share_one_rendition() {
+        for links in [vec![500e3], vec![500e3; 4]] {
+            for l in simulate(&links, Some(LOW), 60) {
+                assert_eq!(l.tx.lock().unwrap().rendition, Rendition::Full);
+                assert!(l.bits / 30.0 > 200e3, "{}", l.bits / 30.0);
+            }
+        }
+    }
+
+    #[test]
+    fn small_tiles_get_the_small_rendition() {
+        let watcher = |height| {
+            Mutex::new(TrackTx {
+                est_bps: 1_500_000.0,
+                height,
+                ..Default::default()
+            })
+        };
+        let now = Instant::now();
+        let max = [1_500_000, LOW.max_bps];
+        let plan = |heights: &[Option<u16>], low| {
+            let tx: Vec<_> = heights.iter().map(|h| watcher(*h)).collect();
+            let w: Vec<_> = tx.iter().map(|t| (t, f64::MAX)).collect();
+            plan_track(now, &w, low, 80_000, max)
+        };
+        // A version that doesn't say gets the full one; hidden gets nothing.
+        let mixed = [None, Some(720), Some(214), Some(300), Some(0)];
+        assert_eq!(plan(&mixed, Some(&LOW)), [(1_500_000, 2), (400_000, 2)]);
+        // Nobody needs the full one: its encoder rests.
+        assert_eq!(plan(&[Some(200)], Some(&LOW)), [(0, 0), (400_000, 1)]);
+        // The app can't make a small one.
+        assert_eq!(plan(&mixed, None), [(1_500_000, 4), (0, 0)]);
+        assert_eq!(plan(&[Some(0)], Some(&LOW)), [(0, 0), (0, 0)]);
+    }
+
+    /// A tile made large gets what the others have at once, and doesn't pull
+    /// them down to what the small one needed.
+    #[test]
+    fn enlarging_a_tile_keeps_the_others_rate() {
+        let big = Mutex::new(TrackTx {
+            est_bps: 1.5e6,
+            height: Some(720),
+            ..Default::default()
+        });
+        let grows = Mutex::new(TrackTx {
+            est_bps: 400e3,
+            height: Some(200),
+            ..Default::default()
+        });
+        let w = [(&big, f64::MAX), (&grows, f64::MAX)];
+        let max = [1_500_000, LOW.max_bps];
+        let now = Instant::now();
+        plan_track(now, &w, Some(&LOW), 80_000, max);
+        assert_eq!(grows.lock().unwrap().rendition, Rendition::Low);
+        grows.lock().unwrap().height = Some(700);
+        let plan = plan_track(now, &w, Some(&LOW), 80_000, max);
+        assert_eq!(plan, [(1_500_000, 2), (0, 0)]);
+        // Through a relay it can't have it: the small one, at once.
+        let w = [(&big, f64::MAX), (&grows, 250e3)];
+        let plan = plan_track(now, &w, Some(&LOW), 80_000, max);
+        assert_eq!(plan, [(1_500_000, 1), (250_000, 1)]);
     }
 }

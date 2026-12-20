@@ -46,7 +46,7 @@ pub struct JitterBuffer {
     deep_run: u32,
     /// Smoothed interarrival jitter in ms (RFC 3550 style).
     jitter_ms: f32,
-    last_transit: Option<f32>,
+    last_transit: Option<f64>,
     epoch: Instant,
     /// Extra frames added after packets arrived too late to play.
     late_penalty: u32,
@@ -80,10 +80,12 @@ impl JitterBuffer {
     /// Adds a packet that arrived now.
     pub fn push(&mut self, seq: u32, packet: &[u8], now: Instant) {
         // Jitter: how much the transit time varies between packets.
-        let arrival = now.duration_since(self.epoch).as_secs_f32() * 1000.0;
-        let transit = arrival - seq as f32 * FRAME_MS as f32;
+        // In f64: counters start at a random number, and f32 would round one
+        // in the billions to the nearest second or two.
+        let arrival = now.duration_since(self.epoch).as_secs_f64() * 1000.0;
+        let transit = arrival - seq as f64 * FRAME_MS as f64;
         if let Some(last) = self.last_transit {
-            let d = (transit - last).abs();
+            let d = (transit - last).abs() as f32;
             // A jump of seconds is a new talk spurt or a restart, not jitter.
             if d < 1000.0 {
                 self.jitter_ms += (d - self.jitter_ms) / 16.0;
@@ -281,6 +283,42 @@ mod tests {
         // buffer first waits one frame for it, then repairs it from FEC.
         assert_eq!(concealed, 2, "{kinds:?}");
         assert!(audio >= 37, "{kinds:?}");
+    }
+
+    /// Voice counters start at a random number, often in the billions, and
+    /// calls last for hours: neither may look like jitter, or everyone is
+    /// heard later than needed.
+    #[test]
+    fn steady_packets_need_no_extra_delay() {
+        for (start, hours) in [(0u32, 0u64), (1_234_567_890, 0), (2_000_000_000, 10)] {
+            let mut jb = JitterBuffer::new().unwrap();
+            let t0 = Instant::now() + Duration::from_secs(hours * 3600);
+            for i in 0..500u32 {
+                jb.push(
+                    start + i,
+                    &[0; 10],
+                    t0 + Duration::from_millis(i as u64 * 20),
+                );
+            }
+            assert_eq!(
+                jb.target(),
+                MIN_TARGET,
+                "counter from {start}, {hours} h in"
+            );
+        }
+    }
+
+    /// And real jitter is still seen with such a counter.
+    #[test]
+    fn jitter_is_measured_with_a_large_counter() {
+        let mut jb = JitterBuffer::new().unwrap();
+        let t0 = Instant::now();
+        for i in 0..500u32 {
+            let late = if i % 2 == 0 { 0 } else { 30 };
+            let at = t0 + Duration::from_millis(i as u64 * 20 + late);
+            jb.push(1_234_567_890 + i, &[0; 10], at);
+        }
+        assert!((3..=5).contains(&jb.target()), "{}", jb.target());
     }
 
     #[test]
