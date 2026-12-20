@@ -1,9 +1,11 @@
 //! The audio engine: microphone to Opus packets, and Opus packets from every
 //! other speaker to the speakers.
 //!
-//! Capture: device rate and channels → mono 48 kHz → RNNoise noise
-//! suppression (which also gives voice activity) → a gate that sends silence
-//! between words, so Opus DTX stops transmitting → 20 ms Opus frames.
+//! Capture: device rate and channels → mono 48 kHz → 80 Hz high-pass (desk
+//! thumps, fan rumble, DC) → RNNoise noise suppression (which also gives
+//! voice activity) → automatic gain toward a steady speaking level → a gate
+//! that fades out between words and then stops sending → 20 ms fullband
+//! Opus frames at 64 kbps, with FEC sized to the loss listeners report.
 //!
 //! Playback: one [`JitterBuffer`] per remote speaker, mixed on demand in the
 //! output device callback, so audio goes out the moment the device asks for
@@ -16,7 +18,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
         mpsc,
     },
     thread,
@@ -38,10 +40,16 @@ use crate::{
     resample::Resampler,
 };
 
-/// Voice bitrate. Opus wideband voice is clear at 24-32 kbps.
-const VOICE_BITRATE: i32 = 32_000;
-/// Loss rate FEC is tuned for.
-const EXPECTED_LOSS: i32 = 10;
+/// Voice bitrate: fullband Opus at 64 kbps is what Discord sends by default
+/// and is near transparent for speech. Only sent while talking, and tiny
+/// next to video.
+const VOICE_BITRATE: i32 = 64_000;
+/// Loss FEC is tuned for until listeners report what they see.
+const INITIAL_LOSS: i32 = 3;
+/// Most loss FEC is ever tuned for: beyond this FEC costs too much quality.
+const MAX_LOSS: i32 = 25;
+/// Zero frames sent after the gate closes, so the decoder ends cleanly.
+const TAIL_FRAMES: u32 = 3;
 /// RNNoise voice probability above which a frame counts as speech.
 const VAD_THRESHOLD: f32 = 0.5;
 /// Level (RMS of i16 samples) below which a frame counts as quiet.
@@ -58,6 +66,9 @@ pub type PacketSink = Box<dyn FnMut(u32, &[u8]) + Send + 'static>;
 
 struct Shared {
     mixer: Mutex<Mixer>,
+    /// Loss listeners report, in percent, for FEC.
+    expected_loss: AtomicI32,
+    auto_gain: AtomicBool,
     muted: AtomicBool,
     deafened: AtomicBool,
     noise_suppression: AtomicBool,
@@ -160,6 +171,8 @@ impl AudioEngine {
     pub fn start_with(choice: DeviceChoice, on_packet: PacketSink) -> Result<(Self, AudioDevices)> {
         let shared = Arc::new(Shared {
             mixer: Mutex::new(Mixer::default()),
+            expected_loss: AtomicI32::new(INITIAL_LOSS),
+            auto_gain: AtomicBool::new(true),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             noise_suppression: AtomicBool::new(true),
@@ -243,6 +256,18 @@ impl AudioEngine {
         self.shared.deafened.store(deafened, Ordering::Relaxed);
     }
 
+    /// The packet loss listeners report (worst of them), in percent: FEC is
+    /// retuned for it, and turned off at 0 so every bit goes to quality.
+    pub fn set_expected_loss(&self, percent: u8) {
+        let p = (percent as i32).min(MAX_LOSS);
+        self.shared.expected_loss.store(p, Ordering::Relaxed);
+    }
+
+    /// Automatic gain control (on by default).
+    pub fn set_auto_gain(&self, on: bool) {
+        self.shared.auto_gain.store(on, Ordering::Relaxed);
+    }
+
     pub fn set_noise_suppression(&self, on: bool) {
         self.shared.noise_suppression.store(on, Ordering::Relaxed);
     }
@@ -305,6 +330,12 @@ struct Capture {
     shared: Arc<Shared>,
     channels: usize,
     resampler: Resampler,
+    highpass: Biquad,
+    agc: Agc,
+    /// FEC loss the encoder is tuned for now.
+    loss: i32,
+    /// Frames encoded since the gate closed.
+    closed_frames: u32,
     denoise: Box<DenoiseState<'static>>,
     /// 48 kHz mono samples waiting for a full RNNoise frame (10 ms).
     pending: Vec<f32>,
@@ -353,24 +384,25 @@ impl Capture {
 
     fn sample(&mut self, s: f32) {
         // RNNoise works on i16-scaled floats.
+        let s = self.highpass.process(s);
         self.pending.push(s * 32767.0);
         if self.pending.len() < DenoiseState::FRAME_SIZE {
             return;
         }
         let vad = if self.shared.noise_suppression.load(Ordering::Relaxed) {
-            let vad = self
-                .denoise
-                .process_frame(&mut self.denoised, &self.pending);
-            for i in 0..DenoiseState::FRAME_SIZE {
-                self.frame[self.filled + i] = self.denoised[i].clamp(-32768.0, 32767.0) as i16;
-            }
-            vad
+            self.denoise
+                .process_frame(&mut self.denoised, &self.pending)
         } else {
-            for i in 0..DenoiseState::FRAME_SIZE {
-                self.frame[self.filled + i] = self.pending[i].clamp(-32768.0, 32767.0) as i16;
-            }
+            self.denoised.copy_from_slice(&self.pending);
+            // Without RNNoise there's no voice detector: let level decide.
             1.0
         };
+        if self.shared.auto_gain.load(Ordering::Relaxed) {
+            self.agc.process(&mut self.denoised, vad);
+        }
+        for i in 0..DenoiseState::FRAME_SIZE {
+            self.frame[self.filled + i] = self.denoised[i].clamp(-32768.0, 32767.0) as i16;
+        }
         self.pending.clear();
         self.frame_vad = self.frame_vad.max(vad);
         self.filled += DenoiseState::FRAME_SIZE;
@@ -396,6 +428,23 @@ impl Capture {
                 .last_voice
                 .is_some_and(|t| now.duration_since(t) < HANGOVER);
         self.shared.speaking.store(open, Ordering::Relaxed);
+        if open {
+            self.closed_frames = 0;
+        } else {
+            self.closed_frames = self.closed_frames.saturating_add(1);
+        }
+        if !open && self.closed_frames > TAIL_FRAMES + 1 {
+            // Between words: send nothing at all. (Opus DTX would still send
+            // a comfort-noise update every 400 ms.) Listeners treat the gap
+            // as the end of a talk spurt.
+            self.was_open = false;
+            return;
+        }
+        let loss = self.shared.expected_loss.load(Ordering::Relaxed);
+        if loss != self.loss {
+            self.loss = loss;
+            self.encoder.set_packet_loss(loss);
+        }
         if !open {
             if self.was_open {
                 // Fade the gate shut over this frame: a hard cut to zero
@@ -424,6 +473,98 @@ impl Capture {
     }
 }
 
+/// A second-order (Butterworth) filter section.
+#[derive(Debug, Clone)]
+struct Biquad {
+    b: [f32; 3],
+    a: [f32; 2],
+    x: [f32; 2],
+    y: [f32; 2],
+}
+
+impl Biquad {
+    fn highpass(hz: f32, rate: f32) -> Self {
+        let w = std::f32::consts::TAU * hz / rate;
+        let alpha = w.sin() / std::f32::consts::SQRT_2;
+        let cos = w.cos();
+        let a0 = 1.0 + alpha;
+        Self {
+            b: [
+                (1.0 + cos) / 2.0 / a0,
+                -(1.0 + cos) / a0,
+                (1.0 + cos) / 2.0 / a0,
+            ],
+            a: [-2.0 * cos / a0, (1.0 - alpha) / a0],
+            x: [0.0; 2],
+            y: [0.0; 2],
+        }
+    }
+
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b[0] * x + self.b[1] * self.x[0] + self.b[2] * self.x[1]
+            - self.a[0] * self.y[0]
+            - self.a[1] * self.y[1];
+        self.x = [x, self.x[0]];
+        // Flush denormals, which are very slow on x86.
+        let y = if y.abs() < 1e-20 { 0.0 } else { y };
+        self.y = [y, self.y[0]];
+        y
+    }
+}
+
+/// Speaking level the gain control aims for (RMS of i16 samples, about
+/// -20 dBFS): loud enough to hear over a game, with headroom for shouts.
+const AGC_TARGET: f32 = 3300.0;
+const AGC_MIN: f32 = 0.5;
+/// Blocks quieter than this (about -38 dBFS) never teach the gain, so a
+/// fan or a quiet room can't be turned up.
+const AGC_FLOOR: f32 = 400.0;
+const AGC_MAX: f32 = 6.0;
+/// Peaks above this are softly limited (about -1.5 dBFS).
+const LIMIT: f32 = 27_500.0;
+
+/// Slow automatic gain: learns the level only from speech (never from
+/// noise or silence, so it can't pump up the background), comes down fast
+/// when you get loud, and goes up slowly. A soft limiter catches peaks.
+#[derive(Debug, Clone)]
+struct Agc {
+    gain: f32,
+}
+
+impl Default for Agc {
+    fn default() -> Self {
+        Self { gain: 1.0 }
+    }
+}
+
+impl Agc {
+    /// One 10 ms block of i16-scaled samples, with RNNoise's voice
+    /// probability for it.
+    fn process(&mut self, block: &mut [f32], vad: f32) {
+        let before = self.gain;
+        let rms = (block.iter().map(|s| s * s).sum::<f32>() / block.len() as f32).sqrt();
+        if vad >= 0.8 && rms > AGC_FLOOR {
+            let want = (AGC_TARGET / rms).clamp(AGC_MIN, AGC_MAX);
+            // Each block is 10 ms: a time constant of 100 ms going down,
+            // 2 s going up.
+            let rate = if want < self.gain { 0.1 } else { 0.005 };
+            self.gain += (want - self.gain) * rate;
+        }
+        let n = block.len() as f32;
+        for (i, s) in block.iter_mut().enumerate() {
+            // Glide between blocks, so gain changes don't click.
+            let g = before + (self.gain - before) * (i as f32 / n);
+            let v = *s * g;
+            *s = if v.abs() > LIMIT {
+                let over = (v.abs() - LIMIT) / (32_767.0 - LIMIT);
+                v.signum() * (LIMIT + (32_767.0 - LIMIT) * over.tanh())
+            } else {
+                v
+            };
+        }
+    }
+}
+
 fn random_seq() -> u32 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -447,13 +588,17 @@ fn open_input(device: &Device, shared: Arc<Shared>, on_packet: PacketSink) -> Re
         shared,
         channels: channels as usize,
         resampler: Resampler::new(rate, SAMPLE_RATE),
+        highpass: Biquad::highpass(80.0, SAMPLE_RATE as f32),
+        agc: Agc::default(),
+        loss: INITIAL_LOSS,
+        closed_frames: TAIL_FRAMES + 2,
         denoise: DenoiseState::new(),
         pending: Vec::with_capacity(DenoiseState::FRAME_SIZE),
         denoised: vec![0.0; DenoiseState::FRAME_SIZE],
         frame: [0; FRAME_SAMPLES],
         filled: 0,
         frame_vad: 0.0,
-        encoder: Encoder::new(VOICE_BITRATE, EXPECTED_LOSS)?,
+        encoder: Encoder::new(VOICE_BITRATE, INITIAL_LOSS)?,
         packet: [0; MAX_PACKET],
         // A fresh random start, so a restarted engine (new device) never
         // looks like late packets to the listeners' jitter buffers.
@@ -660,6 +805,65 @@ where
 mod tests {
     use super::*;
     use crate::opus::Encoder;
+
+    fn block(amp: f32, phase: &mut f32) -> Vec<f32> {
+        (0..480)
+            .map(|_| {
+                *phase += 440.0 / 48_000.0 * std::f32::consts::TAU;
+                phase.sin() * amp
+            })
+            .collect()
+    }
+
+    fn rms_of(b: &[f32]) -> f32 {
+        (b.iter().map(|s| s * s).sum::<f32>() / b.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn agc_levels_quiet_speech_and_ignores_noise() {
+        let mut agc = Agc::default();
+        let mut ph = 0.0;
+        // A quiet talker (RMS ~700): brought up toward the target in a few s.
+        let mut out = 0.0;
+        for _ in 0..400 {
+            let mut b = block(1000.0, &mut ph);
+            agc.process(&mut b, 0.95);
+            out = rms_of(&b);
+        }
+        assert!(out > AGC_TARGET * 0.8 && out < AGC_TARGET * 1.2, "{out}");
+        // Noise (low voice probability) doesn't move it.
+        let g = agc.gain;
+        for _ in 0..400 {
+            let mut b = block(3000.0, &mut ph);
+            agc.process(&mut b, 0.1);
+        }
+        assert_eq!(agc.gain, g);
+        // A shout is brought down fast and never clips.
+        let mut peak = 0f32;
+        for _ in 0..50 {
+            let mut b = block(30_000.0, &mut ph);
+            agc.process(&mut b, 0.95);
+            peak = peak.max(b.iter().fold(0.0, |a, s| a.max(s.abs())));
+        }
+        assert!(peak <= 32_767.0, "{peak}");
+        assert!(agc.gain < 0.6, "{}", agc.gain);
+    }
+
+    #[test]
+    fn highpass_cuts_rumble_keeps_voice() {
+        for (hz, lo, hi) in [(30.0, 0.0, 0.2), (1000.0, 0.95, 1.05)] {
+            let mut f = Biquad::highpass(80.0, 48_000.0);
+            let mut peak = 0f32;
+            for i in 0..48_000 {
+                let x = (i as f32 / 48_000.0 * hz * std::f32::consts::TAU).sin();
+                let y = f.process(x);
+                if i > 24_000 {
+                    peak = peak.max(y.abs());
+                }
+            }
+            assert!(peak >= lo && peak <= hi, "{hz} Hz: {peak}");
+        }
+    }
 
     #[test]
     fn mixer_plays_two_speakers() {
