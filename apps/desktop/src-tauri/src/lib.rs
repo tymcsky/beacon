@@ -2,7 +2,8 @@
 //!
 //! The UI talks to a [`beacon_net::Node`] through the commands below, and
 //! hears about new messages and peers through the `chat:message` and
-//! `chat:peers` events. Calls are in [`call`], with `call:*` events.
+//! `chat:peers` events, and about servers their owner deleted through
+//! `server:deleted`. Calls are in [`call`], with `call:*` events.
 //! Photos, GIFs, videos and link previews are in [`media`].
 
 mod call;
@@ -35,6 +36,8 @@ struct ServerDto {
     id: String,
     name: String,
     online: usize,
+    /// True when this device created the server, so it can delete it.
+    owned: bool,
 }
 
 impl ServerDto {
@@ -42,9 +45,16 @@ impl ServerDto {
         Self {
             id: s.id.to_string(),
             online: node.online_peers(s.id),
+            owned: s.is_owned_by(&node.id()),
             name: s.name,
         }
     }
+}
+
+#[derive(Serialize, Clone)]
+struct DeletedDto {
+    server_id: String,
+    name: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -135,6 +145,13 @@ fn leave_server(node: State<'_, Node>, server_id: String) -> CmdResult<()> {
 }
 
 #[tauri::command]
+async fn delete_server(node: State<'_, Node>, server_id: String) -> CmdResult<()> {
+    node.delete_server(self::server_id(&server_id)?)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
 fn messages(node: State<'_, Node>, server_id: String) -> CmdResult<Vec<MessageDto>> {
     let msgs = node
         .messages(self::server_id(&server_id)?, DEFAULT_HISTORY)
@@ -185,6 +202,13 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
                 Event::Message(m) => app.emit("chat:message", MessageDto::new(&node, m)),
                 Event::Call(e) => call::emit_event(&app, &app.state::<call::CallApp>(), e),
                 Event::MediaProgress(p) => app.emit("media:progress", media::ProgressDto::from(p)),
+                Event::ServerDeleted { server, name } => app.emit(
+                    "server:deleted",
+                    DeletedDto {
+                        server_id: server.to_string(),
+                        name,
+                    },
+                ),
                 Event::Peers { server, online } => app.emit(
                     "chat:peers",
                     PeersDto {
@@ -259,6 +283,7 @@ pub fn run() {
             join_server,
             invite,
             leave_server,
+            delete_server,
             messages,
             send_message,
             media::add_media,
