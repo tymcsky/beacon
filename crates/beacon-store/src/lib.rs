@@ -14,13 +14,13 @@
 //! each, so it can rejoin them after a restart.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
 };
 
 use beacon_core::{
-    BlobHash, ChatMessage, LegacyServerDeletion, Membership, MessageId, Profile, PublicKey,
-    SecretKey, Server, ServerDeletion, ServerId, ServerOwner,
+    BlobHash, ChatMessage, LegacyServerDeletion, Membership, MessageId, ModAction, ModKind,
+    Profile, PublicKey, SecretKey, Server, ServerDeletion, ServerId, ServerOwner,
 };
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -32,6 +32,9 @@ const MESSAGES: &str = "messages";
 /// Map of signed [`Membership`] records, by [`Membership::key`]. Versions
 /// from before it only read [`MESSAGES`], and sync this along untouched.
 const MEMBERS: &str = "members";
+/// Map of signed [`ModAction`] records (kicks, bans, unbans), by
+/// [`ModAction::key`].
+const MODERATION: &str = "moderation";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -62,8 +65,31 @@ pub struct Imported {
     /// When a peer overwrote or removed messages this device knows, the
     /// update that puts them back. Send it to the other peers.
     pub repair: Option<Vec<u8>>,
-    /// True when someone's join or leave record arrived.
+    /// True when someone's join, leave, kick or ban record arrived.
     pub members_changed: bool,
+    /// When a peer removed or changed kick and ban records this device
+    /// accepted, the update that puts them back. Send it to the other peers.
+    pub mod_repair: Option<Vec<u8>>,
+}
+
+/// Where someone stands in a server, from their join and leave records and
+/// the moderators' kicks and bans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    Joined,
+    Left,
+    Kicked,
+    Banned,
+}
+
+/// One person in a server's roster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterEntry {
+    pub member: PublicKey,
+    pub name: String,
+    pub standing: Standing,
+    /// When their standing last changed.
+    pub at_ms: u64,
 }
 
 /// A person's newest known profile, and where its photo stands here.
@@ -269,6 +295,12 @@ impl Store {
              CREATE TABLE IF NOT EXISTS deleted_legacy_servers (
                  id         BLOB PRIMARY KEY,
                  deletion   BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS mod_actions (
+                 server_id  BLOB NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+                 key        TEXT NOT NULL,
+                 data       BLOB NOT NULL,
+                 PRIMARY KEY (server_id, key)
              );
              CREATE TABLE IF NOT EXISTS profiles (
                  peer_id    BLOB PRIMARY KEY,
@@ -742,18 +774,226 @@ impl Store {
     /// Merges history from another peer: a live update or a sync response.
     pub fn import(&mut self, server: ServerId, bytes: &[u8]) -> Result<Imported> {
         let feed = self.feed(server)?;
-        let members_before = feed.doc.get_map(MEMBERS).len();
+        let counts = |doc: &LoroDoc| (doc.get_map(MEMBERS).len(), doc.get_map(MODERATION).len());
+        let before = counts(&feed.doc);
         let status = feed.doc.import(bytes)?;
         let pending = status.pending.is_some();
-        let members_changed = feed.doc.get_map(MEMBERS).len() != members_before;
+        let members_changed = counts(&feed.doc) != before;
         let (new_messages, repair) = self.scan(server)?;
+        let mod_repair = if members_changed {
+            self.repair_moderation(server)?
+        } else {
+            None
+        };
         self.persist(server)?;
         Ok(Imported {
             new_messages,
             pending,
             repair,
             members_changed,
+            mod_repair,
         })
+    }
+
+    /// True when `key` may kick and ban in `server`: the same people who
+    /// may delete it.
+    fn is_moderator(&mut self, server: ServerId, key: &PublicKey) -> Result<bool> {
+        let Some(info) = self.servers()?.into_iter().find(|s| s.id == server) else {
+            return Ok(false);
+        };
+        self.can_delete(&info, key)
+    }
+
+    /// Adds a kick, ban or unban made on this device. Returns the CRDT
+    /// update to broadcast to the other peers.
+    pub fn record_mod_action(&mut self, action: &ModAction) -> Result<Vec<u8>> {
+        action.verify()?;
+        if !self.is_moderator(action.server, &action.by)? {
+            return Err(beacon_core::Error::BadSignature.into());
+        }
+        let feed = self.feed(action.server)?;
+        let before = feed.doc.oplog_vv();
+        feed.doc
+            .get_map(MODERATION)
+            .insert(&action.key(), action.to_bytes())?;
+        feed.doc.commit();
+        let update = feed.doc.export(ExportMode::updates(&before))?;
+        self.save_mod_action(action)?;
+        self.persist(action.server)?;
+        Ok(update)
+    }
+
+    fn save_mod_action(&self, action: &ModAction) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO mod_actions (server_id, key, data) VALUES (?1, ?2, ?3)",
+            params![&action.server.0[..], action.key(), action.to_bytes()],
+        )?;
+        Ok(())
+    }
+
+    /// Every valid kick, ban and unban in a server: those in the feed whose
+    /// signer may moderate it, plus those this device accepted before, in
+    /// case a peer removed them from the feed since.
+    pub fn mod_actions(&mut self, server: ServerId) -> Result<Vec<ModAction>> {
+        let mut all: HashMap<String, ModAction> = HashMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT data FROM mod_actions WHERE server_id = ?1")?;
+            let rows = stmt.query_map([&server.0[..]], |r| r.get::<_, Vec<u8>>(0))?;
+            for row in rows {
+                if let Ok(a) = ModAction::from_bytes(&row?) {
+                    all.insert(a.key(), a);
+                }
+            }
+        }
+        let feed = self.feed(server)?;
+        let LoroValue::Map(map) = feed.doc.get_map(MODERATION).get_value() else {
+            return Ok(all.into_values().collect());
+        };
+        let mut fresh = Vec::new();
+        for (key, value) in map.iter() {
+            if all.contains_key(key) {
+                continue;
+            }
+            let LoroValue::Binary(bytes) = value else {
+                continue;
+            };
+            let Ok(action) = ModAction::from_bytes(bytes) else {
+                continue;
+            };
+            if action.server == server && action.key() == *key {
+                fresh.push(action);
+            }
+        }
+        for action in fresh {
+            if self.is_moderator(server, &action.by)? {
+                self.save_mod_action(&action)?;
+                all.insert(action.key(), action);
+            }
+        }
+        Ok(all.into_values().collect())
+    }
+
+    /// Puts accepted kick and ban records back into the feed if a peer
+    /// removed or changed them. Returns the update to send, if any.
+    fn repair_moderation(&mut self, server: ServerId) -> Result<Option<Vec<u8>>> {
+        let actions = self.mod_actions(server)?;
+        let feed = self.feed(server)?;
+        let map = feed.doc.get_map(MODERATION);
+        let before = feed.doc.oplog_vv();
+        let mut changed = false;
+        for a in actions {
+            let bytes = a.to_bytes();
+            let have = match map.get(&a.key()) {
+                Some(loro::ValueOrContainer::Value(LoroValue::Binary(b))) => {
+                    b.as_slice() == bytes.as_slice()
+                }
+                _ => false,
+            };
+            if !have {
+                map.insert(&a.key(), bytes)?;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(None);
+        }
+        feed.doc.commit();
+        Ok(Some(feed.doc.export(ExportMode::updates(&before))?))
+    }
+
+    /// Each person's newest kick, ban or unban in a server.
+    fn mod_standing(&mut self, server: ServerId) -> Result<HashMap<PublicKey, ModAction>> {
+        let mut newest: HashMap<PublicKey, ModAction> = HashMap::new();
+        for a in self.mod_actions(server)? {
+            match newest.get(&a.target) {
+                Some(have) if !a.supersedes(have) => {}
+                _ => {
+                    newest.insert(a.target, a);
+                }
+            }
+        }
+        Ok(newest)
+    }
+
+    /// True when `key` is banned from `server`.
+    pub fn is_banned(&mut self, server: ServerId, key: &PublicKey) -> Result<bool> {
+        Ok(self.ban_of(server, key)?.is_some())
+    }
+
+    /// The ban in force against `key` in `server`, if any.
+    pub fn ban_of(&mut self, server: ServerId, key: &PublicKey) -> Result<Option<ModAction>> {
+        Ok(self
+            .mod_standing(server)?
+            .remove(key)
+            .filter(|a| a.kind == ModKind::Ban))
+    }
+
+    /// The people banned from `server`.
+    pub fn banned(&mut self, server: ServerId) -> Result<HashSet<PublicKey>> {
+        Ok(self
+            .mod_standing(server)?
+            .into_values()
+            .filter(|a| a.kind == ModKind::Ban)
+            .map(|a| a.target)
+            .collect())
+    }
+
+    /// Everyone with a join, leave, kick or ban record in a server, and
+    /// where they stand. A kick counts until they join again after it; a
+    /// ban counts until an unban, after which they count as gone until they
+    /// join again.
+    pub fn roster(&mut self, server: ServerId) -> Result<Vec<RosterEntry>> {
+        let mut standing = self.mod_standing(server)?;
+        let mut out = Vec::new();
+        for m in self.members(server)? {
+            let entry = match standing.remove(&m.member) {
+                Some(a) if a.kind == ModKind::Ban => RosterEntry {
+                    member: m.member,
+                    name: m.name,
+                    standing: Standing::Banned,
+                    at_ms: a.at_ms,
+                },
+                Some(a) if a.kind == ModKind::Kick && a.at_ms >= m.at_ms => RosterEntry {
+                    member: m.member,
+                    name: m.name,
+                    standing: Standing::Kicked,
+                    at_ms: a.at_ms,
+                },
+                // Unbanned, but not back yet.
+                Some(a) if a.kind == ModKind::Unban && a.at_ms >= m.at_ms => RosterEntry {
+                    member: m.member,
+                    name: m.name,
+                    standing: Standing::Left,
+                    at_ms: a.at_ms,
+                },
+                _ => RosterEntry {
+                    member: m.member,
+                    name: m.name,
+                    standing: if m.joined {
+                        Standing::Joined
+                    } else {
+                        Standing::Left
+                    },
+                    at_ms: m.at_ms,
+                },
+            };
+            out.push(entry);
+        }
+        // Banned people who never wrote a join record.
+        for a in standing.into_values() {
+            if a.kind == ModKind::Ban {
+                out.push(RosterEntry {
+                    member: a.target,
+                    name: a.target_name,
+                    standing: Standing::Banned,
+                    at_ms: a.at_ms,
+                });
+            }
+        }
+        out.sort_by_key(|e| e.name.to_lowercase());
+        Ok(out)
     }
 
     /// Adds a join or leave record written on this device. Returns the CRDT
@@ -1120,6 +1360,81 @@ mod tests {
             state(&mut a),
             [("alice".into(), true), ("bob".into(), true)]
         );
+    }
+
+    #[test]
+    fn kicks_and_bans_sync_and_hold() {
+        let (mut a, mut b) = (
+            Store::open_in_memory().unwrap(),
+            Store::open_in_memory().unwrap(),
+        );
+        let s = server(&mut a); // made by a
+        b.add_server(&s).unwrap();
+        let (ka, kb) = (a.secret_key().unwrap(), b.secret_key().unwrap());
+        let sam = SecretKey::generate();
+        let join = |k: &SecretKey, name: &str, t| Membership::new(k, s.id, name, true, t).unwrap();
+        let sync = |from: &mut Store, to: &mut Store| {
+            let u = from.export_since(s.id, &to.version(s.id).unwrap()).unwrap();
+            to.import(s.id, &u).unwrap()
+        };
+        a.record_membership(&join(&ka, "alice", 1)).unwrap();
+        b.record_membership(&join(&kb, "bob", 2)).unwrap();
+        b.record_membership(&join(&sam, "sam", 3)).unwrap();
+        sync(&mut b, &mut a);
+
+        // Only the creator can kick or ban.
+        let by_bob = ModAction::new(&kb, s.id, sam.public(), "sam", ModKind::Ban, 4).unwrap();
+        assert!(b.record_mod_action(&by_bob).is_err());
+        let standing = |st: &mut Store, who: PublicKey| {
+            st.roster(s.id)
+                .unwrap()
+                .into_iter()
+                .find(|e| e.member == who)
+                .map(|e| e.standing)
+        };
+
+        // A kick holds until they join again.
+        let kick = ModAction::new(&ka, s.id, sam.public(), "sam", ModKind::Kick, 5).unwrap();
+        a.record_mod_action(&kick).unwrap();
+        assert!(sync(&mut a, &mut b).members_changed);
+        assert_eq!(standing(&mut b, sam.public()), Some(Standing::Kicked));
+        b.record_membership(&join(&sam, "sam", 6)).unwrap();
+        assert_eq!(standing(&mut b, sam.public()), Some(Standing::Joined));
+
+        // A ban holds even if they join again.
+        let ban = ModAction::new(&ka, s.id, sam.public(), "sam", ModKind::Ban, 7).unwrap();
+        a.record_mod_action(&ban).unwrap();
+        sync(&mut a, &mut b);
+        b.record_membership(&join(&sam, "sam", 8)).unwrap();
+        assert_eq!(standing(&mut b, sam.public()), Some(Standing::Banned));
+        assert!(b.is_banned(s.id, &sam.public()).unwrap());
+        assert!(b.banned(s.id).unwrap().contains(&sam.public()));
+
+        // Someone removes the ban from the shared feed: b keeps it and puts
+        // it back for everyone.
+        let feed = a.feed(s.id).unwrap();
+        let before = feed.doc.oplog_vv();
+        feed.doc.get_map(MODERATION).delete(&ban.key()).unwrap();
+        feed.doc.commit();
+        let removal = feed.doc.export(ExportMode::updates(&before)).unwrap();
+        let imported = b.import(s.id, &removal).unwrap();
+        assert!(b.is_banned(s.id, &sam.public()).unwrap());
+        let repair = imported.mod_repair.expect("repair");
+        let mut c = Store::open_in_memory().unwrap();
+        c.add_server(&s).unwrap();
+        let all = b.export_since(s.id, &c.version(s.id).unwrap()).unwrap();
+        c.import(s.id, &all).unwrap();
+        c.import(s.id, &repair).unwrap();
+        assert!(c.is_banned(s.id, &sam.public()).unwrap());
+
+        // Unbanned: they still need to join again.
+        let unban = ModAction::new(&ka, s.id, sam.public(), "sam", ModKind::Unban, 9).unwrap();
+        a.record_mod_action(&unban).unwrap();
+        sync(&mut a, &mut b);
+        assert!(!b.is_banned(s.id, &sam.public()).unwrap());
+        assert_eq!(standing(&mut b, sam.public()), Some(Standing::Left));
+        b.record_membership(&join(&sam, "sam", 10)).unwrap();
+        assert_eq!(standing(&mut b, sam.public()), Some(Standing::Joined));
     }
 
     #[test]

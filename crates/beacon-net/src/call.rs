@@ -506,6 +506,10 @@ impl Node {
         if p.server != server || p.peer == self.id() || !p.verify() {
             return;
         }
+        // Banned people don't show up in, or get dialed into, the call.
+        if self.is_banned(server, &p.peer) {
+            return;
+        }
         let now_ms = beacon_core::now_ms();
         if now_ms.abs_diff(p.at_ms) > PRESENCE_MAX_SKEW_MS {
             return;
@@ -1449,6 +1453,10 @@ impl ProtocolHandler for CallHandler {
             conn.close(CLOSE_REFUSED.into(), b"not in that call");
             return Ok(());
         };
+        if node.is_banned(server, &peer) {
+            conn.close(CLOSE_REFUSED.into(), b"banned");
+            return Ok(());
+        }
         let canonical = peer < call.me;
         if !canonical {
             let has_link = call
