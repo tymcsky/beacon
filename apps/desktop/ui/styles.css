@@ -226,6 +226,7 @@ button:disabled { cursor: default; }
   display: flex; flex-direction: column; padding: 6px;
   background: var(--bg-2); border: 1px solid var(--bg-3); border-radius: var(--r-md); box-shadow: var(--shadow);
 }
+.menu.right { left: auto; right: 16px; }
 .menu button {
   display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: var(--r-sm);
   color: var(--text-2); text-align: left;

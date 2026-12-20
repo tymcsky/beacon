@@ -182,6 +182,59 @@ async fn owner_deletes_server_for_everyone() {
     c.shutdown().await.unwrap();
 }
 
+/// A server made before creators were recorded: its first poster can
+/// delete it.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_poster_deletes_an_old_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let server = Server {
+        id: ServerId::random(),
+        name: "old squad".into(),
+        owner: None,
+    };
+    a.store(|s| s.add_server(&server)).unwrap();
+    a.open_topic(server.id, vec![]).await.unwrap();
+    // Nobody can delete it before anyone has posted.
+    assert!(!a.can_delete(&server));
+    a.send(server.id, "first").await.unwrap();
+    assert!(a.can_delete(&server));
+    let ticket = a.ticket(server.id).unwrap().to_string();
+
+    let b = node(&dir, "bob").await;
+    let c = node(&dir, "carol").await;
+    let mut b_rx = b.subscribe();
+    let mut c_rx = c.subscribe();
+    b.join(&ticket).await.unwrap();
+    c.join(&ticket).await.unwrap();
+    recv_body(&mut b_rx, server.id, "first").await;
+    recv_body(&mut c_rx, server.id, "first").await;
+    wait_online(&mut b_rx, server.id).await;
+    assert!(!b.can_delete(&server));
+    assert!(b.delete_server(server.id).await.is_err());
+
+    c.shutdown().await.unwrap();
+    drop(c);
+
+    a.delete_server(server.id).await.unwrap();
+    assert!(a.servers().unwrap().is_empty());
+    assert_eq!(wait_deleted(&mut b_rx, server.id).await, "old squad");
+    assert!(b.servers().unwrap().is_empty());
+
+    // Carol was offline and hears it from Bob.
+    let c = node(&dir, "carol").await;
+    let mut c_rx = c.subscribe();
+    c.inner.lookup.add_endpoint_info(b.inner.endpoint.addr());
+    c.sync_with(server.id, b.id()).await.unwrap();
+    assert_eq!(wait_deleted(&mut c_rx, server.id).await, "old squad");
+    assert!(c.servers().unwrap().is_empty());
+    assert!(c.join(&ticket).await.is_err());
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    c.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn live_messages_and_catch_up() {
     let dir = tempfile::tempdir().unwrap();

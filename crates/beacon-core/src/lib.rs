@@ -300,6 +300,57 @@ impl ServerDeletion {
     }
 }
 
+/// Deletion of a server made before servers recorded their creator. There
+/// is no proof of who made such a server, so peers accept it from whoever
+/// wrote the server's first message, which is almost always its creator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyServerDeletion {
+    pub server: ServerId,
+    /// Who deleted it: must be the author of the server's first message.
+    pub by: PublicKey,
+    pub deleted_at_ms: u64,
+    signature: Signature,
+}
+
+impl LegacyServerDeletion {
+    pub fn new(key: &SecretKey, server: ServerId, deleted_at_ms: u64) -> Self {
+        let mut d = Self {
+            server,
+            by: key.public(),
+            deleted_at_ms,
+            signature: Signature::from_bytes(&[0; Signature::LENGTH]),
+        };
+        d.signature = key.sign(&d.signed_bytes());
+        d
+    }
+
+    pub fn verify(&self) -> Result<(), Error> {
+        self.by
+            .verify(&self.signed_bytes(), &self.signature)
+            .map_err(|_| Error::BadSignature)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("postcard encoding to a Vec cannot fail")
+    }
+
+    /// Decodes a deletion and checks its signature.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let d: Self = postcard::from_bytes(bytes)?;
+        d.verify()?;
+        Ok(d)
+    }
+
+    fn signed_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(&(
+            "beacon-legacy-server-delete-v1",
+            self.server,
+            self.deleted_at_ms,
+        ))
+        .expect("postcard encoding to a Vec cannot fail")
+    }
+}
+
 /// A single message in a server's text feed, signed by its author.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -840,6 +891,20 @@ mod tests {
         assert!(Profile::new(&key, Some(big), 5).is_err());
         let removed = Profile::new(&key, None, 6).unwrap();
         assert!(removed.verify().is_ok());
+    }
+
+    #[test]
+    fn legacy_deletion_is_signed() {
+        let key = SecretKey::generate();
+        let d = LegacyServerDeletion::new(&key, ServerId::random(), 3);
+        assert_eq!(d.by, key.public());
+        assert_eq!(LegacyServerDeletion::from_bytes(&d.to_bytes()).unwrap(), d);
+        let mut forged = d.clone();
+        forged.by = SecretKey::generate().public();
+        assert!(forged.verify().is_err());
+        let mut other = d;
+        other.server = ServerId::random();
+        assert!(other.verify().is_err());
     }
 
     #[test]

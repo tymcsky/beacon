@@ -148,6 +148,13 @@ function renderServers() {
       if (active || !open) toggleExpanded(s.id, !open);
       if (!active) selectServer(s.id);
     });
+    // Right-click a server for its menu (invite, leave, delete).
+    b.addEventListener("contextmenu", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!active) await selectServer(s.id);
+      openMenu();
+    });
     group.append(b);
 
     if (open) {
@@ -237,7 +244,7 @@ function renderHeader() {
     online.append(dot, n === 0 ? "Only you right now" : `${n} friend${n === 1 ? "" : "s"} online`);
   }
   online.classList.toggle("live", !!s && s.online > 0);
-  for (const id of ["invite", "server-menu-btn", "message-input", "send", "attach"]) $(id).disabled = !s;
+  for (const id of ["invite", "server-options", "server-menu-btn", "message-input", "send", "attach"]) $(id).disabled = !s;
   $("message-input").placeholder = s ? `Message ${s.name}` : "Message";
   $("stage").hidden = !s;
   $("empty").hidden = !!s;
@@ -573,15 +580,35 @@ function closeMenu() {
   $("server-menu-btn").setAttribute("aria-expanded", "false");
 }
 
-$("server-menu-btn").addEventListener("click", (e) => {
-  e.stopPropagation();
-  const open = $("server-menu").hidden;
+// Opens the server menu under the server name, or under the ⋯ button when
+// `right` is set.
+function openMenu(right = false) {
+  const s = currentServer();
+  if (!s) return;
+  $("server-menu").classList.toggle("right", right);
   // Only the person who made a server can delete it.
-  $("server-menu").querySelector('[data-action="delete"]').hidden = !currentServer()?.owned;
-  $("server-menu").hidden = !open;
-  $("server-menu-btn").setAttribute("aria-expanded", String(open));
-  if (open) $("server-menu").querySelector("button").focus();
-});
+  const del = $("server-menu").querySelector('[data-action="delete"]');
+  del.hidden = !s.owned;
+  $("server-menu").hidden = false;
+  $("server-menu-btn").setAttribute("aria-expanded", "true");
+  $("server-menu").querySelector("button").focus();
+  // For older servers this depends on who posted first, which can change
+  // as history syncs, so ask again.
+  invoke("can_delete_server", { serverId: s.id })
+    .then((can) => {
+      s.owned = can;
+      if (currentServer() === s) del.hidden = !can;
+    })
+    .catch(() => {});
+}
+
+for (const id of ["server-menu-btn", "server-options"]) {
+  $(id).addEventListener("click", (e) => {
+    e.stopPropagation();
+    if ($("server-menu").hidden) openMenu(id === "server-options");
+    else closeMenu();
+  });
+}
 $("server-menu").addEventListener("click", (e) => {
   const action = e.target.closest("[data-action]")?.dataset.action;
   closeMenu();

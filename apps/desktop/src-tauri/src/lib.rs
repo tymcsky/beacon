@@ -47,7 +47,8 @@ struct ServerDto {
     id: String,
     name: String,
     online: usize,
-    /// True when this device created the server, so it can delete it.
+    /// True when this device may delete the server for everyone: it made
+    /// it, or for an older server, wrote its first message.
     owned: bool,
 }
 
@@ -56,7 +57,7 @@ impl ServerDto {
         Self {
             id: s.id.to_string(),
             online: node.online_peers(s.id),
-            owned: s.is_owned_by(&node.id()),
+            owned: node.can_delete(&s),
             name: beacon_core::display_safe(&s.name, beacon_net::MAX_SERVER_NAME_CHARS),
         }
     }
@@ -184,6 +185,19 @@ async fn invite(node: State<'_, Node>, server_id: String) -> CmdResult<String> {
 #[tauri::command]
 fn leave_server(node: State<'_, Node>, server_id: String) -> CmdResult<()> {
     node.leave(self::server_id(&server_id)?).map_err(err)
+}
+
+/// Whether this device may delete the server for everyone. Asked when the
+/// server menu opens, since for older servers it depends on the history.
+#[tauri::command]
+fn can_delete_server(node: State<'_, Node>, server_id: String) -> CmdResult<bool> {
+    let id = self::server_id(&server_id)?;
+    let server = node
+        .servers()
+        .map_err(err)?
+        .into_iter()
+        .find(|s| s.id == id);
+    Ok(server.is_some_and(|s| node.can_delete(&s)))
 }
 
 #[tauri::command]
@@ -372,6 +386,7 @@ pub fn run() {
             invite,
             leave_server,
             delete_server,
+            can_delete_server,
             messages,
             send_message,
             media::add_media,
