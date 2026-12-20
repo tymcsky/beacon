@@ -530,6 +530,7 @@ name = "beacon-store"
 version = "0.2.0"
 dependencies = [
  "beacon-core",
+ "blake3",
  "loro",
  "postcard",
  "rusqlite",

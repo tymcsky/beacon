@@ -14,7 +14,7 @@
 //! each, so it can rejoin them after a restart.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     path::Path,
 };
 
@@ -55,6 +55,9 @@ pub struct Imported {
     /// True when part of the update waits on history this peer lacks. A
     /// sync with the peer that sent it fills the gap.
     pub pending: bool,
+    /// When a peer overwrote or removed messages this device knows, the
+    /// update that puts them back. Send it to the other peers.
+    pub repair: Option<Vec<u8>>,
 }
 
 /// One server's text feed in memory.
@@ -63,10 +66,24 @@ struct Feed {
     doc: LoroDoc,
     /// Valid messages, ordered by send time then id.
     messages: BTreeMap<(u64, MessageId), ChatMessage>,
-    /// Ids already in `messages` or already rejected.
-    seen: HashSet<String>,
+    /// The encoded bytes of every valid message, by id. The doc is shared
+    /// with every member, so one of them can overwrite or remove another's
+    /// entry; these are what the entry should hold, to put it back.
+    valid: HashMap<String, Vec<u8>>,
+    /// Entries already rejected, with a hash of the value that was checked,
+    /// so they are checked again only if they change.
+    rejected: HashMap<String, [u8; 32]>,
     /// Version already written to sqlite.
     saved: VersionVector,
+}
+
+/// What a scan of a feed's doc found.
+#[derive(Default)]
+struct Scan {
+    /// Valid messages not seen before, oldest first.
+    new: Vec<ChatMessage>,
+    /// Ids of valid messages whose entry a peer overwrote or removed.
+    damaged: Vec<String>,
 }
 
 impl Feed {
@@ -75,40 +92,89 @@ impl Feed {
             server,
             doc: LoroDoc::new(),
             messages: BTreeMap::new(),
-            seen: HashSet::new(),
+            valid: HashMap::new(),
+            rejected: HashMap::new(),
             saved: VersionVector::default(),
         }
     }
 
-    /// Scans the doc for entries not seen yet, and returns the valid ones.
-    fn scan_new(&mut self) -> Vec<ChatMessage> {
+    /// Adds a message known to be valid (from this device's own records).
+    /// Returns false if it was already known.
+    fn remember(&mut self, msg: ChatMessage, bytes: Vec<u8>) -> bool {
+        let key = msg.id.to_string();
+        if self.valid.contains_key(&key) {
+            return false;
+        }
+        self.rejected.remove(&key);
+        self.valid.insert(key, bytes);
+        self.messages.insert((msg.sent_at_ms, msg.id), msg);
+        true
+    }
+
+    /// Scans the doc for entries not seen yet, keeps the valid ones, and
+    /// notes valid messages whose entry was tampered with.
+    fn scan(&mut self) -> Scan {
+        let mut out = Scan::default();
         let LoroValue::Map(map) = self.doc.get_map(MESSAGES).get_value() else {
-            return Vec::new();
+            return out;
         };
-        let mut new = Vec::new();
         for (key, value) in map.iter() {
-            if self.seen.contains(key) {
+            let bytes = match value {
+                LoroValue::Binary(b) => Some(b.as_slice()),
+                _ => None,
+            };
+            if let Some(good) = self.valid.get(key) {
+                if bytes != Some(good.as_slice()) {
+                    out.damaged.push(key.clone());
+                }
                 continue;
             }
-            self.seen.insert(key.clone());
-            let LoroValue::Binary(bytes) = value else {
+            let digest = *blake3::hash(bytes.unwrap_or_default()).as_bytes();
+            if self.rejected.get(key) == Some(&digest) {
                 continue;
-            };
+            }
             // Peers can put anything in the doc. Keep only entries that are
             // signed messages for this server, stored under their own id.
-            let Ok(msg) = ChatMessage::from_bytes(bytes) else {
-                continue;
-            };
-            if msg.server != self.server || msg.id.to_string() != *key {
-                continue;
+            let msg = bytes
+                .and_then(|b| ChatMessage::from_bytes(b).ok())
+                .filter(|m| m.server == self.server && m.id.to_string() == *key);
+            match msg {
+                Some(msg) => {
+                    let bytes = bytes.unwrap_or_default().to_vec();
+                    if self.remember(msg.clone(), bytes) {
+                        out.new.push(msg);
+                    }
+                }
+                None => {
+                    self.rejected.insert(key.clone(), digest);
+                }
             }
-            new.push(msg);
         }
-        new.sort_by_key(|m| (m.sent_at_ms, m.id));
-        for m in &new {
-            self.messages.insert((m.sent_at_ms, m.id), m.clone());
+        // Entries removed outright.
+        for key in self.valid.keys() {
+            if !map.contains_key(key) {
+                out.damaged.push(key.clone());
+            }
         }
-        new
+        out.new.sort_by_key(|m| (m.sent_at_ms, m.id));
+        out
+    }
+
+    /// Writes the valid bytes back into tampered entries. Returns the
+    /// update to send to the other peers, if anything changed.
+    fn repair(&mut self, damaged: &[String]) -> Result<Option<Vec<u8>>> {
+        if damaged.is_empty() {
+            return Ok(None);
+        }
+        let before = self.doc.oplog_vv();
+        let map = self.doc.get_map(MESSAGES);
+        for key in damaged {
+            if let Some(bytes) = self.valid.get(key) {
+                map.insert(key, bytes.clone())?;
+            }
+        }
+        self.doc.commit();
+        Ok(Some(self.doc.export(ExportMode::updates(&before))?))
     }
 }
 
@@ -158,6 +224,12 @@ impl Store {
                  data       BLOB NOT NULL
              );
              CREATE INDEX IF NOT EXISTS feed_updates_server ON feed_updates(server_id, seq);
+             CREATE TABLE IF NOT EXISTS messages (
+                 server_id  BLOB NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+                 id         BLOB NOT NULL,
+                 data       BLOB NOT NULL,
+                 PRIMARY KEY (server_id, id)
+             );
              CREATE TABLE IF NOT EXISTS deleted_servers (
                  id         BLOB PRIMARY KEY,
                  deletion   BLOB NOT NULL
@@ -384,9 +456,52 @@ impl Store {
             feed.doc.import_batch(&blobs)?;
         }
         feed.saved = feed.doc.oplog_vv();
-        feed.scan_new();
+        // Messages this device already checked, kept apart from the doc so
+        // no peer can take them away.
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT data FROM messages WHERE server_id = ?1")?;
+            let rows = stmt.query_map([&server.0[..]], |r| r.get::<_, Vec<u8>>(0))?;
+            for row in rows {
+                let bytes = row?;
+                if let Ok(msg) = ChatMessage::from_bytes(&bytes)
+                    && msg.server == server
+                {
+                    feed.remember(msg, bytes);
+                }
+            }
+        }
         self.feeds.insert(server, feed);
+        self.scan(server)?;
         Ok(())
+    }
+
+    /// Scans a feed for new and tampered messages: saves the new ones and
+    /// repairs the tampered ones. Returns the new messages and the repair.
+    fn scan(&mut self, server: ServerId) -> Result<(Vec<ChatMessage>, Option<Vec<u8>>)> {
+        let feed = self
+            .feeds
+            .get_mut(&server)
+            .ok_or(Error::UnknownServer(server))?;
+        let scan = feed.scan();
+        let repair = feed.repair(&scan.damaged)?;
+        if !scan.new.is_empty() {
+            let tx = self.conn.transaction()?;
+            for msg in &scan.new {
+                if let Some(bytes) = feed.valid.get(&msg.id.to_string()) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO messages (server_id, id, data) VALUES (?1, ?2, ?3)",
+                        params![&server.0[..], &msg.id.0[..], bytes],
+                    )?;
+                }
+            }
+            tx.commit()?;
+        }
+        if repair.is_some() {
+            self.persist(server)?;
+        }
+        Ok((scan.new, repair))
     }
 
     /// Writes what changed in a feed since the last save.
@@ -443,8 +558,8 @@ impl Store {
             .get_map(MESSAGES)
             .insert(&msg.id.to_string(), msg.to_bytes())?;
         feed.doc.commit();
-        feed.scan_new();
         let update = feed.doc.export(ExportMode::updates(&before))?;
+        self.scan(msg.server)?;
         self.persist(msg.server)?;
         Ok(update)
     }
@@ -453,12 +568,13 @@ impl Store {
     pub fn import(&mut self, server: ServerId, bytes: &[u8]) -> Result<Imported> {
         let feed = self.feed(server)?;
         let status = feed.doc.import(bytes)?;
-        let new_messages = feed.scan_new();
         let pending = status.pending.is_some();
+        let (new_messages, repair) = self.scan(server)?;
         self.persist(server)?;
         Ok(Imported {
             new_messages,
             pending,
+            repair,
         })
     }
 
@@ -606,6 +722,57 @@ mod tests {
         let update = a.export_since(s.id, &b.version(s.id).unwrap()).unwrap();
         assert!(b.import(s.id, &update).unwrap().new_messages.is_empty());
         assert!(b.messages(s.id, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tampered_messages_are_kept_and_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.db");
+        let mut a = Store::open_in_memory().unwrap();
+        let s = server(&mut a);
+        let ka = a.secret_key().unwrap();
+        let first = msg(&ka, &s, "first", 1);
+        let second = msg(&ka, &s, "second", 2);
+        let u1 = a.append(&first).unwrap();
+        let u2 = a.append(&second).unwrap();
+        {
+            let mut b = Store::open(&path).unwrap();
+            b.add_server(&s).unwrap();
+            b.import(s.id, &u1).unwrap();
+            b.import(s.id, &u2).unwrap();
+            // A malicious member wipes one message and blanks the other.
+            let mut evil = Store::open_in_memory().unwrap();
+            evil.add_server(&s).unwrap();
+            evil.import(s.id, &u1).unwrap();
+            evil.import(s.id, &u2).unwrap();
+            let before = b.version(s.id).unwrap();
+            let feed = evil.feed(s.id).unwrap();
+            let map = feed.doc.get_map(MESSAGES);
+            map.delete(&first.id.to_string()).unwrap();
+            map.insert(&second.id.to_string(), vec![0u8; 4]).unwrap();
+            feed.doc.commit();
+            let attack = evil.export_since(s.id, &before).unwrap();
+            let imported = b.import(s.id, &attack).unwrap();
+            assert!(imported.new_messages.is_empty());
+            let repair = imported.repair.expect("tampering is repaired");
+            assert_eq!(
+                b.messages(s.id, 10).unwrap(),
+                vec![first.clone(), second.clone()]
+            );
+            // The repair restores the messages for peers who took the attack.
+            evil.import(s.id, &repair).unwrap();
+            assert_eq!(evil.messages(s.id, 10).unwrap().len(), 2);
+        }
+        // And they are still there after a restart.
+        let mut b = Store::open(&path).unwrap();
+        assert_eq!(b.messages(s.id, 10).unwrap(), vec![first, second.clone()]);
+        // A newcomer syncing from b gets both too.
+        let mut c = Store::open_in_memory().unwrap();
+        c.add_server(&s).unwrap();
+        let all = b.export_since(s.id, &c.version(s.id).unwrap()).unwrap();
+        c.import(s.id, &all).unwrap();
+        assert_eq!(c.messages(s.id, 10).unwrap().len(), 2);
+        assert_eq!(c.messages(s.id, 10).unwrap()[1], second);
     }
 
     #[test]

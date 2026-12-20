@@ -70,6 +70,21 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 const MAX_CONTROL: usize = 64 * 1024;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
+/// Most video frames read from one peer at once. With [`MAX_FRAME`], this
+/// bounds the memory a peer can tie up by opening streams and trickling
+/// data into them.
+const MAX_FRAMES_RECEIVING: usize = 32;
+/// Most frames held per track waiting for a missing one. More than this
+/// means the gap won't fill: start over from the next keyframe.
+const MAX_HELD_FRAMES: usize = 120;
+/// Most control messages queued for one peer.
+const CONTROL_QUEUE: usize = 256;
+/// Most people shown in one server's call.
+const MAX_PRESENCE: usize = 64;
+/// Longest codec string accepted from a peer.
+const MAX_CODEC_CHARS: usize = 64;
+/// Largest video size accepted from a peer, per side.
+const MAX_VIDEO_SIDE: u32 = 8192;
 const DATAGRAM_AUDIO: u8 = 0;
 const FRAME_HEADER: usize = 15;
 
@@ -163,7 +178,29 @@ pub struct MediaState {
     pub screen: Option<TrackInfo>,
 }
 
+impl TrackInfo {
+    /// A WebCodecs codec string we hand to the decoder, and a sane size.
+    fn is_valid(&self) -> bool {
+        let codec_ok = !self.codec.is_empty()
+            && self.codec.len() <= MAX_CODEC_CHARS
+            && self
+                .codec
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        codec_ok && self.width <= MAX_VIDEO_SIDE && self.height <= MAX_VIDEO_SIDE
+    }
+}
+
 impl MediaState {
+    /// The state with any invalid track dropped, or `None` if a track was
+    /// invalid (a misbehaving peer).
+    fn checked(self) -> Option<Self> {
+        let ok = [&self.camera, &self.screen]
+            .iter()
+            .all(|t| t.as_ref().is_none_or(TrackInfo::is_valid));
+        ok.then_some(self)
+    }
+
     pub fn track(&self, track: Track) -> Option<&TrackInfo> {
         match track {
             Track::Camera => self.camera.as_ref(),
@@ -468,9 +505,14 @@ impl Node {
         if now_ms.abs_diff(p.at_ms) > PRESENCE_MAX_SKEW_MS {
             return;
         }
+        let p = Presence {
+            name: safe_name(&p.name),
+            ..p
+        };
         let changed = {
             let mut presence = self.inner.presence.lock().unwrap();
             let map = presence.entry(server).or_default();
+            let full = map.len() >= MAX_PRESENCE;
             match map.get_mut(&p.peer) {
                 Some(e) if e.at_ms >= p.at_ms => return,
                 Some(e) if p.in_call => {
@@ -484,6 +526,9 @@ impl Node {
                     map.remove(&p.peer);
                     true
                 }
+                // Keys cost nothing to make: don't let one peer fill the
+                // call with made-up people.
+                None if p.in_call && full => return,
                 None if p.in_call => {
                     let now = Instant::now();
                     map.insert(
@@ -628,7 +673,7 @@ impl Call {
     pub fn set_state(&self, state: MediaState) {
         let old = std::mem::replace(&mut *self.0.local.lock().unwrap(), state.clone());
         for link in self.0.links.lock().unwrap().values() {
-            let _ = link.shared.control.send(Control::State(state.clone()));
+            let _ = link.shared.control.try_send(Control::State(state.clone()));
         }
         for track in Track::ALL {
             if old.track(track) != state.track(track) {
@@ -650,7 +695,7 @@ impl Call {
     /// Starts or stops receiving a peer's track.
     pub fn set_watch(&self, peer: PublicKey, track: Track, on: bool) {
         if let Some(link) = self.0.links.lock().unwrap().get(&peer) {
-            let _ = link.shared.control.send(Control::Watch { track, on });
+            let _ = link.shared.control.try_send(Control::Watch { track, on });
             let mut rx = link.shared.rx[track.idx()].lock().unwrap();
             rx.wanted = on;
             rx.reset();
@@ -661,7 +706,7 @@ impl Call {
     pub fn request_keyframe(&self, peer: PublicKey, track: Track) {
         if let Some(link) = self.0.links.lock().unwrap().get(&peer) {
             link.shared.rx[track.idx()].lock().unwrap().reset();
-            let _ = link.shared.control.send(Control::Keyframe { track });
+            let _ = link.shared.control.try_send(Control::Keyframe { track });
         }
     }
 
@@ -844,7 +889,10 @@ impl CallState {
                 .close(CLOSE_DUPLICATE.into(), b"duplicate");
             rejoined = true;
         }
-        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        // Bounded, so a peer that stops reading can't make us queue without
+        // end: past this, control messages to it are dropped.
+        let name = safe_name(&name);
+        let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
         let shared = Arc::new(LinkShared {
             id: peer,
             conn: conn.clone(),
@@ -874,7 +922,7 @@ impl CallState {
         ];
         let _ = shared
             .control
-            .send(Control::State(self.local.lock().unwrap().clone()));
+            .try_send(Control::State(self.local.lock().unwrap().clone()));
         update_path(&shared);
         let relayed = shared.relayed.load(Ordering::Relaxed);
         let rtt_ms = shared.rtt_ms.load(Ordering::Relaxed);
@@ -923,7 +971,7 @@ struct LinkShared {
     id: PublicKey,
     conn: Connection,
     name: Mutex<String>,
-    control: mpsc::UnboundedSender<Control>,
+    control: mpsc::Sender<Control>,
     remote: Mutex<MediaState>,
     /// Which of our tracks this peer wants.
     watching: [AtomicBool; 2],
@@ -1185,6 +1233,13 @@ impl TrackRx {
             Some(_) => {}
         }
         self.held.insert(id, frame);
+        if self.held.len() > MAX_HELD_FRAMES {
+            // The gap isn't filling: drop what we hold and wait for a
+            // keyframe rather than buffer without end.
+            self.reset();
+            *want_key = true;
+            return out;
+        }
         self.drain(&mut out);
         if self.held.is_empty() {
             self.gap_since = None;
@@ -1279,7 +1334,7 @@ async fn call_tick(call: Weak<CallState>) {
             link.log_stats();
             let report = link.audio_loss.lock().unwrap().update();
             if let Some(percent) = report {
-                let _ = link.control.send(Control::AudioLoss { percent });
+                let _ = link.control.try_send(Control::AudioLoss { percent });
             }
             if was.0 != now.0 || was.1.abs_diff(now.1) > (was.1 / 5).max(5) {
                 call.emit(CallEvent::PeerLink {
@@ -1421,6 +1476,11 @@ impl ProtocolHandler for CallHandler {
     }
 }
 
+/// A peer's display name, made safe to show.
+fn safe_name(name: &str) -> String {
+    beacon_core::display_safe(name, beacon_core::MAX_NAME_CHARS)
+}
+
 async fn write_control(send: &mut SendStream, msg: &Control) -> Result<()> {
     let body = postcard::to_stdvec(msg)?;
     let mut buf = Vec::with_capacity(4 + body.len());
@@ -1446,7 +1506,7 @@ async fn read_control_body(recv: &mut RecvStream) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-async fn control_writer(mut send: SendStream, mut rx: mpsc::UnboundedReceiver<Control>) {
+async fn control_writer(mut send: SendStream, mut rx: mpsc::Receiver<Control>) {
     while let Some(msg) = rx.recv().await {
         if write_control(&mut send, &msg).await.is_err() {
             return;
@@ -1466,8 +1526,12 @@ async fn control_reader(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: 
         };
         let Some(call) = call.upgrade() else { return };
         match msg {
-            Control::Hello { name, .. } => *link.name.lock().unwrap() = name,
+            Control::Hello { name, .. } => *link.name.lock().unwrap() = safe_name(&name),
             Control::State(state) => {
+                let Some(state) = state.checked() else {
+                    debug!(peer = %link.id.fmt_short(), "ignoring invalid media state");
+                    continue;
+                };
                 let old = std::mem::replace(&mut *link.remote.lock().unwrap(), state.clone());
                 for track in Track::ALL {
                     // A new or re-encoded track: watch it (unless the app
@@ -1476,7 +1540,7 @@ async fn control_reader(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: 
                         let mut rx = link.rx[track.idx()].lock().unwrap();
                         rx.reset();
                         if rx.wanted {
-                            let _ = link.control.send(Control::Watch { track, on: true });
+                            let _ = link.control.try_send(Control::Watch { track, on: true });
                         }
                     }
                 }
@@ -1537,8 +1601,21 @@ async fn datagram_reader(call: Weak<CallState>, link: Arc<LinkShared>) {
 }
 
 async fn frame_acceptor(call: Weak<CallState>, link: Arc<LinkShared>) {
-    while let Ok(recv) = link.conn.accept_uni().await {
-        tokio::spawn(recv_frame(call.clone(), link.clone(), recv));
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_FRAMES_RECEIVING));
+    loop {
+        // Wait for a free slot before taking the next stream; meanwhile QUIC
+        // flow control holds the sender back.
+        let Ok(slot) = slots.clone().acquire_owned().await else {
+            return;
+        };
+        let Ok(recv) = link.conn.accept_uni().await else {
+            return;
+        };
+        let (call, link) = (call.clone(), link.clone());
+        tokio::spawn(async move {
+            recv_frame(call, link, recv).await;
+            drop(slot);
+        });
     }
 }
 
@@ -1608,7 +1685,7 @@ async fn recv_frame(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: Recv
         if due {
             rx.last_key_request = Some(Instant::now());
             link.stats.keyframes_asked.fetch_add(1, Ordering::Relaxed);
-            let _ = link.control.send(Control::Keyframe { track });
+            let _ = link.control.try_send(Control::Keyframe { track });
         }
     }
 }
@@ -1740,6 +1817,40 @@ mod tests {
             timestamp_us: 0,
             data: Bytes::new(),
         }
+    }
+
+    #[test]
+    fn held_frames_are_capped() {
+        let mut rx = TrackRx::default();
+        let mut want = false;
+        rx.accept(0, frame(true), REORDER_WAIT, &mut want);
+        // Frame 1 never comes, and a peer floods frames after the gap.
+        for id in 2..(2 + MAX_HELD_FRAMES as u32) {
+            rx.accept(id, frame(false), Duration::from_secs(60), &mut want);
+        }
+        assert!(!want);
+        rx.accept(9999, frame(false), Duration::from_secs(60), &mut want);
+        assert!(want, "past the cap it starts over from a keyframe");
+        assert!(rx.held.is_empty());
+    }
+
+    #[test]
+    fn odd_media_state_is_refused() {
+        let track = |codec: &str, width| TrackInfo {
+            codec: codec.into(),
+            width,
+            height: 720,
+        };
+        let state = |t: TrackInfo| MediaState {
+            camera: Some(t),
+            ..Default::default()
+        };
+        assert!(state(track("avc1.64002a", 1280)).checked().is_some());
+        assert!(state(track("vp09.00.10.08", 1280)).checked().is_some());
+        assert!(state(track("vp8\"><script>", 1280)).checked().is_none());
+        assert!(state(track(&"a".repeat(65), 1280)).checked().is_none());
+        assert!(state(track("vp8", 100_000)).checked().is_none());
+        assert!(MediaState::default().checked().is_some());
     }
 
     #[test]

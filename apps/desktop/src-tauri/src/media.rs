@@ -58,7 +58,7 @@ impl From<Attachment> for AttachmentDto {
         Self {
             hash: a.hash.to_string(),
             size: a.size,
-            name: a.name,
+            name: beacon_core::display_safe(&a.name, 256),
             mime: a.mime,
             width: a.width,
             height: a.height,
@@ -116,9 +116,9 @@ impl From<LinkPreview> for PreviewDto {
     fn from(p: LinkPreview) -> Self {
         Self {
             url: p.url,
-            site_name: p.site_name,
-            title: p.title,
-            description: p.description,
+            site_name: beacon_core::display_safe(&p.site_name, 300),
+            title: beacon_core::display_safe(&p.title, 300),
+            description: beacon_core::display_safe(&p.description, 300),
             image: p.image.map(Into::into),
             direct: p.direct,
             large_image: p.large_image,
@@ -266,11 +266,20 @@ pub async fn gif_library(node: State<'_, Node>) -> CmdResult<Vec<SharedGifDto>> 
 /// Opens a link from the chat in the default browser.
 #[tauri::command]
 pub fn open_link(app: tauri::AppHandle, url: String) -> CmdResult<()> {
-    let ok = url.starts_with("https://") || url.starts_with("http://");
-    if !ok {
-        return Err("only web links can be opened".into());
-    }
+    let url = web_link(&url).ok_or("only web links can be opened")?;
     app.opener().open_url(url, None::<&str>).map_err(err)
+}
+
+/// The link as the browser should get it, if it is a plain web link: http
+/// or https, with a host and no user name or password (which can disguise
+/// where a link really goes, e.g. `https://github.com@evil.example`).
+fn web_link(url: &str) -> Option<String> {
+    let url = tauri::Url::parse(url.trim()).ok()?;
+    let ok = matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(|h| !h.is_empty())
+        && url.username().is_empty()
+        && url.password().is_none();
+    ok.then(|| url.to_string())
 }
 
 pub(crate) fn attachments(list: Vec<AttachmentDto>) -> CmdResult<Vec<Attachment>> {
@@ -405,6 +414,19 @@ mod tests {
         assert_eq!(parse_range("bytes=-10", 100), Some((90, 100)));
         assert_eq!(parse_range("bytes=100-", 100), None);
         assert_eq!(parse_range("items=0-1", 100), None);
+    }
+
+    #[test]
+    fn only_plain_web_links_open() {
+        assert_eq!(
+            web_link("https://example.com/a?b=1").as_deref(),
+            Some("https://example.com/a?b=1")
+        );
+        assert!(web_link("file:///C:/Windows/System32/calc.exe").is_none());
+        assert!(web_link("javascript:alert(1)").is_none());
+        assert!(web_link("ms-msdt:/id PCWDiagnostic").is_none());
+        assert!(web_link("https://github.com@evil.example/").is_none());
+        assert!(web_link("http://").is_none());
     }
 
     #[test]
