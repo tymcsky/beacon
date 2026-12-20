@@ -65,6 +65,13 @@
           <svg class="icon"><use href="#i-phone-off"/></svg>
         </button>
       </div>
+      <div class="update-card" id="update-card" hidden>
+        <div class="update-text">
+          <span class="update-title">Update ready</span>
+          <span class="update-version" id="update-version"></span>
+        </div>
+        <button class="btn primary sm" id="update-restart">Restart</button>
+      </div>
       <div class="me-card">
         <div class="avatar-wrap">
           <span id="me-avatar" class="avatar"></span>
@@ -251,7 +258,8 @@
       <div class="row">
         <button type="submit" class="btn primary">Save</button>
         <button type="button" class="btn ghost" data-close>Close</button>
-        <span class="muted version">Beacon <span id="version"></span></span>
+        <span class="muted version">Beacon <span id="version"></span>
+          · <button type="button" class="link-btn" id="update-check">Check for updates</button></span>
       </div>
     </form>
   </dialog>

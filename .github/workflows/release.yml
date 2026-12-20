@@ -1,4 +1,5 @@
-# Builds the Windows installer and publishes it as a GitHub Release.
+# Builds Beacon for Windows, macOS and Linux and publishes a GitHub Release
+# that installed copies of Beacon update themselves from.
 #
 # To release: bump the version in Cargo.toml ([workspace.package]) and
 # apps/desktop/src-tauri/tauri.conf.json, optionally add release notes in
@@ -7,6 +8,15 @@
 #   - Actions tab > Release > Run workflow on main. It builds main and creates
 #     the tag v<version> for you; or
 #   - push the tag yourself: git tag v1.0.0 && git push origin v1.0.0
+#
+# How it runs: `prepare` makes a draft release, each `build` job uploads its
+# installers and their update signatures to it, and `publish` writes
+# latest.json (the file the in-app updater reads) and publishes the release.
+# Installed apps only see a release once it is published, so they never pick
+# up a half-uploaded one.
+#
+# Signing for updates needs the TAURI_SIGNING_PRIVATE_KEY secret and the
+# UPDATER_PUBKEY variable; see docs/updates.md.
 name: Release
 
 on:
@@ -22,58 +32,173 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  windows:
-    runs-on: windows-latest
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      release_id: ${{ steps.release.outputs.release_id }}
     steps:
       - uses: actions/checkout@v7
 
-      - name: Work out the release tag
-        id: tag
+      - name: Check the update signing setup
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATER_PUBKEY: ${{ vars.UPDATER_PUBKEY }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ] || [ -z "$UPDATER_PUBKEY" ]; then
+            echo "::error::Automatic updates need the TAURI_SIGNING_PRIVATE_KEY secret and the UPDATER_PUBKEY variable (Settings > Secrets and variables > Actions). See docs/updates.md."
+            exit 1
+          fi
+
+      - name: Create a draft release
+        id: release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $version = (Get-Content apps/desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           $tag = "v$version"
-          if ($env:GITHUB_REF_TYPE -eq "tag") {
-            if ($env:GITHUB_REF_NAME -ne $tag) {
-              Write-Error "Tag $env:GITHUB_REF_NAME does not match the app version $version in tauri.conf.json. Bump the version or push the tag $tag instead."
-              exit 1
-            }
-          } else {
-            gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
-            if ($LASTEXITCODE -eq 0) {
-              Write-Error "Release $tag already exists. Bump the version in Cargo.toml and tauri.conf.json before running this again."
-              exit 1
-            }
-            $global:LASTEXITCODE = 0
+          $repo = $env:GITHUB_REPOSITORY
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne $tag) {
+            Write-Error "Tag $env:GITHUB_REF_NAME does not match the app version $version in tauri.conf.json. Bump the version or push the tag $tag instead."
+            exit 1
           }
-          "tag=$tag" >> $env:GITHUB_OUTPUT
+          $existing = gh release view $tag --repo $repo --json isDraft 2>$null | ConvertFrom-Json
+          $global:LASTEXITCODE = 0
+          if ($existing) {
+            if (-not $existing.isDraft) {
+              Write-Error "Release $tag is already published. Bump the version in Cargo.toml and tauri.conf.json before running this again."
+              exit 1
+            }
+            # A draft left by an earlier run that failed: start it over.
+            gh release delete $tag --repo $repo --yes
+          }
+
           $notes = "docs/releases/$tag.md"
           if (Test-Path $notes) {
-            $body = Get-Content $notes -Raw
+            $body = (Get-Content $notes -Raw).TrimEnd()
           } else {
-            $body = "Beacon $tag for Windows (64-bit).`n`nDownload **Beacon_${version}_x64-setup.exe** below and run it. The app isn't code-signed yet, so if Windows says it ""protected your PC"", click **More info**, then **Run anyway**."
+            $body = "Beacon $tag."
           }
-          "body<<BEACON_NOTES_EOF" >> $env:GITHUB_OUTPUT
-          $body >> $env:GITHUB_OUTPUT
-          "BEACON_NOTES_EOF" >> $env:GITHUB_OUTPUT
-          Write-Host "Releasing $tag from $env:GITHUB_SHA"
+          # Notes the app's updater shows, without the install steps.
+          New-Item -ItemType Directory -Force -Path $env:RUNNER_TEMP/release | Out-Null
+          Set-Content -Path $env:RUNNER_TEMP/release/notes.md -Value $body -Encoding utf8NoBOM
+          $install = @"
+
+          ## Install
+
+          Already have Beacon? It updates itself: when **Update ready** shows in the sidebar, click **Restart**.
+
+          **Windows 10/11 (64-bit):** download ``Beacon_${version}_x64-setup.exe`` and run it. The app isn't code-signed yet, so if Windows says it "protected your PC", click **More info**, then **Run anyway**.
+
+          **macOS 11 or newer:** download ``Beacon_${version}_aarch64.dmg`` for Apple Silicon (M1 and newer) or ``Beacon_${version}_x64.dmg`` for Intel Macs, open it and drag Beacon into Applications. The app isn't notarized by Apple yet, so the first time you open it macOS will refuse. Open **System Settings > Privacy & Security**, scroll down to the message about Beacon and click **Open Anyway**, then confirm. You only need to do this once; updates after that install without it.
+
+          **Linux (x86_64):** download ``Beacon_${version}_amd64.AppImage``, make it executable (``chmod +x Beacon_*.AppImage``) and run it. The AppImage updates itself. The ``.deb`` and ``.rpm`` packages work too, but don't update themselves: install the new package for each release.
+          "@
+          Set-Content -Path $env:RUNNER_TEMP/release/body.md -Value ($body + "`n" + $install) -Encoding utf8NoBOM
+
+          gh release create $tag --repo $repo --draft --target $env:GITHUB_SHA --title "Beacon $tag" --notes-file $env:RUNNER_TEMP/release/body.md
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $id = gh release view $tag --repo $repo --json databaseId --jq .databaseId
+          if (-not $id) { Write-Error "Could not find the draft release $tag."; exit 1 }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "release_id=$id" >> $env:GITHUB_OUTPUT
+          Write-Host "Releasing $tag from $env:GITHUB_SHA (draft release $id)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release/notes.md
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: macOS (Apple Silicon)
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: macOS (Intel)
+            os: macos-latest
+            target: x86_64-apple-darwin
+          - name: Linux
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev \
+            libayatana-appindicator3-dev libsoup-3.0-dev libasound2-dev patchelf
+
+      # Turns on update bundles and builds the updater's public key into the
+      # app. Only on the build machine; the repo keeps an empty key so local
+      # builds don't need the private key.
+      - name: Set up update signing
+        shell: pwsh
+        env:
+          UPDATER_PUBKEY: ${{ vars.UPDATER_PUBKEY }}
+        run: |
+          $path = "apps/desktop/src-tauri/tauri.conf.json"
+          $conf = Get-Content $path -Raw | ConvertFrom-Json
+          $conf.bundle | Add-Member -NotePropertyName createUpdaterArtifacts -NotePropertyValue $true -Force
+          $conf.plugins.updater.pubkey = $env:UPDATER_PUBKEY.Trim()
+          $conf | ConvertTo-Json -Depth 32 | Set-Content $path -Encoding utf8NoBOM
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
+          key: ${{ matrix.target }}
 
-      - name: Build and publish
+      - name: Build and upload
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/desktop
-          tagName: ${{ steps.tag.outputs.tag }}
-          releaseName: Beacon ${{ steps.tag.outputs.tag }}
-          releaseBody: ${{ steps.tag.outputs.body }}
-          releaseDraft: false
-          prerelease: false
+          releaseId: ${{ needs.prepare.outputs.release_id }}
+          args: --target ${{ matrix.target }}
+          # The publish job writes latest.json once every platform is up.
+          uploadUpdaterJson: false
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes
+
+      - name: Write latest.json and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          sigs="$RUNNER_TEMP/sigs"
+          mkdir -p "$sigs"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.sig' --dir "$sigs"
+          python3 .github/scripts/latest_json.py "$VERSION" "$RUNNER_TEMP/notes/notes.md" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" "$sigs" "$RUNNER_TEMP/latest.json"
+          gh release upload "$TAG" "$RUNNER_TEMP/latest.json" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

@@ -9,10 +9,12 @@
 //! Direct messages use the same `messages` and `send_message` commands with
 //! a conversation's id in place of a server's; conversations are listed by
 //! [`list_dms`], and `dm:delivered` says when the other person got ours.
+//! Automatic updates are in [`updater`], with an `update:ready` event.
 
 mod call;
 mod logs;
 mod media;
+mod updater;
 
 use beacon_core::{ChatMessage, Server, ServerId};
 use beacon_net::{DEFAULT_HISTORY, Dm, Event, NetMode, Node};
@@ -485,6 +487,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol(media::SCHEME, media::protocol)
         .setup(move |app| {
             // The window is made here rather than from the config alone, to
@@ -536,10 +539,14 @@ pub fn run() {
             app.manage(call::CallApp::default());
             forward_events(app.handle().clone(), node.clone());
             app.manage(node);
+            updater::spawn(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             app_version,
+            updater::update_ready,
+            updater::check_for_update,
+            updater::install_update,
             whoami,
             set_name,
             set_avatar,
