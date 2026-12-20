@@ -39,7 +39,7 @@
 //! rate limited; once iroh finds a direct path the cap lifts.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, hash_map},
     sync::{
         Weak,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -72,6 +72,11 @@ const DIAL_FALLBACK_AFTER: Duration = Duration::from_secs(6);
 /// How often links are checked: paths, bitrates, missing connections.
 const TICK: Duration = Duration::from_secs(2);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
+/// When both sides dial at once, one connection is refused as a duplicate.
+/// That only makes sense this soon after our own link or dial started. Later,
+/// a PC that dials us again has lost its side (it crashed or restarted), and
+/// our link to it is dead even if QUIC hasn't noticed yet.
+const DUPLICATE_WINDOW: Duration = Duration::from_secs(5);
 
 const MAX_CONTROL: usize = 64 * 1024;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
@@ -103,6 +108,12 @@ const KEY_DEADLINE: Duration = Duration::from_millis(800);
 const BACKLOG_AGE: Duration = Duration::from_millis(100);
 /// Acknowledgement delay over the fastest seen that means a queue.
 const QUEUE_DELAY: Duration = Duration::from_millis(60);
+/// A queue counts only if every frame acknowledged over this long (and at
+/// least [`QUEUE_MIN_ACKS`] of them) was held up by it. Wi-Fi jitter, a
+/// resent packet or BBR probing delays the odd frame on a link with plenty of
+/// room, and backing off for each of those starves the picture.
+const QUEUE_WINDOW: Duration = Duration::from_millis(300);
+const QUEUE_MIN_ACKS: u32 = 3;
 /// Fewest keyframe requests passed on to the encoder.
 const KEYFRAME_MIN_GAP: Duration = Duration::from_millis(500);
 /// How long a gap in received frames is waited out before asking for a
@@ -445,7 +456,7 @@ impl Node {
             inner: Arc::downgrade(&self.inner),
             sink,
             links: Mutex::new(HashMap::new()),
-            dialing: Mutex::new(HashSet::new()),
+            dialing: Mutex::new(HashMap::new()),
             local: Mutex::new(MediaState::default()),
             tracks: Default::default(),
             keyframe_asked: Default::default(),
@@ -706,7 +717,8 @@ pub(crate) struct CallState {
     inner: Weak<Inner>,
     sink: Arc<dyn MediaSink>,
     links: Mutex<HashMap<PublicKey, PeerLink>>,
-    dialing: Mutex<HashSet<PublicKey>>,
+    /// Peers we are dialing, and since when.
+    dialing: Mutex<HashMap<PublicKey, Instant>>,
     local: Mutex<MediaState>,
     tracks: [Mutex<LocalTrack>; 2],
     keyframe_asked: [Mutex<Option<Instant>>; 2],
@@ -836,6 +848,14 @@ impl Call {
             .values()
             .map(|l| (l.shared.id, l.shared.meter.lock().unwrap().last.clone()))
             .collect()
+    }
+
+    /// Loses every link without telling the other side, like a crash.
+    #[cfg(test)]
+    pub(crate) fn forget_links(&self) {
+        for (_, link) in self.0.links.lock().unwrap().drain() {
+            std::mem::forget(link);
+        }
     }
 
     /// Our own state.
@@ -985,8 +1005,7 @@ impl CallState {
         let mut links = self.links.lock().unwrap();
         let mut rejoined = false;
         if let Some(existing) = links.get(&peer) {
-            let alive = existing.shared.conn.close_reason().is_none();
-            if alive && !canonical {
+            if !canonical && existing.shared.beats(&conn) {
                 conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
                 return;
             }
@@ -1003,6 +1022,7 @@ impl CallState {
         let shared = Arc::new(LinkShared {
             id: peer,
             conn: conn.clone(),
+            up_since: Instant::now(),
             name: Mutex::new(name.clone()),
             control: control_tx,
             remote: Mutex::new(MediaState::default()),
@@ -1079,6 +1099,7 @@ struct PeerLink {
 struct LinkShared {
     id: PublicKey,
     conn: Connection,
+    up_since: Instant,
     name: Mutex<String>,
     control: mpsc::Sender<Control>,
     remote: Mutex<MediaState>,
@@ -1201,6 +1222,15 @@ struct LinkStats {
 }
 
 impl LinkShared {
+    /// Whether this link stays when the peer opens `new` out of turn. It
+    /// does while it is fresh, or if `new` comes from another of their PCs;
+    /// otherwise the PC we had a link to is starting over.
+    fn beats(&self, new: &Connection) -> bool {
+        self.conn.close_reason().is_none()
+            && (self.up_since.elapsed() < DUPLICATE_WINDOW
+                || self.conn.remote_id() != new.remote_id())
+    }
+
     /// Measures the link since the last call and returns the result.
     fn measure(&self) -> LinkQuality {
         let s = self.conn.stats();
@@ -1258,6 +1288,7 @@ impl LinkShared {
         }
         let take = |a: &AtomicU32| a.swap(0, Ordering::Relaxed);
         let est = |t: Track| self.tx[t.idx()].lock().unwrap().est_bps as u32 / 1000;
+        let queue = |t: Track| self.tx[t.idx()].lock().unwrap().queue.as_millis() as u32;
         info!(
             peer = %self.id.fmt_short(),
             relayed = self.relayed.load(Ordering::Relaxed),
@@ -1274,6 +1305,9 @@ impl LinkShared {
             watching_screen = self.watching[1].load(Ordering::Relaxed),
             cam_kbps = est(Track::Camera),
             screen_kbps = est(Track::Screen),
+            cam_queue_ms = queue(Track::Camera),
+            screen_queue_ms = queue(Track::Screen),
+            packet_loss = self.meter.lock().unwrap().last.packet_loss,
             "call media (last 10 s)"
         );
     }
@@ -1289,6 +1323,13 @@ struct TrackTx {
     est_bps: f64,
     min_ack: Option<Duration>,
     min_ack_at: Instant,
+    /// The shortest queueing delay in the current [`QUEUE_WINDOW`], when the
+    /// window started, and how many acknowledgements it has.
+    window_queue: Duration,
+    window_at: Instant,
+    window_acks: u32,
+    /// The standing queue the last full window showed.
+    queue: Duration,
     last_decrease: Instant,
     last_increase: Instant,
     /// Bumped to cancel every frame in flight.
@@ -1305,6 +1346,10 @@ impl Default for TrackTx {
             est_bps: 0.0,
             min_ack: None,
             min_ack_at: now,
+            window_queue: Duration::MAX,
+            window_at: now,
+            window_acks: 0,
+            queue: Duration::ZERO,
             last_decrease: now,
             last_increase: now,
             cancel: watch::channel(0).0,
@@ -1313,9 +1358,9 @@ impl Default for TrackTx {
 }
 
 impl TrackTx {
-    /// A frame was acknowledged `took` after it was sent.
-    fn on_ack(&mut self, took: Duration, max: f64, keyframe: bool) {
-        let now = Instant::now();
+    /// A frame was acknowledged `took` after it was sent. `min` and `max`
+    /// bound the estimate.
+    fn on_ack(&mut self, now: Instant, took: Duration, min: f64, max: f64, keyframe: bool) {
         if keyframe {
             // A keyframe is several times bigger than the frames the
             // baseline comes from: its longer transfer isn't a queue.
@@ -1324,33 +1369,52 @@ impl TrackTx {
         // The fastest acknowledgement is the link with no queue. Let it
         // drift up slowly, in case the route changed.
         if self.min_ack.is_none_or(|m| took < m)
-            || self.min_ack_at.elapsed() > Duration::from_secs(20)
+            || now.duration_since(self.min_ack_at) > Duration::from_secs(20)
         {
             self.min_ack = Some(took);
             self.min_ack_at = now;
         }
         let base = self.min_ack.unwrap_or(took);
-        let queue = took.saturating_sub(base);
-        if queue > QUEUE_DELAY.max(base / 2) {
-            if now.duration_since(self.last_decrease) > Duration::from_millis(300) {
-                self.est_bps *= 0.85;
-                self.last_decrease = now;
-            }
-        } else if queue < QUEUE_DELAY / 2
+        self.window_queue = self.window_queue.min(took.saturating_sub(base));
+        self.window_acks += 1;
+        if self.window_acks < QUEUE_MIN_ACKS || now.duration_since(self.window_at) < QUEUE_WINDOW {
+            return;
+        }
+        // Even the fastest frame of the window waited this long: that's a
+        // standing queue, not one late packet.
+        self.queue = std::mem::replace(&mut self.window_queue, Duration::MAX);
+        self.window_at = now;
+        self.window_acks = 0;
+        let calm = now.duration_since(self.last_decrease);
+        if self.queue > QUEUE_DELAY.max(base / 2) {
+            self.decrease(now, 0.85, min);
+        } else if self.queue < QUEUE_DELAY / 2
             && now.duration_since(self.last_increase) > Duration::from_secs(1)
-            && now.duration_since(self.last_decrease) > Duration::from_secs(2)
+            && calm > Duration::from_secs(2)
         {
-            self.est_bps = (self.est_bps * 1.08).min(max);
+            // Probe faster once the link has been fine for a while, so one
+            // bad moment doesn't cost a minute of blurry video.
+            let step = if calm > Duration::from_secs(5) {
+                1.2
+            } else {
+                1.08
+            };
+            self.est_bps = (self.est_bps * step).min(max);
             self.last_increase = now;
         }
     }
 
+    /// Lowers the estimate, but not below what the encoder is asked for at
+    /// the least: from further down it would take minutes to climb back.
+    fn decrease(&mut self, now: Instant, factor: f64, min: f64) {
+        self.est_bps = (self.est_bps * factor).max(min.min(self.est_bps));
+        self.last_decrease = now;
+    }
+
     /// A frame missed its deadline.
-    fn on_loss(&mut self) {
-        let now = Instant::now();
+    fn on_loss(&mut self, now: Instant, min: f64) {
         if now.duration_since(self.last_decrease) > Duration::from_millis(200) {
-            self.est_bps *= 0.6;
-            self.last_decrease = now;
+            self.decrease(now, 0.6, min);
         }
         self.need_key = true;
         self.inflight.clear();
@@ -1567,9 +1631,10 @@ fn update_path(link: &LinkShared) {
 }
 
 fn spawn_dial(call: Arc<CallState>, peer: PublicKey) {
-    if !call.dialing.lock().unwrap().insert(peer) {
-        return;
-    }
+    match call.dialing.lock().unwrap().entry(peer) {
+        hash_map::Entry::Occupied(_) => return,
+        hash_map::Entry::Vacant(e) => e.insert(Instant::now()),
+    };
     let weak = Arc::downgrade(&call);
     let rt = call.rt.clone();
     drop(call);
@@ -1689,8 +1754,14 @@ impl ProtocolHandler for CallHandler {
                 .lock()
                 .unwrap()
                 .get(&peer)
-                .is_some_and(|l| l.shared.conn.close_reason().is_none());
-            if has_link || call.dialing.lock().unwrap().contains(&peer) {
+                .is_some_and(|l| l.shared.beats(&conn));
+            let dialing = call
+                .dialing
+                .lock()
+                .unwrap()
+                .get(&peer)
+                .is_some_and(|since| since.elapsed() < DUPLICATE_WINDOW);
+            if has_link || dialing {
                 conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
                 return Ok(());
             }
@@ -2029,17 +2100,19 @@ async fn send_frame(
             t.max_bps as f64
         }
     };
+    let min = track.min_bps() as f64;
     let mut tx = link.tx[track.idx()].lock().unwrap();
     match outcome {
         Outcome::Acked => {
             link.stats.frames_sent.fetch_add(1, Ordering::Relaxed);
             tx.inflight.remove(&id);
-            tx.on_ack(start.elapsed(), max, frame.keyframe);
+            let now = Instant::now();
+            tx.on_ack(now, now - start, min, max, frame.keyframe);
         }
         Outcome::Late => {
             link.stats.frames_late.fetch_add(1, Ordering::Relaxed);
             debug!(peer = %link.id.fmt_short(), ?track, id, "frame missed its deadline");
-            tx.on_loss();
+            tx.on_loss(Instant::now(), min);
             drop(tx);
             call.request_keyframe(track);
         }
@@ -2245,20 +2318,61 @@ mod tests {
         assert!(!bad.verify());
     }
 
+    /// Acknowledges a frame every 66 ms (15 fps) for `secs`, each taking what
+    /// `took` says for its number, and returns the time after.
+    fn run_acks(
+        tx: &mut TrackTx,
+        mut now: Instant,
+        secs: u64,
+        took: impl Fn(u32) -> u64,
+    ) -> Instant {
+        for i in 0..(secs * 15) as u32 {
+            now += Duration::from_millis(66);
+            tx.on_ack(now, Duration::from_millis(took(i)), 80e3, 1.5e6, false);
+        }
+        now
+    }
+
     #[test]
     fn estimate_backs_off_on_queue_and_loss() {
         let mut tx = TrackTx {
             est_bps: 1_000_000.0,
             ..Default::default()
         };
-        tx.last_decrease -= Duration::from_secs(5);
-        tx.on_ack(Duration::from_millis(20), 4e6, false);
-        tx.on_ack(Duration::from_millis(200), 4e6, false);
-        assert!(tx.est_bps < 1_000_000.0);
+        let now = run_acks(&mut tx, Instant::now(), 1, |_| 20);
         let before = tx.est_bps;
-        tx.last_decrease -= Duration::from_secs(5);
-        tx.on_loss();
+        let now = run_acks(&mut tx, now, 2, |_| 200);
+        assert!(tx.est_bps < before * 0.7, "{}", tx.est_bps);
+        let before = tx.est_bps;
+        tx.on_loss(now + Duration::from_secs(5), 80e3);
         assert!(tx.est_bps < before * 0.7);
         assert!(tx.need_key);
+    }
+
+    /// From a real call: a direct 36 ms link with no loss to speak of, where
+    /// the odd late frame took the camera from 900 to 0 kbps in 40 s.
+    #[test]
+    fn estimate_survives_jitter() {
+        let mut tx = TrackTx {
+            est_bps: 900_000.0,
+            ..Default::default()
+        };
+        run_acks(&mut tx, Instant::now(), 60, |i| {
+            if i % 4 == 3 { 150 } else { 36 }
+        });
+        assert_eq!(tx.est_bps, 1.5e6);
+    }
+
+    #[test]
+    fn estimate_has_a_floor_and_recovers() {
+        let mut tx = TrackTx {
+            est_bps: 900_000.0,
+            ..Default::default()
+        };
+        let now = run_acks(&mut tx, Instant::now(), 1, |_| 20);
+        let now = run_acks(&mut tx, now, 15, |_| 250);
+        assert_eq!(tx.est_bps, 80e3);
+        run_acks(&mut tx, now, 30, |_| 20);
+        assert_eq!(tx.est_bps, 1.5e6);
     }
 }

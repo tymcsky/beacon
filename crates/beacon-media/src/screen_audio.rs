@@ -187,7 +187,7 @@ fn capture(mut encoder: ScreenAudioEncoder, stop: Arc<AtomicBool>, ready: Ready)
 mod win {
     //! WASAPI process loopback, excluding our own process tree.
 
-    use std::{sync::mpsc, time::Duration};
+    use std::{mem::ManuallyDrop, sync::mpsc, time::Duration};
 
     use anyhow::{Context, Result, anyhow, bail};
     use windows::{
@@ -272,7 +272,11 @@ mod win {
                     },
                 },
             };
-            let mut prop = PROPVARIANT::default();
+            // Dropping a PROPVARIANT frees the blob it points to, as if it came
+            // from CoTaskMemAlloc. This one points at `params` on our stack, so
+            // that free corrupts the heap and kills the app: never drop it.
+            // Nothing leaks, as it owns nothing.
+            let mut prop = ManuallyDrop::new(PROPVARIANT::default());
             {
                 let inner = &mut prop.Anonymous.Anonymous;
                 inner.vt = VT_BLOB;
@@ -286,7 +290,7 @@ mod win {
             let op = ActivateAudioInterfaceAsync(
                 VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
                 &IAudioClient::IID,
-                Some(&prop),
+                Some(&*prop),
                 &handler,
             )
             .context("process loopback needs Windows 10 version 2004 or later")?;
@@ -390,6 +394,23 @@ mod win {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// Starting capture once corrupted the heap and took the whole app down.
+    /// It may fail here (no audio service on a build machine), but must
+    /// never crash.
+    #[cfg(windows)]
+    #[test]
+    fn capture_starts_and_stops_without_corrupting_memory() {
+        for _ in 0..3 {
+            match GameAudio::start(Box::new(|_, _| {})) {
+                Ok(capture) => {
+                    thread::sleep(std::time::Duration::from_millis(50));
+                    drop(capture);
+                }
+                Err(e) => eprintln!("no capture here: {e:#}"),
+            }
+        }
+    }
 
     #[test]
     fn encodes_frames_and_skips_numbers_over_gaps() {

@@ -767,6 +767,12 @@ pub fn run() {
         .with_ansi(false)
         .with_writer(log_file.clone())
         .init();
+    // A release build has no console: without this a panic leaves no trace.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("panic: {info}");
+        default_hook(info);
+    }));
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
