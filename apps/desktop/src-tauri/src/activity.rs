@@ -298,7 +298,6 @@ impl Activity {
     /// conversation, notifications for them are off, or you're in Do Not
     /// Disturb. Call it for each incoming direct message (not your own).
     /// Its unread count comes from [`Activity::on_message`].
-    #[allow(dead_code)]
     pub fn on_direct_message(&self, app: &AppHandle, m: &ChatMessage, conversation_id: &str) {
         let prefs = self.prefs();
         if !prefs.notify_dms || prefs.status == StatusMode::Dnd || window_in_front(app) {
