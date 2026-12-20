@@ -1504,8 +1504,21 @@ impl LinkShared {
             *last = Some(Instant::now());
         }
         let take = |a: &AtomicU32| a.swap(0, Ordering::Relaxed);
-        let est = |t: Track| self.tx[t.idx()].lock().unwrap().est_bps as u32 / 1000;
-        let queue = |t: Track| self.tx[t.idx()].lock().unwrap().queue.as_millis() as u32;
+        // Read before logging, one lock at a time: a guard taken in the
+        // macro's arguments lives to the end of the statement, and taking
+        // the same lock again there never returns.
+        let sent = |t: Track| {
+            let tx = self.tx[t.idx()].lock().unwrap();
+            (
+                tx.describe(),
+                tx.est_bps as u32 / 1000,
+                tx.queue.as_millis() as u32,
+            )
+        };
+        let (cam_sent, cam_kbps, cam_queue_ms) = sent(Track::Camera);
+        let (screen_sent, screen_kbps, screen_queue_ms) = sent(Track::Screen);
+        let audio_loss_in = self.audio_loss.lock().unwrap().percent.round() as u32;
+        let packet_loss = self.meter.lock().unwrap().last.packet_loss;
         info!(
             peer = %self.id.fmt_short(),
             relayed = self.relayed.load(Ordering::Relaxed),
@@ -1516,17 +1529,17 @@ impl LinkShared {
             frames_rx = take(&self.stats.frames_rx),
             frames_rx_lost = take(&self.stats.frames_rx_lost),
             keyframes_asked = take(&self.stats.keyframes_asked),
-            audio_loss_in = self.audio_loss.lock().unwrap().percent.round() as u32,
+            audio_loss_in,
             audio_loss_out = self.remote_loss.load(Ordering::Relaxed),
             watching_cam = self.watching[0].load(Ordering::Relaxed),
             watching_screen = self.watching[1].load(Ordering::Relaxed),
-            cam_sent = self.tx[0].lock().unwrap().describe(),
-            screen_sent = self.tx[1].lock().unwrap().describe(),
-            cam_kbps = est(Track::Camera),
-            screen_kbps = est(Track::Screen),
-            cam_queue_ms = queue(Track::Camera),
-            screen_queue_ms = queue(Track::Screen),
-            packet_loss = self.meter.lock().unwrap().last.packet_loss,
+            cam_sent,
+            screen_sent,
+            cam_kbps,
+            screen_kbps,
+            cam_queue_ms,
+            screen_queue_ms,
+            packet_loss,
             "call media (last 10 s)"
         );
     }
