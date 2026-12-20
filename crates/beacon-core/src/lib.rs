@@ -13,6 +13,15 @@ use serde::{Deserialize, Serialize};
 pub const MAX_BODY_CHARS: usize = 4000;
 /// Longest display name, in characters.
 pub const MAX_NAME_CHARS: usize = 64;
+/// Most attachments one message can carry.
+pub const MAX_ATTACHMENTS: usize = 10;
+/// Most link previews one message can carry.
+pub const MAX_PREVIEWS: usize = 3;
+/// Largest attachment, in bytes. Media travels peer to peer, so keep it to
+/// what a friend can fetch in reasonable time.
+pub const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
+/// Longest file name, MIME type, URL or preview text field, in characters.
+const MAX_FIELD_CHARS: usize = 2048;
 
 /// Errors from building or checking core types.
 #[derive(Debug, thiserror::Error)]
@@ -23,6 +32,10 @@ pub enum Error {
     BodyTooLong,
     #[error("display name is longer than {MAX_NAME_CHARS} characters")]
     NameTooLong,
+    #[error("too many attachments or previews")]
+    TooMuchMedia,
+    #[error("attachment or preview is invalid: {0}")]
+    BadMedia(&'static str),
     #[error("invalid signature")]
     BadSignature,
     #[error("invalid id: {0}")]
@@ -82,6 +95,97 @@ hex_id!(
     MessageId,
     16
 );
+hex_id!(
+    /// BLAKE3 hash of a blob of media (an iroh-blobs hash). Media bytes
+    /// never travel in messages: a message names them by hash and peers
+    /// fetch them from each other, verified against the hash.
+    BlobHash,
+    32
+);
+
+/// A small preview image of an attachment, made by the sender, so peers can
+/// show the feed without fetching full-size photos and videos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thumbnail {
+    pub hash: BlobHash,
+    pub size: u64,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A photo, GIF or video attached to a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub hash: BlobHash,
+    pub size: u64,
+    pub name: String,
+    pub mime: String,
+    /// Pixel size, so the feed can lay it out before it loads. 0 if unknown.
+    pub width: u32,
+    pub height: u32,
+    /// Length of a video, in milliseconds. 0 if unknown or not a video.
+    pub duration_ms: u64,
+    /// A smaller still to show until (or instead of) the full media.
+    pub thumbnail: Option<Thumbnail>,
+}
+
+impl Attachment {
+    fn check(&self) -> Result<(), Error> {
+        if self.size > MAX_ATTACHMENT_BYTES {
+            return Err(Error::BadMedia("attachment is too large"));
+        }
+        check_field(&self.name)?;
+        check_field(&self.mime)?;
+        if let Some(t) = &self.thumbnail {
+            check_field(&t.mime)?;
+            if t.size > MAX_ATTACHMENT_BYTES {
+                return Err(Error::BadMedia("thumbnail is too large"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A preview of a link in the message body, fetched once by the sender so
+/// that the other peers don't each have to visit the site.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkPreview {
+    pub url: String,
+    pub site_name: String,
+    pub title: String,
+    pub description: String,
+    /// The page's preview image, or the media itself when the link points
+    /// straight at an image, GIF or video.
+    pub image: Option<Attachment>,
+    /// True when the link is the media itself (e.g. a .gif URL), so the
+    /// feed shows just the media rather than a card.
+    pub direct: bool,
+    /// True when the site asks for a large image ("summary_large_image").
+    pub large_image: bool,
+}
+
+impl LinkPreview {
+    fn check(&self) -> Result<(), Error> {
+        for f in [&self.url, &self.site_name, &self.title, &self.description] {
+            check_field(f)?;
+        }
+        if !(self.url.starts_with("https://") || self.url.starts_with("http://")) {
+            return Err(Error::BadMedia("preview url must be http(s)"));
+        }
+        if let Some(a) = &self.image {
+            a.check()?;
+        }
+        Ok(())
+    }
+}
+
+fn check_field(s: &str) -> Result<(), Error> {
+    if s.chars().count() > MAX_FIELD_CHARS {
+        return Err(Error::BadMedia("text field is too long"));
+    }
+    Ok(())
+}
 
 /// A Beacon "server": a group of friends with one text feed and one call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +206,27 @@ pub struct ChatMessage {
     pub body: String,
     pub sent_at_ms: u64,
     signature: Signature,
+    /// Photos, GIFs and videos, by hash.
+    pub attachments: Vec<Attachment>,
+    /// Previews of links in the body.
+    pub previews: Vec<LinkPreview>,
+    /// Set on messages in the original format, which has no media and signs
+    /// fewer fields. Plain text messages still use it.
+    #[serde(skip)]
+    legacy: bool,
+}
+
+/// The original encoding of [`ChatMessage`], before media. Still decoded so
+/// history written by earlier versions keeps showing.
+#[derive(Deserialize)]
+struct LegacyMessage {
+    id: MessageId,
+    server: ServerId,
+    author: PublicKey,
+    author_name: String,
+    body: String,
+    sent_at_ms: u64,
+    signature: Signature,
 }
 
 impl ChatMessage {
@@ -113,8 +238,21 @@ impl ChatMessage {
         body: &str,
         sent_at_ms: u64,
     ) -> Result<Self, Error> {
+        Self::with_media(key, server, author_name, body, vec![], vec![], sent_at_ms)
+    }
+
+    /// Builds and signs a new message with attachments and link previews.
+    /// The body may be empty when there are attachments.
+    pub fn with_media(
+        key: &SecretKey,
+        server: ServerId,
+        author_name: &str,
+        body: &str,
+        attachments: Vec<Attachment>,
+        previews: Vec<LinkPreview>,
+        sent_at_ms: u64,
+    ) -> Result<Self, Error> {
         let body = body.trim();
-        check_body(body)?;
         if author_name.chars().count() > MAX_NAME_CHARS {
             return Err(Error::NameTooLong);
         }
@@ -126,14 +264,38 @@ impl ChatMessage {
             body: body.to_string(),
             sent_at_ms,
             signature: Signature::from_bytes(&[0; Signature::LENGTH]),
+            // Plain text keeps the original format, so peers on versions
+            // from before media can still read it.
+            legacy: attachments.is_empty() && previews.is_empty(),
+            attachments,
+            previews,
         };
+        msg.check_content()?;
         msg.signature = key.sign(&msg.signed_bytes());
         Ok(msg)
     }
 
-    /// Checks the signature and the limits on name and body.
+    fn check_content(&self) -> Result<(), Error> {
+        if self.attachments.is_empty() {
+            check_body(&self.body)?;
+        } else if self.body.chars().count() > MAX_BODY_CHARS {
+            return Err(Error::BodyTooLong);
+        }
+        if self.attachments.len() > MAX_ATTACHMENTS || self.previews.len() > MAX_PREVIEWS {
+            return Err(Error::TooMuchMedia);
+        }
+        for a in &self.attachments {
+            a.check()?;
+        }
+        for p in &self.previews {
+            p.check()?;
+        }
+        Ok(())
+    }
+
+    /// Checks the signature and the limits on name, body and media.
     pub fn verify(&self) -> Result<(), Error> {
-        check_body(&self.body)?;
+        self.check_content()?;
         if self.author_name.chars().count() > MAX_NAME_CHARS {
             return Err(Error::NameTooLong);
         }
@@ -144,12 +306,47 @@ impl ChatMessage {
 
     /// Encodes the message, signature included.
     pub fn to_bytes(&self) -> Vec<u8> {
+        if self.legacy {
+            // Re-encode in the original format, which its signature covers.
+            let fields = (
+                &self.id,
+                &self.server,
+                &self.author,
+                &self.author_name,
+                &self.body,
+                self.sent_at_ms,
+                &self.signature,
+            );
+            return postcard::to_stdvec(&fields).expect("postcard encoding to a Vec cannot fail");
+        }
         postcard::to_stdvec(self).expect("postcard encoding to a Vec cannot fail")
     }
 
     /// Decodes a message and checks its signature.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        let msg: Self = postcard::from_bytes(bytes)?;
+        // The current format extends the original one, so original messages
+        // run out of bytes here and fall back to the legacy decoder.
+        let msg = match postcard::take_from_bytes::<Self>(bytes) {
+            Ok((msg, [])) => msg,
+            _ => {
+                let (old, rest) = postcard::take_from_bytes::<LegacyMessage>(bytes)?;
+                if !rest.is_empty() {
+                    return Err(Error::Decode(postcard::Error::DeserializeBadEncoding));
+                }
+                Self {
+                    id: old.id,
+                    server: old.server,
+                    author: old.author,
+                    author_name: old.author_name,
+                    body: old.body,
+                    sent_at_ms: old.sent_at_ms,
+                    signature: old.signature,
+                    attachments: vec![],
+                    previews: vec![],
+                    legacy: true,
+                }
+            }
+        };
         msg.verify()?;
         Ok(msg)
     }
@@ -157,8 +354,12 @@ impl ChatMessage {
     /// The bytes the signature covers: every field but the signature, with a
     /// domain tag so the signature can't be replayed in another context.
     fn signed_bytes(&self) -> Vec<u8> {
-        let fields = (
-            "beacon-chat-message-v1",
+        let head = (
+            if self.legacy {
+                "beacon-chat-message-v1"
+            } else {
+                "beacon-chat-message-v2"
+            },
             &self.id,
             &self.server,
             self.author.as_bytes(),
@@ -166,7 +367,14 @@ impl ChatMessage {
             &self.body,
             self.sent_at_ms,
         );
-        postcard::to_stdvec(&fields).expect("postcard encoding to a Vec cannot fail")
+        let mut out = postcard::to_stdvec(&head).expect("postcard encoding to a Vec cannot fail");
+        if !self.legacy {
+            let media = (&self.attachments, &self.previews);
+            out.extend(
+                postcard::to_stdvec(&media).expect("postcard encoding to a Vec cannot fail"),
+            );
+        }
+        out
     }
 }
 
@@ -226,6 +434,114 @@ mod tests {
             ChatMessage::new(&key, s, "a", &long, 1),
             Err(Error::BodyTooLong)
         ));
+    }
+
+    fn photo() -> Attachment {
+        Attachment {
+            hash: BlobHash([7; 32]),
+            size: 2_000_000,
+            name: "clip.png".into(),
+            mime: "image/png".into(),
+            width: 1920,
+            height: 1080,
+            duration_ms: 0,
+            thumbnail: Some(Thumbnail {
+                hash: BlobHash([8; 32]),
+                size: 40_000,
+                mime: "image/jpeg".into(),
+                width: 720,
+                height: 405,
+            }),
+        }
+    }
+
+    #[test]
+    fn media_roundtrip_and_signature_covers_it() {
+        let key = SecretKey::generate();
+        let preview = LinkPreview {
+            url: "https://example.com/a".into(),
+            site_name: "Example".into(),
+            title: "A page".into(),
+            description: "".into(),
+            image: None,
+            direct: false,
+            large_image: false,
+        };
+        // An attachment alone needs no text.
+        let msg = ChatMessage::with_media(
+            &key,
+            ServerId::random(),
+            "tyler",
+            "",
+            vec![photo()],
+            vec![preview],
+            5,
+        )
+        .unwrap();
+        let decoded = ChatMessage::from_bytes(&msg.to_bytes()).unwrap();
+        assert_eq!(decoded, msg);
+        let mut tampered = msg.clone();
+        tampered.attachments[0].hash = BlobHash([9; 32]);
+        assert!(matches!(tampered.verify(), Err(Error::BadSignature)));
+        let mut tampered = msg;
+        tampered.previews[0].url = "https://evil.example".into();
+        assert!(matches!(tampered.verify(), Err(Error::BadSignature)));
+    }
+
+    #[test]
+    fn rejects_bad_media() {
+        let key = SecretKey::generate();
+        let s = ServerId::random();
+        let mut big = photo();
+        big.size = MAX_ATTACHMENT_BYTES + 1;
+        assert!(ChatMessage::with_media(&key, s, "a", "", vec![big], vec![], 1).is_err());
+        let many = vec![photo(); MAX_ATTACHMENTS + 1];
+        assert!(matches!(
+            ChatMessage::with_media(&key, s, "a", "", many, vec![], 1),
+            Err(Error::TooMuchMedia)
+        ));
+        let js = LinkPreview {
+            url: "javascript:alert(1)".into(),
+            site_name: "".into(),
+            title: "".into(),
+            description: "".into(),
+            image: None,
+            direct: false,
+            large_image: false,
+        };
+        assert!(ChatMessage::with_media(&key, s, "a", "hi", vec![], vec![js], 1).is_err());
+    }
+
+    #[test]
+    fn decodes_messages_from_before_media() {
+        // Encode a message the way the first version did, signature and all.
+        let key = SecretKey::generate();
+        let (id, server, author) = (MessageId::random(), ServerId::random(), key.public());
+        let signed = (
+            "beacon-chat-message-v1",
+            &id,
+            &server,
+            author.as_bytes(),
+            "old",
+            "from before",
+            9u64,
+        );
+        let sig = key.sign(&postcard::to_stdvec(&signed).unwrap());
+        let old =
+            postcard::to_stdvec(&(id, server, author, "old", "from before", 9u64, sig)).unwrap();
+        let msg = ChatMessage::from_bytes(&old).unwrap();
+        assert_eq!(msg.body, "from before");
+        assert!(msg.attachments.is_empty());
+        assert_eq!(msg.to_bytes(), old);
+        // New plain text messages use that same format, so older versions
+        // can still read them.
+        let new = ChatMessage::new(&key, server, "old", "from before", 9).unwrap();
+        let bytes = new.to_bytes();
+        let (decoded, rest) = postcard::take_from_bytes::<LegacyMessage>(&bytes).unwrap();
+        assert!(rest.is_empty());
+        let mut v1 = postcard::to_stdvec(&("beacon-chat-message-v1", &new.id, &server)).unwrap();
+        v1.extend(postcard::to_stdvec(&(author.as_bytes(), "old", "from before", 9u64)).unwrap());
+        assert!(author.verify(&v1, &decoded.signature).is_ok());
     }
 
     #[test]
