@@ -211,10 +211,14 @@ jobs:
           # The publish job writes latest.json once every platform is up.
           uploadUpdaterJson: false
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: timings-${{ matrix.target }}
-          path: target/cargo-timings/cargo-timing.html
+      - name: Timing summary
+        shell: python
+        run: |
+          import re, json
+          h = open("target/cargo-timings/cargo-timing.html", encoding="utf8").read()
+          d = json.loads(re.search(r"const UNIT_DATA = (\[.*?\]);", h, re.S).group(1))
+          for u in sorted(d, key=lambda u: -u["duration"])[:12]:
+              print("TIMING", u["name"], u.get("target", ""), "start", round(u["start"], 1), "dur", round(u["duration"], 1), "rmeta", u.get("rmeta_time"))
 
   publish:
     needs: [prepare, build]
