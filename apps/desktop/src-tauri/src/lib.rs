@@ -6,6 +6,7 @@
 //! Photos, GIFs, videos and link previews are in [`media`].
 
 mod call;
+mod logs;
 mod media;
 
 use beacon_core::{ChatMessage, Server, ServerId};
@@ -201,19 +202,30 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let log_file = logs::LogFile::default();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "warn,beacon=info".into()),
         )
+        .with_ansi(false)
+        .with_writer(log_file.clone())
         .init();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol(media::SCHEME, media::protocol)
-        .setup(|app| {
+        .setup(move |app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
+            match log_file.open(&dir) {
+                Ok(path) => tracing::info!(
+                    version = env!("CARGO_PKG_VERSION"),
+                    log = %path.display(),
+                    "Beacon starting"
+                ),
+                Err(e) => tracing::warn!("no log file: {e}"),
+            }
             // BEACON_DB lets you run two copies side by side for testing.
             let db = std::env::var_os("BEACON_DB")
                 .map(Into::into)
@@ -270,6 +282,7 @@ pub fn run() {
             call::video_frame,
             call::watch,
             call::request_keyframe,
+            call::ui_log,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Beacon")

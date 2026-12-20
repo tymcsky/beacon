@@ -39,6 +39,11 @@ const CallUI = (() => {
     btn.querySelector("use").setAttribute("href", "#i-" + name);
   }
 
+  // To the log file, since the webview's console can't be seen in the app.
+  function uiLog(level, message) {
+    window.__TAURI__.core.invoke("ui_log", { level, message: String(message) }).catch(() => {});
+  }
+
   const videoSupported = typeof VideoEncoder !== "undefined" && typeof VideoDecoder !== "undefined";
 
   // ---- sending video ----
@@ -188,6 +193,11 @@ const CallUI = (() => {
       throw e;
     }
     config.framerate = fps;
+    uiLog(
+      "info",
+      `${kind} encoder: ${config.codec} ${width}x${height}@${fps} ${config.hardwareAcceleration} ` +
+        `${config.scalabilityMode ?? "no layers"}, up to ${maxBitrate} bps`,
+    );
 
     const t = {
       kind,
@@ -211,6 +221,7 @@ const CallUI = (() => {
       output: (chunk, meta) => sendChunk(t, chunk, meta),
       error: (e) => {
         console.error(`${kind} encoder`, e);
+        uiLog("error", `${kind} encoder stopped: ${e?.message || e}`);
         showError(`Video encoder stopped: ${e.message || e}`);
         stopTrack(kind);
       },
@@ -352,16 +363,25 @@ const CallUI = (() => {
               canvas.height = frame.displayHeight;
             }
             canvas.getContext("2d").drawImage(frame, 0, 0);
+            if (!d.shown) {
+              d.shown = true;
+              uiLog("info", `first ${track} frame from ${peer.slice(0, 10)} (${codec} ${frame.displayWidth}x${frame.displayHeight})`);
+            }
             canvas.closest(".tile")?.classList.add("has-video");
           }
           frame.close();
         },
         error: (e) => {
-          console.warn(`decoder ${key}`, e);
+          d.errors = (d.errors ?? 0) + 1;
+          uiLog("warn", `video decoder ${track} (${codec}) failed: ${e?.message || e}`);
           resetDecoder(peer, track);
         },
       });
-      d.decoder.configure({ codec, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
+      try {
+        d.decoder.configure({ codec, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
+      } catch (e) {
+        uiLog("warn", `can't decode ${codec}: ${e?.message || e}`);
+      }
       decoders.set(key, d);
     }
     return d;
@@ -374,9 +394,18 @@ const CallUI = (() => {
     if (d.decoder.state !== "closed") d.decoder.close();
   }
 
+  const keyAsked = new Map(); // "peer:track" -> ms
+  function askKeyframe(peer, track) {
+    const k = `${peer}:${track}`;
+    const now = performance.now();
+    if (!st.server || now - (keyAsked.get(k) ?? -Infinity) < 1000) return;
+    keyAsked.set(k, now);
+    call("request_keyframe", { peerId: peer, track }).catch(() => {});
+  }
+
   function resetDecoder(peer, track) {
     closeDecoder(`${peer}:${track}`);
-    if (st.server) call("request_keyframe", { peerId: peer, track }).catch(() => {});
+    askKeyframe(peer, track);
   }
 
   function onVideo(buf) {
@@ -388,8 +417,13 @@ const CallUI = (() => {
     const key = (u8[33] & 1) === 1;
     const ts = Number(new DataView(u8.buffer, u8.byteOffset, u8.byteLength).getBigUint64(34, true));
     const d = decoderFor(peer, track);
-    if (!d) return;
-    if (d.needKey && !key) return;
+    if (!d || (d.needKey && !key)) {
+      // We can't use this frame (we don't know the codec yet, or our
+      // decoder was reset): without asking, the next keyframe might not
+      // come until something else goes wrong.
+      askKeyframe(peer, track);
+      return;
+    }
     if (d.decoder.decodeQueueSize > 6 && !key) {
       // We fell behind: catch up from a fresh keyframe instead of
       // showing old frames late.

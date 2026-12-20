@@ -53,6 +53,15 @@ cd apps/desktop/src-tauri
 cargo tauri dev                  # run the desktop app
 ```
 
+### Logs
+
+The desktop app writes its log to `beacon.log` in its data folder (on
+Windows `%APPDATA%\app.beacon.desktop\logs\beacon.log`). During a call it
+logs, every 10 s per friend, whether the link is relayed, the round trip,
+audio packets and video frames sent, received and lost, and keyframe
+requests, plus which video encoder was picked and when the first frame from
+each friend was shown. Set `RUST_LOG=beacon=debug` for more.
+
 ## Text chat
 
 Each server's text feed is an iroh-gossip topic whose id is the server id.
@@ -122,8 +131,11 @@ Built for low latency and low bandwidth:
   20 ms Opus frames at 32 kbps with in-band FEC, sent as **QUIC datagrams**:
   unreliable and unordered, so a lost packet never delays the next, and QUIC
   sends datagrams ahead of video. Each speaker gets an adaptive jitter buffer
-  that holds only as much audio as measured jitter needs (from 20 ms),
-  repairs single losses from FEC, and drops frames when it holds too much.
+  that holds only as much audio as the network needs: when a packet is late
+  (nothing newer has arrived) it plays concealment and waits for it, which
+  deepens the buffer by one frame; a real loss (newer packets are there) is
+  repaired from FEC. Excess is trimmed by skipping quiet frames, so the
+  catch-up can't be heard. The gate fades in and out instead of cutting.
   Playback mixes straight into the sound card callback. Voice never goes
   through the webview, so it keeps working smoothly while a game is in front.
 - **Video and screenshare** are captured and encoded in the webview with
