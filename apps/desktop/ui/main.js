@@ -11,7 +11,10 @@ const state = {
   servers: [], // [{ id, name, online }]
   current: null, // server id
   seen: new Set(), // message ids shown in the current feed
-  unread: new Set(), // server ids with messages not yet seen
+  unread: new Map(), // server or conversation id -> { count, mentions } not yet seen
+  status: new Map(), // person id -> { availability, game, game_since_ms } in the current server
+  me_status: null, // our own status: { mode, shown, game, game_since_ms, detected }
+  prefs: null, // status and notification settings (see activity.rs)
   members: new Map(), // author id -> { name, last } for the current server
   roster: null, // the current server's settings info, with join and leave records
   avatars: new Map(), // person id -> hash of their profile photo in the media store
@@ -129,7 +132,9 @@ function renderServers() {
   for (const s of state.servers) {
     const active = s.id === state.current;
     const open = state.expanded.has(s.id);
-    const unread = state.unread.has(s.id);
+    const counts = state.unread.get(s.id);
+    const unread = !!counts?.count;
+    const mentions = counts?.mentions ?? 0;
     const group = document.createElement("div");
     group.className = "server-group" + (open ? " open" : "");
 
@@ -144,7 +149,9 @@ function renderServers() {
     name.textContent = s.name;
     const chevron = svgIcon("chevron");
     chevron.classList.add("sm", "chevron");
-    b.append(newAvatar(s.id, s.name), name, chevron);
+    b.append(newAvatar(s.id, s.name), name);
+    if (mentions) b.append(mentionBadge(mentions));
+    b.append(chevron);
     b.addEventListener("click", () => {
       if (active || !open) toggleExpanded(s.id, !open);
       if (!active) selectServer(s.id);
@@ -176,7 +183,8 @@ function renderServers() {
         return c;
       };
       const chat = entry("chat", "hash", "Text chat");
-      if (unread) chat.classList.add("unread");
+      if (mentions) chat.append(mentionBadge(mentions));
+      else if (unread) chat.classList.add("unread");
       const voice = entry("call", "volume", "Voice & video");
       if (callServer === s.id) voice.classList.add("live");
       if (people.length) {
@@ -208,6 +216,15 @@ function renderServers() {
     }
     list.append(group);
   }
+}
+
+// A red pill with how many messages mention you.
+function mentionBadge(n) {
+  const b = document.createElement("span");
+  b.className = "mention-badge";
+  b.textContent = n > 99 ? "99+" : String(n);
+  b.title = `${n} mention${n === 1 ? "" : "s"}`;
+  return b;
 }
 
 function toggleExpanded(id, open) {
@@ -274,6 +291,9 @@ async function selectServer(id, view) {
     state.expanded.add(id);
     saveExpanded();
   }
+  // Tells the app what's on screen, so messages there don't count as
+  // unread or notify while you're looking.
+  invoke("set_viewing", { id, view: state.view }).catch(() => {});
   if (id && state.view === "chat") {
     state.unread.delete(id);
     // A new server's feed marks itself read once it has placed the divider.
@@ -285,7 +305,7 @@ async function selectServer(id, view) {
   renderView();
   if (typeof CallUI !== "undefined") CallUI.onServer(id);
   if (typeof MediaUI !== "undefined") MediaUI.onServer(id);
-  if (changed || !view) await loadMessages();
+  if (changed || !view) await Promise.all([loadMessages(), loadStatuses()]);
   if (id && state.view === "chat") $("message-input").focus();
 }
 
@@ -317,7 +337,7 @@ function appendMessage(m) {
   }
 
   const li = document.createElement("li");
-  li.className = "message" + (m.mine ? " mine" : "");
+  li.className = "message" + (m.mine ? " mine" : "") + (m.mentions_me ? " mention" : "");
   li.dataset.time = m.sent_at_ms;
   li.dataset.author = m.author_id;
   noteMember(m);
@@ -367,7 +387,9 @@ function appendMessage(m) {
 // When this device last showed each server's feed, for the "New" divider.
 const readKey = (id) => `beacon.read.${id}`;
 function markRead(id) {
-  if (id) localStorage.setItem(readKey(id), String(Date.now()));
+  if (!id) return;
+  localStorage.setItem(readKey(id), String(Date.now()));
+  if (state.unread.has(id)) invoke("mark_read", { id }).catch(() => {});
 }
 
 async function loadMessages() {
@@ -400,8 +422,54 @@ async function loadMessages() {
 }
 
 // ---- members ----
-// Per-peer presence isn't reported yet, so the list is everyone who has
-// posted, most recent first, and only you get a presence dot.
+// Everyone in the server: online friends first (with what they're playing),
+// then the rest, most recent poster first.
+
+// Who's online in the current server, from their signed status updates.
+async function loadStatuses() {
+  const id = state.current;
+  state.status.clear();
+  if (!id) return;
+  try {
+    const all = await invoke("statuses", { serverId: id });
+    if (state.current !== id) return;
+    state.status = new Map(all.map((s) => [s.id, s]));
+  } catch {
+    // The server may have just been left or deleted.
+  }
+  renderMembers();
+}
+
+// Our own status, shaped like a friend's.
+function myStatus() {
+  const me = state.me_status;
+  if (!me) return { availability: "online" };
+  return { availability: me.shown === "offline" ? "invisible" : me.shown, game: me.game, game_since_ms: me.game_since_ms };
+}
+
+const AVAILABILITY = { online: "Online", idle: "Idle", dnd: "Do not disturb", invisible: "Invisible", offline: "Offline" };
+// Online first, then busy, then idle, then offline.
+const RANK = { online: 0, dnd: 1, idle: 2, invisible: 3 };
+
+function forHow(sinceMs) {
+  const mins = Math.floor((Date.now() - sinceMs) / 60000);
+  if (!sinceMs || mins < 1) return "";
+  return mins < 60 ? ` · ${mins} min` : ` · ${Math.floor(mins / 60)} h ${mins % 60} min`;
+}
+
+// The line under a name: the game they're in, else how available they are.
+function statusLine(st) {
+  if (!st) return "";
+  if (st.game) return `Playing ${st.game}${forHow(st.game_since_ms)}`;
+  return st.availability === "online" ? "" : AVAILABILITY[st.availability] ?? "";
+}
+
+function presenceDot(st) {
+  const dot = document.createElement("span");
+  dot.className = "presence " + (st ? st.availability : "offline");
+  dot.title = st ? AVAILABILITY[st.availability] ?? "" : "Offline";
+  return dot;
+}
 
 function noteMember(m) {
   const prev = state.members.get(m.author_id);
@@ -460,20 +528,19 @@ function renderMembers() {
     if (!m.joined) all.delete(m.id);
     else if (!all.has(m.id)) all.set(m.id, { name: m.name, last: 0, joinedAt: m.at_ms });
   }
-  const people = [...all.entries()].sort((a, b) => b[1].last - a[1].last);
-  $("members-online").textContent = `Members — ${people.length}`;
+  const statusOf = (id) => (id === state.me?.id ? myStatus() : state.status.get(id));
+  const rank = (id) => RANK[statusOf(id)?.availability] ?? 9;
+  const people = [...all.entries()].sort((a, b) => rank(a[0]) - rank(b[0]) || b[1].last - a[1].last);
+  const online = people.filter(([id]) => id !== state.me?.id && state.status.has(id)).length;
+  $("members-online").textContent = `Members — ${people.length}` + (online ? ` · ${online} online` : "");
   for (const [id, p] of people) {
     const me = id === state.me?.id;
+    const st = statusOf(id);
     const li = document.createElement("li");
-    li.className = "member" + (me ? " me" : "");
+    li.className = "member" + (me ? " me" : "") + (st && st.availability !== "invisible" ? "" : " offline");
     const wrap = document.createElement("span");
     wrap.className = "avatar-wrap";
-    wrap.append(newAvatar(id, p.name, "sm"));
-    if (me) {
-      const dot = document.createElement("span");
-      dot.className = "presence online";
-      wrap.append(dot);
-    }
+    wrap.append(newAvatar(id, p.name, "sm"), presenceDot(st));
     const text = document.createElement("div");
     text.className = "member-text";
     const name = document.createElement("div");
@@ -483,7 +550,11 @@ function renderMembers() {
     if (twins.has(id)) name.append(" ", idTag(id));
     const sub = document.createElement("div");
     sub.className = "member-sub";
-    sub.textContent = me
+    const line = statusLine(st);
+    if (st?.game) sub.classList.add("playing");
+    sub.textContent = line
+      ? (me ? `You · ${line}` : line)
+      : me
       ? "You"
       : p.last
         ? `Last posted ${fmtTime(p.last)}`
@@ -760,6 +831,13 @@ $("confirm-delete").addEventListener("click", safe(async () => {
 
 function renderMe() {
   $("me-name").textContent = state.me?.name ?? "";
+  const st = myStatus();
+  $("me-dot").className = "presence " + st.availability;
+  $("me-status").textContent = st.game ? `Playing ${st.game}` : AVAILABILITY[st.availability] ?? "Online";
+  $("me-status").title = st.game ? AVAILABILITY[st.availability] : "";
+  for (const b of $("status-menu").querySelectorAll("[data-status]")) {
+    b.setAttribute("aria-checked", String(b.dataset.status === (state.prefs?.status ?? "online")));
+  }
   avatar($("me-avatar"), state.me?.id ?? "", state.me?.name ?? "");
   if (state.me && state.members.has(state.me.id)) {
     state.members.get(state.me.id).name = state.me.name;
@@ -818,6 +896,80 @@ $("photo-remove").addEventListener("click", safe(async () => {
   renderPhotoField();
 }));
 
+// ---- status and notifications ----
+
+async function savePrefs(change) {
+  const before = state.prefs;
+  state.prefs = { ...state.prefs, ...change };
+  renderMe();
+  renderActivityPrefs();
+  try {
+    await call("set_prefs", { prefs: state.prefs });
+  } catch {
+    state.prefs = before;
+    renderMe();
+    renderActivityPrefs();
+  }
+}
+
+// The checkboxes in Settings, which apply as soon as they're changed.
+const PREF_BOXES = {
+  "pref-share-game": "share_game",
+  "pref-mentions": "notify_mentions",
+  "pref-messages": "notify_messages",
+  "pref-calls": "notify_calls",
+  "pref-dms": "notify_dms",
+};
+
+function renderActivityPrefs() {
+  if (!state.prefs) return;
+  for (const [id, key] of Object.entries(PREF_BOXES)) $(id).checked = !!state.prefs[key];
+  const detected = state.me_status?.detected;
+  $("game-detected").textContent = detected
+    ? `Playing now: ${detected}`
+    : "Shows the game you're playing next to your name. Nothing is shared until a game is running.";
+  $("pref-dnd-note").hidden = state.prefs.status !== "dnd";
+}
+
+for (const [id, key] of Object.entries(PREF_BOXES)) {
+  $(id).addEventListener("change", (e) => savePrefs({ [key]: e.target.checked }));
+}
+
+function closeStatusMenu() {
+  $("status-menu").hidden = true;
+  $("me-status-btn").setAttribute("aria-expanded", "false");
+}
+
+$("me-status-btn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const open = $("status-menu").hidden;
+  $("status-menu").hidden = !open;
+  $("me-status-btn").setAttribute("aria-expanded", String(open));
+  if (open) $("status-menu").querySelector('[aria-checked="true"]')?.focus();
+});
+
+$("status-menu").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-status]");
+  if (!b) return;
+  closeStatusMenu();
+  savePrefs({ status: b.dataset.status });
+});
+
+document.addEventListener("click", (e) => {
+  if (!e.target.closest("#status-menu")) closeStatusMenu();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("status-menu").hidden) {
+    closeStatusMenu();
+    $("me-status-btn").focus();
+  }
+});
+
+// "Playing X · 12 min" moves on by itself.
+setInterval(() => {
+  if (state.me_status?.game || [...state.status.values()].some((s) => s.game)) renderMembers();
+}, 60000);
+
 // ---- events from the node ----
 
 listen("profile:photo", ({ payload }) => {
@@ -831,14 +983,29 @@ listen("chat:message", ({ payload: m }) => {
     if (document.hasFocus()) markRead(m.server_id);
   } else if (m.server_id === state.current) {
     appendMessage(m);
-    if (!m.mine && !state.unread.has(m.server_id)) {
-      state.unread.add(m.server_id);
-      renderServers();
-    }
-  } else if (!m.mine && !state.unread.has(m.server_id)) {
-    state.unread.add(m.server_id);
-    renderServers();
   }
+  // Unread counts come from the app, in unread:changed.
+});
+
+listen("unread:changed", ({ payload: u }) => {
+  if (u.count || u.mentions) state.unread.set(u.id, { count: u.count, mentions: u.mentions });
+  else state.unread.delete(u.id);
+  renderServers();
+});
+
+listen("presence:changed", ({ payload: p }) => {
+  if (p.server_id !== state.current) return;
+  if (p.status) state.status.set(p.id, p.status);
+  else state.status.delete(p.id);
+  clearTimeout(renderMembers.timer);
+  renderMembers.timer = setTimeout(renderMembers, 50);
+});
+
+listen("presence:me", ({ payload }) => {
+  state.me_status = payload;
+  renderMe();
+  renderMembers();
+  renderActivityPrefs();
 });
 
 listen("chat:peers", ({ payload }) => {
@@ -925,6 +1092,11 @@ window.addEventListener("DOMContentLoaded", async () => {
     $("toggle-members").setAttribute("aria-pressed", "false");
   }
   state.me = await call("whoami");
+  const activity = await call("activity");
+  state.prefs = activity.prefs;
+  state.me_status = activity.me;
+  for (const u of activity.unread) state.unread.set(u.id, { count: u.count, mentions: u.mentions });
+  renderActivityPrefs();
   for (const a of await call("avatars")) state.avatars.set(a.id, a.hash);
   if (state.me.avatar) state.avatars.set(state.me.id, state.me.avatar);
   renderMe();
