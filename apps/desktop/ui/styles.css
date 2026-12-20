@@ -120,10 +120,10 @@ button:disabled { cursor: default; }
 .app.view-call { grid-template-areas: "side top top" "side stage stage"; }
 .app.view-call .feed, .app.view-call .members, .app.view-call #toggle-members { display: none; }
 
+/* Narrower windows (two side by side, say) keep the members list, just slimmer.
+   The toggle in the top bar still hides it. */
 @media (max-width: 1080px) {
-  .app, .app.no-members { grid-template-columns: var(--sidebar-w) minmax(0, 1fr) 0; }
-  .app .members { display: none; }
-  #toggle-members { display: none; }
+  :root { --members-w: 200px; }
 }
 @media (max-width: 900px) {
   :root { --sidebar-w: 200px; }
@@ -1045,3 +1045,13 @@ input[type="range"]#ptt-delay { width: 100%; accent-color: var(--accent); paddin
 .warn { color: var(--amber); margin: 4px 0 0; }
 #link-copy { flex-shrink: 0; white-space: nowrap; }
 .link-note { align-self: center; min-width: 0; }
+
+/* Clicking a member opens what you can do with them. */
+.member-list .member:not(.me) { cursor: pointer; }
+.member.menu-open { background: var(--bg-2); }
+.member-menu { position: fixed; top: 0; left: 0; z-index: 20; min-width: 200px; }
+.member-menu-head {
+  padding: 6px 10px 8px; font-weight: 600; font-size: 13px; color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.member-menu button.on { color: var(--accent); }

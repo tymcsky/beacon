@@ -214,6 +214,12 @@
       <ul id="member-list" class="member-list"></ul>
       <p class="members-note">Everyone in this server, online first.</p>
     </aside>
+    <!-- What you can do with a member, opened by clicking them. -->
+    <div id="member-menu" class="menu member-menu" role="menu" hidden>
+      <div class="member-menu-head" id="member-menu-name"></div>
+      <button role="menuitem" data-action="friend"><svg class="icon"><use href="#i-user-plus"/></svg> <span>Add as a friend</span></button>
+      <button role="menuitem" data-action="message"><svg class="icon"><use href="#i-chat"/></svg> <span>Send a message</span></button>
+    </div>
     <!-- Search and pinned messages, shown in place of the members list. -->
     <aside class="side-panel" id="side-panel" aria-label="Search and pins" hidden>
       <div class="side-head">

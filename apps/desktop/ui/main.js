@@ -276,6 +276,9 @@ function renderDms(list) {
   list.append(...quietEls);
 }
 
+// Who the member menu is open for, if anyone.
+const memberMenu = { id: null, name: "" };
+
 const isFriend = (id) => state.friends.some((f) => f.id === id);
 
 async function loadFriends() {
@@ -478,6 +481,7 @@ async function loadServers() {
 // Shows a server, and optionally switches between its text chat and call.
 async function selectServer(id, view) {
   closeMenu();
+  closeMemberMenu();
   const changed = id !== state.current;
   state.current = id;
   if (view) {
@@ -777,10 +781,80 @@ function renderMembers() {
       actions.className = "member-actions";
       actions.append(friendButton(id, p.name), messageButton(id, p.name));
       li.append(actions);
+      li.tabIndex = 0;
+      li.dataset.id = id;
+      li.setAttribute("aria-haspopup", "menu");
+      li.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openMemberMenu(li, id, p.name);
+      });
+      li.addEventListener("keydown", (e) => {
+        if (e.target !== li || (e.key !== "Enter" && e.key !== " ")) return;
+        e.preventDefault();
+        openMemberMenu(li, id, p.name);
+      });
+      if (memberMenu.id === id) li.classList.add("menu-open");
     }
     list.append(li);
   }
 }
+
+// ---- member menu ----
+// Clicking someone in the members list offers to add them as a friend or
+// message them, next to where they are in the list.
+
+function closeMemberMenu() {
+  if (!memberMenu.id) return;
+  memberMenu.id = null;
+  $("member-menu").hidden = true;
+  for (const li of document.querySelectorAll(".member.menu-open")) li.classList.remove("menu-open");
+}
+
+function openMemberMenu(li, id, name) {
+  if (memberMenu.id === id) return closeMemberMenu();
+  closeMemberMenu();
+  closeMenu();
+  memberMenu.id = id;
+  memberMenu.name = name;
+  li.classList.add("menu-open");
+  const menu = $("member-menu");
+  $("member-menu-name").textContent = name;
+  const friend = isFriend(id);
+  const fb = menu.querySelector('[data-action="friend"]');
+  fb.classList.toggle("on", friend);
+  fb.querySelector("span").textContent = friend ? "Remove from friends" : "Add as a friend";
+  menu.querySelector('[data-action="message"] span').textContent = `Message ${name}`;
+  menu.hidden = false;
+  // To the left of the members list, level with the person, kept on screen.
+  const r = li.getBoundingClientRect();
+  const m = menu.getBoundingClientRect();
+  const left = Math.max(8, r.left - m.width - 8);
+  const top = Math.min(Math.max(8, r.top), window.innerHeight - m.height - 8);
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  fb.focus();
+}
+
+$("member-menu").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const b = e.target.closest("button");
+  const id = memberMenu.id;
+  if (!b || !id) return;
+  closeMemberMenu();
+  if (b.dataset.action === "friend") toggleFriend(id);
+  else if (b.dataset.action === "message") openDm(id);
+});
+document.addEventListener("click", (e) => {
+  if (!e.target.closest("#member-menu")) closeMemberMenu();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || !memberMenu.id) return;
+  const id = memberMenu.id;
+  closeMemberMenu();
+  document.querySelector(`.member-list .member[data-id="${CSS.escape(id)}"]`)?.focus();
+});
+$("member-list").addEventListener("scroll", closeMemberMenu);
+window.addEventListener("resize", closeMemberMenu);
 
 // Adds or removes someone as a friend.
 function friendButton(id, name) {
