@@ -51,6 +51,7 @@ use iroh::endpoint::{RecvStream, SendStream, VarInt};
 use tokio::sync::{mpsc, watch};
 
 use super::*;
+use tracing::info;
 
 /// ALPN of call connections.
 pub const CALL_ALPN: &[u8] = b"beacon/call/0";
@@ -765,7 +766,8 @@ impl CallState {
             tx.inflight.insert(id, Instant::now());
             (id, tx.cancel.subscribe())
         };
-        let deadline = frame_deadline(frame, link.tx[ti].lock().unwrap().est_bps);
+        let rtt = Duration::from_millis(link.rtt_ms.load(Ordering::Relaxed) as u64);
+        let deadline = frame_deadline(frame, link.tx[ti].lock().unwrap().est_bps, rtt);
         let task = send_frame(
             Arc::downgrade(self),
             link.clone(),
@@ -814,6 +816,7 @@ impl CallState {
             rx: Default::default(),
             relayed: AtomicBool::new(true),
             rtt_ms: AtomicU32::new(0),
+            stats: LinkStats::default(),
         });
         let me = Arc::downgrade(self);
         let tasks = vec![
@@ -841,7 +844,7 @@ impl CallState {
             },
         );
         drop(links);
-        debug!(peer = %peer.fmt_short(), canonical, "call link up");
+        info!(peer = %peer.fmt_short(), canonical, "call link up");
         if !rejoined {
             self.emit(CallEvent::PeerJoined { peer, name });
         }
@@ -861,7 +864,7 @@ impl CallState {
             }
         };
         if removed.is_some() {
-            debug!(peer = %peer.fmt_short(), "call link down");
+            info!(peer = %peer.fmt_short(), "call link down");
             self.emit(CallEvent::PeerLeft { peer });
             self.update_bitrates();
         }
@@ -885,6 +888,50 @@ struct LinkShared {
     rx: [Mutex<TrackRx>; 2],
     relayed: AtomicBool,
     rtt_ms: AtomicU32,
+    stats: LinkStats,
+}
+
+/// Counters for the log, reset each time they are written.
+#[derive(Default)]
+struct LinkStats {
+    audio_rx: AtomicU32,
+    frames_sent: AtomicU32,
+    frames_late: AtomicU32,
+    frames_rx: AtomicU32,
+    frames_rx_lost: AtomicU32,
+    keyframes_asked: AtomicU32,
+    last: Mutex<Option<Instant>>,
+}
+
+impl LinkShared {
+    /// Every 10 s, one line on how media to and from this peer is doing.
+    fn log_stats(&self) {
+        {
+            let mut last = self.stats.last.lock().unwrap();
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let take = |a: &AtomicU32| a.swap(0, Ordering::Relaxed);
+        let est = |t: Track| self.tx[t.idx()].lock().unwrap().est_bps as u32 / 1000;
+        info!(
+            peer = %self.id.fmt_short(),
+            relayed = self.relayed.load(Ordering::Relaxed),
+            rtt_ms = self.rtt_ms.load(Ordering::Relaxed),
+            audio_rx = take(&self.stats.audio_rx),
+            frames_sent = take(&self.stats.frames_sent),
+            frames_late = take(&self.stats.frames_late),
+            frames_rx = take(&self.stats.frames_rx),
+            frames_rx_lost = take(&self.stats.frames_rx_lost),
+            keyframes_asked = take(&self.stats.keyframes_asked),
+            watching_cam = self.watching[0].load(Ordering::Relaxed),
+            watching_screen = self.watching[1].load(Ordering::Relaxed),
+            cam_kbps = est(Track::Camera),
+            screen_kbps = est(Track::Screen),
+            "call media (last 10 s)"
+        );
+    }
 }
 
 /// Sending one of our tracks to one peer.
@@ -922,8 +969,13 @@ impl Default for TrackTx {
 
 impl TrackTx {
     /// A frame was acknowledged `took` after it was sent.
-    fn on_ack(&mut self, took: Duration, max: f64) {
+    fn on_ack(&mut self, took: Duration, max: f64, keyframe: bool) {
         let now = Instant::now();
+        if keyframe {
+            // A keyframe is several times bigger than the frames the
+            // baseline comes from: its longer transfer isn't a queue.
+            return;
+        }
         // The fastest acknowledgement is the link with no queue. Let it
         // drift up slowly, in case the route changed.
         if self.min_ack.is_none_or(|m| took < m)
@@ -964,6 +1016,9 @@ impl TrackTx {
 /// Receiving one track from one peer, in order.
 struct TrackRx {
     wanted: bool,
+    /// Frames whose stream has started arriving, by id, and whether each
+    /// is a keyframe.
+    receiving: BTreeMap<u32, bool>,
     next: Option<u32>,
     held: BTreeMap<u32, VideoFrame>,
     gap_since: Option<Instant>,
@@ -974,6 +1029,7 @@ impl Default for TrackRx {
     fn default() -> Self {
         Self {
             wanted: true,
+            receiving: BTreeMap::new(),
             next: None,
             held: BTreeMap::new(),
             gap_since: None,
@@ -984,6 +1040,7 @@ impl Default for TrackRx {
 
 impl TrackRx {
     fn reset(&mut self) {
+        // `receiving` stays: those streams are still arriving.
         self.next = None;
         self.held.clear();
         self.gap_since = None;
@@ -991,14 +1048,24 @@ impl TrackRx {
 
     /// Takes a received frame and returns those now ready to decode, in
     /// order. Sets `want_key` if we need a keyframe to go on.
-    fn accept(&mut self, id: u32, frame: VideoFrame, want_key: &mut bool) -> Vec<VideoFrame> {
+    fn accept(
+        &mut self,
+        id: u32,
+        frame: VideoFrame,
+        reorder_wait: Duration,
+        want_key: &mut bool,
+    ) -> Vec<VideoFrame> {
         let mut out = vec![];
         if !self.wanted {
             return out;
         }
         match self.next {
             None if !frame.keyframe => {
-                *want_key = true;
+                // Unless a keyframe is on its way already: asking again
+                // would only make the sender start another big one.
+                if !self.receiving.values().any(|&key| key) {
+                    *want_key = true;
+                }
                 return out;
             }
             None => self.next = Some(id),
@@ -1019,8 +1086,16 @@ impl TrackRx {
             self.gap_since = (!self.held.is_empty()).then(Instant::now);
             return out;
         }
+        // A frame still arriving (a big keyframe, or one waiting for a
+        // resent packet) isn't missing: the sender resets it if it misses
+        // its deadline, and then we hear about it.
+        let next = self.next.unwrap_or(id);
+        let first_held = self.held.keys().next().copied().unwrap_or(next);
+        if next < first_held && self.receiving.range(next..first_held).next().is_some() {
+            return out;
+        }
         let since = *self.gap_since.get_or_insert_with(Instant::now);
-        if since.elapsed() > REORDER_WAIT {
+        if since.elapsed() > reorder_wait {
             // The missing frame isn't coming: wait for a keyframe.
             self.reset();
             *want_key = true;
@@ -1038,8 +1113,15 @@ impl TrackRx {
         }
     }
 
-    /// A frame was lost in transit.
-    fn lost(&mut self, want_key: &mut bool) {
+    /// Frame `id` was lost in transit (the sender gave up on it).
+    fn lost(&mut self, id: u32, want_key: &mut bool) {
+        // One we had already skipped past doesn't matter.
+        if let Some(next) = self.next
+            && id < next
+            && next - id < u32::MAX / 2
+        {
+            return;
+        }
         self.reset();
         *want_key = true;
     }
@@ -1074,6 +1156,15 @@ async fn call_tick(call: Weak<CallState>) {
                 link.relayed.load(Ordering::Relaxed),
                 link.rtt_ms.load(Ordering::Relaxed),
             );
+            if was.0 != now.0 {
+                info!(
+                    peer = %link.id.fmt_short(),
+                    relayed = now.0,
+                    rtt_ms = now.1,
+                    "call path changed"
+                );
+            }
+            link.log_stats();
             if was.0 != now.0 || was.1.abs_diff(now.1) > (was.1 / 5).max(5) {
                 call.emit(CallEvent::PeerLink {
                     peer: link.id,
@@ -1130,8 +1221,8 @@ fn spawn_dial(call: Arc<CallState>, peer: PublicKey) {
                 let canonical = call.me < peer;
                 call.add_link(peer, name, conn, send, recv, canonical);
             }
-            Ok(Err(err)) => debug!(peer = %peer.fmt_short(), "call dial failed: {err:#}"),
-            Err(_) => debug!(peer = %peer.fmt_short(), "call dial timed out"),
+            Ok(Err(err)) => warn!(peer = %peer.fmt_short(), "call dial failed: {err:#}"),
+            Err(_) => warn!(peer = %peer.fmt_short(), "call dial timed out"),
         }
     });
 }
@@ -1309,6 +1400,7 @@ async fn datagram_reader(call: Weak<CallState>, link: Arc<LinkShared>) {
     while let Ok(d) = link.conn.read_datagram().await {
         if d.len() > 5 && d[0] == DATAGRAM_AUDIO {
             let seq = u32::from_le_bytes([d[1], d[2], d[3], d[4]]);
+            link.stats.audio_rx.fetch_add(1, Ordering::Relaxed);
             sink.audio(link.id, seq, &d[5..]);
         }
     }
@@ -1332,31 +1424,49 @@ async fn recv_frame(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: Recv
     let layer = header[2];
     let id = u32::from_le_bytes(header[3..7].try_into().unwrap());
     let timestamp_us = u64::from_le_bytes(header[7..15].try_into().unwrap());
+    let keyframe = flags & 1 != 0;
+    link.rx[track.idx()]
+        .lock()
+        .unwrap()
+        .receiving
+        .insert(id, keyframe);
     let data = recv.read_to_end(MAX_FRAME).await;
-    let Some(call) = call.upgrade() else { return };
+    let rtt = Duration::from_millis(link.rtt_ms.load(Ordering::Relaxed).min(1000) as u64);
     let mut want_key = false;
     let ready = {
         let mut rx = link.rx[track.idx()].lock().unwrap();
+        rx.receiving.remove(&id);
+        // Forget streams that never finished (they were reset, or the
+        // connection is going away) once they are far behind.
+        while rx.receiving.len() > 256 {
+            rx.receiving.pop_first();
+        }
         match data {
-            Ok(data) => rx.accept(
-                id,
-                VideoFrame {
-                    track,
-                    keyframe: flags & 1 != 0,
-                    layer,
-                    timestamp_us,
-                    data: Bytes::from(data),
-                },
-                &mut want_key,
-            ),
+            Ok(data) => {
+                link.stats.frames_rx.fetch_add(1, Ordering::Relaxed);
+                rx.accept(
+                    id,
+                    VideoFrame {
+                        track,
+                        keyframe,
+                        layer,
+                        timestamp_us,
+                        data: Bytes::from(data),
+                    },
+                    REORDER_WAIT + rtt,
+                    &mut want_key,
+                )
+            }
             Err(_) => {
+                link.stats.frames_rx_lost.fetch_add(1, Ordering::Relaxed);
                 // The sender gave up on this frame (deadline): the next one
                 // it sends will be a keyframe, so just wait for it.
-                rx.lost(&mut false);
+                rx.lost(id, &mut false);
                 vec![]
             }
         }
     };
+    let Some(call) = call.upgrade() else { return };
     for frame in ready {
         call.sink.video(link.id, frame);
     }
@@ -1367,6 +1477,7 @@ async fn recv_frame(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: Recv
             .is_none_or(|t| t.elapsed() > Duration::from_millis(300));
         if due {
             rx.last_key_request = Some(Instant::now());
+            link.stats.keyframes_asked.fetch_add(1, Ordering::Relaxed);
             let _ = link.control.send(Control::Keyframe { track });
         }
     }
@@ -1376,16 +1487,23 @@ async fn recv_frame(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: Recv
 /// times larger than other frames; on a slow link give it the time it needs
 /// to get through (twice its transfer time at the estimated rate), or it
 /// would miss its deadline over and over and the picture never start.
-fn frame_deadline(frame: &VideoFrame, est_bps: f64) -> Duration {
+///
+/// Either way a frame needs at least one round trip to be acknowledged, and
+/// a second one if a packet of it is lost and resent; over a relay or a long
+/// route that alone can pass a fixed deadline, which would reset every frame
+/// and keep asking for keyframes. So the deadline grows with the round trip.
+fn frame_deadline(frame: &VideoFrame, est_bps: f64, rtt: Duration) -> Duration {
+    let rtt = rtt.min(Duration::from_secs(1));
     if !frame.keyframe {
-        return DELTA_DEADLINE;
+        return DELTA_DEADLINE.max(rtt * 2 + Duration::from_millis(100));
     }
     let transfer = if est_bps > 0.0 {
         Duration::from_secs_f64(frame.data.len() as f64 * 8.0 / est_bps)
     } else {
         Duration::ZERO
     };
-    (transfer * 2 + Duration::from_millis(200)).clamp(KEY_DEADLINE, Duration::from_secs(3))
+    (transfer * 2 + rtt * 2 + Duration::from_millis(200))
+        .clamp(KEY_DEADLINE, Duration::from_secs(4))
 }
 
 async fn send_frame(
@@ -1455,10 +1573,12 @@ async fn send_frame(
     let mut tx = link.tx[track.idx()].lock().unwrap();
     match outcome {
         Outcome::Acked => {
+            link.stats.frames_sent.fetch_add(1, Ordering::Relaxed);
             tx.inflight.remove(&id);
-            tx.on_ack(start.elapsed(), max);
+            tx.on_ack(start.elapsed(), max, frame.keyframe);
         }
         Outcome::Late => {
+            link.stats.frames_late.fetch_add(1, Ordering::Relaxed);
             debug!(peer = %link.id.fmt_short(), ?track, id, "frame missed its deadline");
             tx.on_loss();
             drop(tx);
@@ -1496,15 +1616,24 @@ mod tests {
     fn reorder_waits_for_keyframe_then_orders() {
         let mut rx = TrackRx::default();
         let mut want = false;
-        assert!(rx.accept(5, frame(false), &mut want).is_empty());
+        assert!(
+            rx.accept(5, frame(false), REORDER_WAIT, &mut want)
+                .is_empty()
+        );
         assert!(want, "a delta first needs a keyframe");
         want = false;
-        assert_eq!(rx.accept(6, frame(true), &mut want).len(), 1);
+        assert_eq!(rx.accept(6, frame(true), REORDER_WAIT, &mut want).len(), 1);
         // 8 before 7: held, then both.
-        assert!(rx.accept(8, frame(false), &mut want).is_empty());
-        assert_eq!(rx.accept(7, frame(false), &mut want).len(), 2);
+        assert!(
+            rx.accept(8, frame(false), REORDER_WAIT, &mut want)
+                .is_empty()
+        );
+        assert_eq!(rx.accept(7, frame(false), REORDER_WAIT, &mut want).len(), 2);
         // Late duplicate is dropped.
-        assert!(rx.accept(7, frame(false), &mut want).is_empty());
+        assert!(
+            rx.accept(7, frame(false), REORDER_WAIT, &mut want)
+                .is_empty()
+        );
         assert!(!want);
     }
 
@@ -1512,13 +1641,67 @@ mod tests {
     fn reorder_skips_ahead_to_keyframe() {
         let mut rx = TrackRx::default();
         let mut want = false;
-        rx.accept(0, frame(true), &mut want);
+        rx.accept(0, frame(true), REORDER_WAIT, &mut want);
         // 1 and 2 lost, 3 is a keyframe: play it at once.
-        assert!(rx.accept(4, frame(false), &mut want).is_empty());
-        let out = rx.accept(3, frame(true), &mut want);
+        assert!(
+            rx.accept(4, frame(false), REORDER_WAIT, &mut want)
+                .is_empty()
+        );
+        let out = rx.accept(3, frame(true), REORDER_WAIT, &mut want);
         assert_eq!(out.len(), 2);
         assert!(out[0].keyframe);
         assert!(!want);
+    }
+
+    /// A big keyframe still arriving while the small frames after it are
+    /// already here: wait for it, don't ask for yet another keyframe. (On a
+    /// real link this looped forever and the picture never started.)
+    #[test]
+    fn slow_keyframe_is_waited_for() {
+        let mut rx = TrackRx::default();
+        let mut want = false;
+        rx.receiving.insert(0, true);
+        let wait = Duration::ZERO;
+        assert!(rx.accept(1, frame(false), wait, &mut want).is_empty());
+        assert!(rx.accept(2, frame(false), wait, &mut want).is_empty());
+        assert!(!want, "asked for a keyframe while one was arriving");
+        rx.receiving.remove(&0);
+        // Now playing from 0: 1 and 2 were dropped before it started, so
+        // the next delta after a gap waits, and the gap is real.
+        assert_eq!(rx.accept(0, frame(true), wait, &mut want).len(), 1);
+        rx.receiving.insert(1, false);
+        assert!(rx.accept(2, frame(false), wait, &mut want).is_empty());
+        assert!(!want, "frame 1 is still arriving");
+        rx.receiving.remove(&1);
+        assert_eq!(rx.accept(1, frame(false), wait, &mut want).len(), 2);
+    }
+
+    #[test]
+    fn stale_loss_is_ignored() {
+        let mut rx = TrackRx::default();
+        let mut want = false;
+        rx.accept(5, frame(true), REORDER_WAIT, &mut want);
+        rx.lost(3, &mut want);
+        assert!(!want);
+        assert_eq!(rx.accept(6, frame(false), REORDER_WAIT, &mut want).len(), 1);
+        rx.lost(7, &mut want);
+        assert!(want);
+    }
+
+    #[test]
+    fn deadlines_grow_with_round_trip() {
+        let mut f = frame(false);
+        assert_eq!(
+            frame_deadline(&f, 1e6, Duration::from_millis(20)),
+            DELTA_DEADLINE
+        );
+        assert!(frame_deadline(&f, 1e6, Duration::from_millis(250)) >= Duration::from_millis(600));
+        f.keyframe = true;
+        f.data = Bytes::from(vec![0u8; 60_000]);
+        // 60 KB at 250 kbps is ~2 s of transfer.
+        assert!(
+            frame_deadline(&f, 250_000.0, Duration::from_millis(150)) >= Duration::from_secs(4)
+        );
     }
 
     #[test]
@@ -1538,8 +1721,8 @@ mod tests {
             ..Default::default()
         };
         tx.last_decrease -= Duration::from_secs(5);
-        tx.on_ack(Duration::from_millis(20), 4e6);
-        tx.on_ack(Duration::from_millis(200), 4e6);
+        tx.on_ack(Duration::from_millis(20), 4e6, false);
+        tx.on_ack(Duration::from_millis(200), 4e6, false);
         assert!(tx.est_bps < 1_000_000.0);
         let before = tx.est_bps;
         tx.last_decrease -= Duration::from_secs(5);

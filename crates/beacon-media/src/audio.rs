@@ -48,6 +48,8 @@ const VAD_THRESHOLD: f32 = 0.5;
 const QUIET_RMS: f32 = 120.0;
 /// Keep sending this long after speech stops, so word endings aren't cut.
 const HANGOVER: Duration = Duration::from_millis(400);
+/// Samples over which the gate opens (5 ms).
+const FADE_IN: usize = 240;
 /// How long a remote speaker stays "speaking" after their last loud frame.
 const SPEAKING_HOLD: Duration = Duration::from_millis(300);
 
@@ -315,6 +317,8 @@ struct Capture {
     packet: [u8; MAX_PACKET],
     seq: u32,
     last_voice: Option<Instant>,
+    /// Whether the gate was open for the previous frame.
+    was_open: bool,
     on_packet: PacketSink,
     mono: Vec<f32>,
 }
@@ -393,10 +397,25 @@ impl Capture {
                 .is_some_and(|t| now.duration_since(t) < HANGOVER);
         self.shared.speaking.store(open, Ordering::Relaxed);
         if !open {
-            // Silence lets Opus DTX stop sending after a few frames, and
-            // ends the word smoothly instead of cutting it.
-            self.frame.fill(0);
+            if self.was_open {
+                // Fade the gate shut over this frame: a hard cut to zero
+                // mid-waveform is a click.
+                let n = self.frame.len() as f32;
+                for (i, s) in self.frame.iter_mut().enumerate() {
+                    *s = (*s as f32 * (1.0 - i as f32 / n)) as i16;
+                }
+            } else {
+                // Silence lets Opus DTX stop sending after a few frames.
+                self.frame.fill(0);
+            }
+        } else if !self.was_open {
+            // And fade it open over 5 ms.
+            let n = FADE_IN.min(self.frame.len());
+            for (i, s) in self.frame[..n].iter_mut().enumerate() {
+                *s = (*s as f32 * i as f32 / n as f32) as i16;
+            }
         }
+        self.was_open = open;
         match self.encoder.encode(&self.frame, &mut self.packet) {
             Ok(Some(n)) => (self.on_packet)(seq, &self.packet[..n]),
             Ok(None) => {}
@@ -440,6 +459,7 @@ fn open_input(device: &Device, shared: Arc<Shared>, on_packet: PacketSink) -> Re
         // looks like late packets to the listeners' jitter buffers.
         seq: random_seq(),
         last_voice: None,
+        was_open: false,
         on_packet,
         mono: Vec::new(),
     }));
