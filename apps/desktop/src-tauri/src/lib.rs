@@ -3,8 +3,10 @@
 //! The UI talks to a [`beacon_net::Node`] through the commands below, and
 //! hears about new messages and peers through the `chat:message` and
 //! `chat:peers` events. Calls are in [`call`], with `call:*` events.
+//! Photos, GIFs, videos and link previews are in [`media`].
 
 mod call;
+mod media;
 
 use beacon_core::{ChatMessage, Server, ServerId};
 use beacon_net::{DEFAULT_HISTORY, Event, NetMode, Node};
@@ -53,6 +55,8 @@ struct MessageDto {
     body: String,
     sent_at_ms: u64,
     mine: bool,
+    attachments: Vec<media::AttachmentDto>,
+    previews: Vec<media::PreviewDto>,
 }
 
 impl MessageDto {
@@ -65,6 +69,8 @@ impl MessageDto {
             author_name: m.author_name,
             body: m.body,
             sent_at_ms: m.sent_at_ms,
+            attachments: m.attachments.into_iter().map(Into::into).collect(),
+            previews: m.previews.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -143,9 +149,17 @@ async fn send_message(
     node: State<'_, Node>,
     server_id: String,
     body: String,
+    attachments: Option<Vec<media::AttachmentDto>>,
+    previews: Option<Vec<String>>,
 ) -> CmdResult<MessageDto> {
+    let attachments = media::attachments(attachments.unwrap_or_default())?;
     let msg = node
-        .send(self::server_id(&server_id)?, &body)
+        .send_with_media(
+            self::server_id(&server_id)?,
+            &body,
+            attachments,
+            &previews.unwrap_or_default(),
+        )
         .await
         .map_err(err)?;
     Ok(MessageDto::new(&node, msg))
@@ -169,6 +183,7 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
             let sent = match event {
                 Event::Message(m) => app.emit("chat:message", MessageDto::new(&node, m)),
                 Event::Call(e) => call::emit_event(&app, &app.state::<call::CallApp>(), e),
+                Event::MediaProgress(p) => app.emit("media:progress", media::ProgressDto::from(p)),
                 Event::Peers { server, online } => app.emit(
                     "chat:peers",
                     PeersDto {
@@ -194,6 +209,8 @@ pub fn run() {
         .init();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .register_asynchronous_uri_scheme_protocol(media::SCHEME, media::protocol)
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -232,6 +249,11 @@ pub fn run() {
             leave_server,
             messages,
             send_message,
+            media::add_media,
+            media::fetch_media,
+            media::has_media,
+            media::link_preview,
+            media::open_link,
             call::call_media,
             call::join_call,
             call::leave_call,

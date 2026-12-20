@@ -9,18 +9,20 @@
 //! while it was offline, from whoever is online now.
 //!
 //! Each server also has one voice/video call; see the [`call`] module.
+//! Photos, GIFs and videos travel peer to peer as blobs, never through
+//! gossip; see the [`media`] module.
 
 use std::{
     collections::HashMap,
     fmt,
-    path::Path,
+    path::{Path, PathBuf},
     str::FromStr,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use beacon_core::{ChatMessage, PublicKey, Server, ServerId};
+use beacon_core::{Attachment, ChatMessage, PublicKey, Server, ServerId};
 use beacon_store::Store;
 use bytes::Bytes;
 use iroh::{
@@ -36,9 +38,12 @@ use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
 pub mod call;
+pub mod media;
+mod preview;
 pub use call::{
     CALL_ALPN, Call, CallEvent, CallPeer, MediaSink, MediaState, Track, TrackInfo, VideoFrame,
 };
+pub use media::{MEDIA_ALPN, MediaProgress};
 
 /// ALPN of the history sync protocol.
 pub const SYNC_ALPN: &[u8] = b"beacon/chat-sync/0";
@@ -65,6 +70,8 @@ pub enum Event {
     Peers { server: ServerId, online: usize },
     /// Something about calls changed.
     Call(CallEvent),
+    /// A media download made progress.
+    MediaProgress(MediaProgress),
 }
 
 /// How the node reaches other peers.
@@ -147,6 +154,9 @@ struct Inner {
     store: Mutex<Store>,
     topics: Mutex<HashMap<ServerId, Topic>>,
     online: Mutex<HashMap<ServerId, usize>>,
+    /// Each server's current gossip neighbors: who to ask for media first.
+    neighbors: Mutex<HashMap<ServerId, Vec<EndpointId>>>,
+    media: media::Media,
     mode: NetMode,
     events: broadcast::Sender<Event>,
     call: Mutex<Option<Arc<call::CallState>>>,
@@ -172,12 +182,30 @@ struct Topic {
 
 impl Node {
     /// Opens the store at `db_path`, starts networking and rejoins every
-    /// server the store knows.
+    /// server the store knows. Media is kept in a folder beside the
+    /// database, named after it (`beacon.db` keeps media in `beacon-media`).
     pub async fn spawn(db_path: impl AsRef<Path>, mode: NetMode) -> Result<Self> {
-        Self::spawn_with_store(Store::open(db_path)?, mode).await
+        let db_path = db_path.as_ref();
+        let stem = db_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "beacon".into());
+        let media_dir = db_path.with_file_name(format!("{stem}-media"));
+        Self::spawn_with(Store::open(db_path)?, mode, Some(media_dir)).await
     }
 
+    /// Starts a node on an open store, keeping media in memory only.
     pub async fn spawn_with_store(store: Store, mode: NetMode) -> Result<Self> {
+        Self::spawn_with(store, mode, None).await
+    }
+
+    /// Starts a node on an open store, keeping media in `media_dir`, or in
+    /// memory when it is `None`.
+    pub async fn spawn_with(
+        store: Store,
+        mode: NetMode,
+        media_dir: Option<PathBuf>,
+    ) -> Result<Self> {
         let secret_key = store.secret_key()?;
         let lookup = MemoryLookup::new();
         let builder = match &mode {
@@ -205,6 +233,7 @@ impl Node {
         let gossip = Gossip::builder()
             .max_message_size(MAX_GOSSIP_MESSAGE)
             .spawn(endpoint.clone());
+        let media = media::Media::open(media_dir.as_deref(), &endpoint).await?;
         let (events, _) = broadcast::channel(1024);
         let node = Node {
             inner: Arc::new(Inner {
@@ -215,6 +244,8 @@ impl Node {
                 store: Mutex::new(store),
                 topics: Mutex::new(HashMap::new()),
                 online: Mutex::new(HashMap::new()),
+                neighbors: Mutex::new(HashMap::new()),
+                media,
                 mode,
                 events,
                 call: Mutex::new(None),
@@ -227,6 +258,7 @@ impl Node {
             .accept(iroh_gossip::ALPN, gossip)
             .accept(SYNC_ALPN, SyncHandler(Arc::downgrade(&node.inner)))
             .accept(CALL_ALPN, call::CallHandler(Arc::downgrade(&node.inner)))
+            .accept(MEDIA_ALPN, node.inner.media.protocol())
             .spawn();
         *node.inner.router.lock().unwrap() = Some(router);
         let presence = tokio::spawn(call::presence_loop(Arc::downgrade(&node.inner)));
@@ -355,6 +387,8 @@ impl Node {
         self.inner.presence.lock().unwrap().remove(&server);
         self.inner.topics.lock().unwrap().remove(&server);
         self.inner.online.lock().unwrap().remove(&server);
+        self.inner.neighbors.lock().unwrap().remove(&server);
+        self.forget_media(server);
         self.store(|s| s.remove_server(server))
     }
 
@@ -376,9 +410,41 @@ impl Node {
 
     /// Signs, stores and broadcasts a message.
     pub async fn send(&self, server: ServerId, body: &str) -> Result<ChatMessage> {
+        self.send_with_media(server, body, vec![], &[]).await
+    }
+
+    /// Signs, stores and broadcasts a message with attachments (already
+    /// added with [`Node::add_media`]) and previews of `preview_urls`
+    /// (already fetched with [`Node::link_preview`]). Only the media's
+    /// hashes go out with the message; peers fetch the bytes as they need
+    /// them.
+    pub async fn send_with_media(
+        &self,
+        server: ServerId,
+        body: &str,
+        attachments: Vec<Attachment>,
+        preview_urls: &[String],
+    ) -> Result<ChatMessage> {
         let name = self.display_name()?;
         let key = self.inner.endpoint.secret_key().clone();
-        let msg = ChatMessage::new(&key, server, &name, body, beacon_core::now_ms())?;
+        self.keep_attachments(server, &attachments).await?;
+        let mut previews = Vec::new();
+        for url in preview_urls.iter().take(beacon_core::MAX_PREVIEWS) {
+            // A preview that didn't load just isn't sent.
+            if let Some(p) = self.cached_preview(url) {
+                self.keep_attachments(server, p.image.as_slice()).await?;
+                previews.push(p);
+            }
+        }
+        let msg = ChatMessage::with_media(
+            &key,
+            server,
+            &name,
+            body,
+            attachments,
+            previews,
+            beacon_core::now_ms(),
+        )?;
         let update = self.store(|s| s.append(&msg))?;
         let sender = self
             .inner
@@ -415,6 +481,7 @@ impl Node {
         if let Some(router) = router {
             router.shutdown().await?;
         }
+        self.inner.media.shutdown().await;
         Ok(())
     }
 
@@ -498,7 +565,9 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
             }
             _ => {}
         }
-        let online = rx.neighbors().count();
+        let neighbors: Vec<_> = rx.neighbors().collect();
+        let online = neighbors.len();
+        inner.neighbors.lock().unwrap().insert(server, neighbors);
         let changed = inner.online.lock().unwrap().insert(server, online) != Some(online);
         if changed {
             let _ = inner.events.send(Event::Peers { server, online });
