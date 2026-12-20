@@ -213,6 +213,18 @@
   <dialog id="name-dialog" class="settings">
     <form method="dialog" id="name-form">
       <h2>Settings</h2>
+      <div class="photo-field">
+        <span id="photo-preview" class="avatar xl" aria-hidden="true"></span>
+        <div class="photo-text">
+          <div class="photo-title">Profile photo</div>
+          <p class="muted small">Shows on your call tile when your camera is off, and next to your messages.</p>
+          <div class="photo-actions">
+            <button type="button" id="photo-pick" class="btn sm">Upload photo</button>
+            <button type="button" id="photo-remove" class="btn ghost sm" hidden>Remove</button>
+          </div>
+        </div>
+        <input type="file" id="photo-input" accept="image/jpeg,image/png,image/webp,image/gif" hidden />
+      </div>
       <label class="field">Display name
         <input id="name-input" maxlength="64" required />
       </label>

@@ -19,7 +19,8 @@ use std::{
 };
 
 use beacon_core::{
-    ChatMessage, MessageId, PublicKey, SecretKey, Server, ServerDeletion, ServerId, ServerOwner,
+    BlobHash, ChatMessage, MessageId, Profile, PublicKey, SecretKey, Server, ServerDeletion,
+    ServerId, ServerOwner,
 };
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -55,6 +56,18 @@ pub struct Imported {
     /// True when part of the update waits on history this peer lacks. A
     /// sync with the peer that sent it fills the gap.
     pub pending: bool,
+}
+
+/// A person's newest known profile, and where its photo stands here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredProfile {
+    pub profile: Profile,
+    /// The photo as this device re-encoded it, once fetched and checked.
+    /// This is what the UI shows, never the bytes the peer sent.
+    pub photo: Option<BlobHash>,
+    /// The peer's photo could not be fetched as a valid image. It is not
+    /// tried again until they set a new one.
+    pub bad: bool,
 }
 
 /// One server's text feed in memory.
@@ -112,6 +125,20 @@ impl Feed {
     }
 }
 
+fn stored_profile(
+    (profile, photo, bad): (Vec<u8>, Option<Vec<u8>>, bool),
+) -> Option<StoredProfile> {
+    // Checked again on the way out, so a tampered database can't slip in a
+    // profile nobody signed.
+    let profile = Profile::from_bytes(&profile).ok()?;
+    let photo = photo.and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok().map(BlobHash));
+    Some(StoredProfile {
+        profile,
+        photo,
+        bad,
+    })
+}
+
 /// The local database.
 pub struct Store {
     conn: Connection,
@@ -161,6 +188,12 @@ impl Store {
              CREATE TABLE IF NOT EXISTS deleted_servers (
                  id         BLOB PRIMARY KEY,
                  deletion   BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS profiles (
+                 peer_id    BLOB PRIMARY KEY,
+                 profile    BLOB NOT NULL,
+                 photo      BLOB,
+                 bad        INTEGER NOT NULL DEFAULT 0
              );",
         )?;
         // Added after the first release: who created each server.
@@ -222,6 +255,75 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    // ---- profiles ----
+
+    /// Keeps `profile` if it is newer than the one known for its peer.
+    /// Returns whether it was. The caller checks the signature.
+    pub fn save_profile(&self, profile: &Profile) -> Result<bool> {
+        if let Some(old) = self.profile(&profile.peer)?
+            && old.profile.updated_at_ms >= profile.updated_at_ms
+        {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO profiles (peer_id, profile, photo, bad) VALUES (?1, ?2, NULL, 0)
+             ON CONFLICT(peer_id) DO UPDATE SET
+                 profile = excluded.profile, photo = NULL, bad = 0",
+            params![&profile.peer.as_bytes()[..], profile.to_bytes()],
+        )?;
+        Ok(true)
+    }
+
+    /// Records the checked, re-encoded photo of `peer`'s profile from
+    /// `updated_at_ms`, or that it was bad (`None`). Ignored if a newer
+    /// profile arrived meanwhile.
+    pub fn set_profile_photo(
+        &self,
+        peer: &PublicKey,
+        updated_at_ms: u64,
+        photo: Option<BlobHash>,
+    ) -> Result<bool> {
+        match self.profile(peer)? {
+            Some(p) if p.profile.updated_at_ms == updated_at_ms => {}
+            _ => return Ok(false),
+        }
+        self.conn.execute(
+            "UPDATE profiles SET photo = ?2, bad = ?3 WHERE peer_id = ?1",
+            params![
+                &peer.as_bytes()[..],
+                photo.map(|h| h.0.to_vec()),
+                photo.is_none()
+            ],
+        )?;
+        Ok(true)
+    }
+
+    /// The newest known profile of `peer`.
+    pub fn profile(&self, peer: &PublicKey) -> Result<Option<StoredProfile>> {
+        let row: Option<(Vec<u8>, Option<Vec<u8>>, bool)> = self
+            .conn
+            .query_row(
+                "SELECT profile, photo, bad FROM profiles WHERE peer_id = ?1",
+                [&peer.as_bytes()[..]],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(stored_profile))
+    }
+
+    /// Every known profile.
+    pub fn profiles(&self) -> Result<Vec<StoredProfile>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT profile, photo, bad FROM profiles")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.extend(stored_profile(row?));
+        }
+        Ok(out)
     }
 
     // ---- servers and peers ----
@@ -508,6 +610,47 @@ mod tests {
         assert_eq!(store.secret_key().unwrap().public(), key.public());
         store.set_display_name("tyler").unwrap();
         assert_eq!(store.display_name().unwrap().as_deref(), Some("tyler"));
+    }
+
+    #[test]
+    fn newest_profile_wins() {
+        use beacon_core::AvatarRef;
+        let store = Store::open_in_memory().unwrap();
+        let key = SecretKey::generate();
+        let avatar = |b| {
+            Some(AvatarRef {
+                hash: BlobHash([b; 32]),
+                size: 1000,
+            })
+        };
+        let p2 = Profile::new(&key, avatar(2), 20).unwrap();
+        assert!(store.save_profile(&p2).unwrap());
+        let p1 = Profile::new(&key, avatar(1), 10).unwrap();
+        assert!(!store.save_profile(&p1).unwrap());
+        assert!(!store.save_profile(&p2).unwrap());
+        assert_eq!(store.profile(&key.public()).unwrap().unwrap().profile, p2);
+        // A photo checked for an older profile doesn't stick to a newer one.
+        assert!(
+            !store
+                .set_profile_photo(&key.public(), 10, Some(BlobHash([9; 32])))
+                .unwrap()
+        );
+        assert!(
+            store
+                .set_profile_photo(&key.public(), 20, Some(BlobHash([9; 32])))
+                .unwrap()
+        );
+        let got = store.profile(&key.public()).unwrap().unwrap();
+        assert_eq!(got.photo, Some(BlobHash([9; 32])));
+        assert!(!got.bad);
+        // A new profile starts unchecked again.
+        let p3 = Profile::new(&key, None, 30).unwrap();
+        assert!(store.save_profile(&p3).unwrap());
+        let got = store.profile(&key.public()).unwrap().unwrap();
+        assert_eq!(got.photo, None);
+        assert_eq!(store.profiles().unwrap().len(), 1);
+        assert!(store.set_profile_photo(&key.public(), 30, None).unwrap());
+        assert!(store.profile(&key.public()).unwrap().unwrap().bad);
     }
 
     #[test]

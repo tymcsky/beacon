@@ -20,6 +20,10 @@ pub const MAX_PREVIEWS: usize = 3;
 /// Largest attachment, in bytes. Media travels peer to peer, so keep it to
 /// what a friend can fetch in reasonable time.
 pub const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
+/// Largest profile photo, in bytes, that peers fetch. Photos are re-encoded
+/// as a small square JPEG before they are shared, so real ones are far
+/// smaller.
+pub const MAX_AVATAR_BYTES: u64 = 256 * 1024;
 /// Longest file name, MIME type, URL or preview text field, in characters.
 const MAX_FIELD_CHARS: usize = 2048;
 
@@ -490,6 +494,82 @@ fn check_body(body: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// A person's profile photo, as a blob to fetch from peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvatarRef {
+    pub hash: BlobHash,
+    pub size: u64,
+}
+
+/// What a person shows others about themselves beyond their name, signed
+/// by them, so nobody can set someone else's photo. The newest one (by
+/// `updated_at_ms`) wins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Profile {
+    pub peer: PublicKey,
+    /// The profile photo, or `None` when they removed it.
+    pub avatar: Option<AvatarRef>,
+    pub updated_at_ms: u64,
+    signature: Signature,
+}
+
+impl Profile {
+    /// Builds and signs a profile.
+    pub fn new(
+        key: &SecretKey,
+        avatar: Option<AvatarRef>,
+        updated_at_ms: u64,
+    ) -> Result<Self, Error> {
+        let mut p = Self {
+            peer: key.public(),
+            avatar,
+            updated_at_ms,
+            signature: Signature::from_bytes(&[0; Signature::LENGTH]),
+        };
+        p.check()?;
+        p.signature = key.sign(&p.signed_bytes());
+        Ok(p)
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        match self.avatar {
+            Some(a) if a.size == 0 || a.size > MAX_AVATAR_BYTES => {
+                Err(Error::BadMedia("profile photo is too large"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Checks the signature and the photo's size limit.
+    pub fn verify(&self) -> Result<(), Error> {
+        self.check()?;
+        self.peer
+            .verify(&self.signed_bytes(), &self.signature)
+            .map_err(|_| Error::BadSignature)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("postcard encoding to a Vec cannot fail")
+    }
+
+    /// Decodes a profile and checks its signature.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let p: Self = postcard::from_bytes(bytes)?;
+        p.verify()?;
+        Ok(p)
+    }
+
+    fn signed_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(&(
+            "beacon-profile-v1",
+            self.peer.as_bytes(),
+            &self.avatar,
+            self.updated_at_ms,
+        ))
+        .expect("postcard encoding to a Vec cannot fail")
+    }
+}
+
 /// Milliseconds since the Unix epoch, for message timestamps.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -682,6 +762,35 @@ mod tests {
         let mut tampered = d;
         tampered.deleted_at_ms = 8;
         assert!(ServerDeletion::from_bytes(&tampered.to_bytes()).is_err());
+    }
+
+    #[test]
+    fn profiles_are_signed_and_size_limited() {
+        let key = SecretKey::generate();
+        let avatar = AvatarRef {
+            hash: BlobHash([3; 32]),
+            size: 20_000,
+        };
+        let p = Profile::new(&key, Some(avatar), 5).unwrap();
+        assert_eq!(Profile::from_bytes(&p.to_bytes()).unwrap(), p);
+        // Nobody can set someone else's photo.
+        let mut forged = p.clone();
+        forged.peer = SecretKey::generate().public();
+        assert!(Profile::from_bytes(&forged.to_bytes()).is_err());
+        let mut swapped = p.clone();
+        swapped.avatar = Some(AvatarRef {
+            hash: BlobHash([4; 32]),
+            size: 20_000,
+        });
+        assert!(swapped.verify().is_err());
+        // Too big to be a real profile photo.
+        let big = AvatarRef {
+            hash: BlobHash([3; 32]),
+            size: MAX_AVATAR_BYTES + 1,
+        };
+        assert!(Profile::new(&key, Some(big), 5).is_err());
+        let removed = Profile::new(&key, None, 6).unwrap();
+        assert!(removed.verify().is_ok());
     }
 
     #[test]
