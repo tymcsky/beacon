@@ -5,8 +5,6 @@
 //! quits from the tray menu, or from the window when closing to the tray is
 //! turned off.
 
-use std::sync::Mutex;
-
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Wry};
@@ -14,14 +12,10 @@ use tauri::{AppHandle, Emitter, Manager, Wry};
 use crate::activity::Activity;
 
 const ID: &str = "main";
-/// Set once the "still running" notification has been shown, so it shows
-/// only the first time the window closes to the tray.
-const HINT_KEY: &str = "tray_hint_shown";
 
 /// The menu items whose text or state changes with the call.
 pub struct Tray {
     leave: MenuItem<Wry>,
-    hinted: Mutex<bool>,
 }
 
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
@@ -62,14 +56,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
         tray = tray.icon(icon.clone());
     }
     tray.build(app)?;
-    let hinted = app
-        .try_state::<beacon_net::Node>()
-        .and_then(|n| n.setting(HINT_KEY).ok().flatten())
-        .is_some();
-    app.manage(Tray {
-        leave,
-        hinted: Mutex::new(hinted),
-    });
+    app.manage(Tray { leave });
     Ok(())
 }
 
@@ -90,39 +77,10 @@ pub fn close_to_tray(app: &AppHandle) -> bool {
             .is_none_or(|a| a.prefs().close_to_tray)
 }
 
-/// Hides the main window to the tray. The first time, a notification says
-/// where Beacon went.
+/// Hides the main window to the tray.
 pub fn hide(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.hide();
-    }
-    let Some(tray) = app.try_state::<Tray>() else {
-        return;
-    };
-    let first = !std::mem::replace(&mut *tray.hinted.lock().unwrap(), true);
-    if !first {
-        return;
-    }
-    if let Some(node) = app.try_state::<beacon_net::Node>()
-        && let Err(e) = node.set_setting(HINT_KEY, b"1")
-    {
-        tracing::warn!("could not save the tray hint: {e:#}");
-    }
-    use tauri_plugin_notification::NotificationExt;
-    let in_call = tray.leave.is_enabled().unwrap_or(false);
-    let body = if in_call {
-        "You're still in the call. Open Beacon or quit it from the tray icon by the clock."
-    } else {
-        "Beacon keeps running so friends can reach you. Open it or quit it from the tray icon by the clock."
-    };
-    if let Err(e) = app
-        .notification()
-        .builder()
-        .title("Beacon is still running")
-        .body(body)
-        .show()
-    {
-        tracing::warn!("could not show the tray hint: {e}");
     }
 }
 
