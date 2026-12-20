@@ -181,6 +181,14 @@ Built for low latency and low bandwidth:
   per watcher, so the dialog shows the upload cost, and the per-peer
   estimator still lowers each copy when a link can't keep up. Manual limits
   go up to 12 Mbps; Rust clamps any encoder target to 20 Mbps.
+- **Screenshares can carry the computer's sound** (Windows 10 2004 and
+  later). "Share computer audio" in the share dialog captures everything the
+  PC plays except Beacon itself, using WASAPI process loopback in exclude
+  mode, so watchers hear the game but never the call echoed back. It goes
+  out as 20 ms mono fullband Opus tuned for music at 80 kbps, as its own
+  datagram type, only to people watching the screen and only while
+  something is playing. Watchers get a separate volume and mute for it on
+  the screen tile. Older versions ignore the new datagram type.
 - **One QUIC stream per video frame.** A frame not acknowledged within its
   deadline (300 ms, keyframes 800 ms) is reset instead of queueing behind
   newer ones; frames that depended on it are cancelled and the next frame to
@@ -219,6 +227,19 @@ RNNoise doesn't rate as clear speech stops that frame from opening the gate
 and ducks it, so typing and game inputs stay off the call while speech over
 the top still goes through. Push to talk sends whatever is said while the key
 is held.
+
+### Speaking indicators and the in-game overlay
+
+Whoever is talking gets a green ring on their call tile and on their avatar
+in the sidebar's list of who's in the call.
+
+Settings can turn on an **in-game overlay**: a small transparent window,
+always on top and click-through, listing who's in the call, who's talking
+and who's muted, in a corner of your choice (or only who's talking). It
+draws over games in borderless or windowed mode, which most games default
+to now. It can't draw over exclusive fullscreen: that would mean injecting
+code into the game's renderer, as Discord's overlay does, which anti-cheat
+can flag, so Beacon doesn't.
 
 ### Relays
 
