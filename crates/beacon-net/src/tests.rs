@@ -529,6 +529,7 @@ async fn live_messages_and_catch_up() {
 struct Collect {
     audio: Mutex<Vec<(PublicKey, u32, Vec<u8>)>>,
     video: Mutex<Vec<(PublicKey, VideoFrame)>>,
+    screen_audio: Mutex<Vec<(PublicKey, u32)>>,
     notify: tokio::sync::Notify,
 }
 
@@ -543,6 +544,9 @@ impl MediaSink for Collect {
     fn video(&self, from: PublicKey, frame: VideoFrame) {
         self.video.lock().unwrap().push((from, frame));
         self.notify.notify_waiters();
+    }
+    fn screen_audio(&self, from: PublicKey, seq: u32, _packet: &[u8]) {
+        self.screen_audio.lock().unwrap().push((from, seq));
     }
 }
 
@@ -677,6 +681,59 @@ async fn call_audio_video_and_presence() {
         )
     })
     .await;
+
+    // Screen audio goes only to people watching the screen. Before Alice
+    // shares, nothing is delivered.
+    a_call.send_screen_audio(1, b"game");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(b_sink.screen_audio.lock().unwrap().is_empty());
+    a_call.set_state(MediaState {
+        screen: Some(TrackInfo {
+            codec: "vp8".into(),
+            width: 1280,
+            height: 720,
+        }),
+        ..Default::default()
+    });
+    wait_call_event(
+        &mut a_rx,
+        "bitrate for the screen",
+        |e| matches!(e, CallEvent::Bitrate { track: Track::Screen, bps } if *bps > 0),
+    )
+    .await;
+    wait_until("screen audio a->b", || {
+        a_call.send_screen_audio(2, b"game");
+        !b_sink.screen_audio.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(b_sink.screen_audio.lock().unwrap()[0], (a.id(), 2));
+    assert!(
+        b_sink
+            .audio
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, _, d)| d != b"game")
+    );
+    b_call.set_watch(a.id(), Track::Screen, false);
+    wait_call_event(&mut a_rx, "screen paused", |e| {
+        matches!(
+            e,
+            CallEvent::Bitrate {
+                track: Track::Screen,
+                bps: 0
+            }
+        )
+    })
+    .await;
+    // Let anything already on the way land first.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = b_sink.screen_audio.lock().unwrap().len();
+    for seq in 3..10 {
+        a_call.send_screen_audio(seq, b"game");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(b_sink.screen_audio.lock().unwrap().len(), before);
 
     // Bob leaves: Alice sees him go.
     b.leave_call();

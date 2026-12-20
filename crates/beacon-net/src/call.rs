@@ -19,7 +19,8 @@
 //!   to receive, and keyframe requests;
 //! - **voice** as QUIC datagrams, one 20 ms Opus frame each: unreliable and
 //!   unordered, so a lost packet never holds up the next one, and QUIC sends
-//!   datagrams ahead of stream data;
+//!   datagrams ahead of stream data. A screenshare's sound goes the same way,
+//!   with its own datagram type, only to the people watching the screen;
 //! - **video** as one unidirectional stream per encoded frame. A frame that
 //!   isn't acknowledged within its deadline is reset rather than left to
 //!   clog the link, the frames that depended on it are cancelled, and the
@@ -86,6 +87,9 @@ const MAX_CODEC_CHARS: usize = 64;
 /// Largest video size accepted from a peer, per side.
 const MAX_VIDEO_SIDE: u32 = 8192;
 const DATAGRAM_AUDIO: u8 = 0;
+/// Screenshare audio (the sharer's computer sound), only to screen watchers.
+/// Older versions ignore datagram types they don't know.
+const DATAGRAM_SCREEN_AUDIO: u8 = 1;
 const FRAME_HEADER: usize = 15;
 
 /// A frame not acknowledged within this long is dropped.
@@ -225,6 +229,8 @@ pub struct VideoFrame {
 pub trait MediaSink: Send + Sync + 'static {
     fn audio(&self, from: PublicKey, seq: u32, packet: &[u8]);
     fn video(&self, from: PublicKey, frame: VideoFrame);
+    /// A packet of a peer's screenshare audio (Opus, like voice).
+    fn screen_audio(&self, _from: PublicKey, _seq: u32, _packet: &[u8]) {}
 }
 
 /// Someone in a call.
@@ -659,6 +665,21 @@ impl Call {
         let buf = Bytes::from(buf);
         for link in self.0.links.lock().unwrap().values() {
             let _ = link.shared.conn.send_datagram(buf.clone());
+        }
+    }
+
+    /// Sends one encoded packet of screenshare audio to everyone watching our
+    /// screen. Never blocks, like [`Call::send_audio`].
+    pub fn send_screen_audio(&self, seq: u32, packet: &[u8]) {
+        let mut buf = Vec::with_capacity(5 + packet.len());
+        buf.push(DATAGRAM_SCREEN_AUDIO);
+        buf.extend_from_slice(&seq.to_le_bytes());
+        buf.extend_from_slice(packet);
+        let buf = Bytes::from(buf);
+        for link in self.0.links.lock().unwrap().values() {
+            if link.shared.watching[Track::Screen.idx()].load(Ordering::Relaxed) {
+                let _ = link.shared.conn.send_datagram(buf.clone());
+            }
         }
     }
 
@@ -1604,11 +1625,21 @@ async fn datagram_reader(call: Weak<CallState>, link: Arc<LinkShared>) {
     };
     drop(call);
     while let Ok(d) = link.conn.read_datagram().await {
-        if d.len() > 5 && d[0] == DATAGRAM_AUDIO {
-            let seq = u32::from_le_bytes([d[1], d[2], d[3], d[4]]);
-            link.stats.audio_rx.fetch_add(1, Ordering::Relaxed);
-            link.audio_loss.lock().unwrap().packet(seq);
-            sink.audio(link.id, seq, &d[5..]);
+        if d.len() <= 5 {
+            continue;
+        }
+        let seq = u32::from_le_bytes([d[1], d[2], d[3], d[4]]);
+        match d[0] {
+            DATAGRAM_AUDIO => {
+                link.stats.audio_rx.fetch_add(1, Ordering::Relaxed);
+                link.audio_loss.lock().unwrap().packet(seq);
+                sink.audio(link.id, seq, &d[5..]);
+            }
+            // Only while the peer is sharing a screen.
+            DATAGRAM_SCREEN_AUDIO if link.remote.lock().unwrap().screen.is_some() => {
+                sink.screen_audio(link.id, seq, &d[5..]);
+            }
+            _ => {}
         }
     }
 }

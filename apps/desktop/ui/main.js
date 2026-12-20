@@ -193,6 +193,9 @@ function renderServers() {
         for (const p of people.slice(0, 6)) {
           const row = document.createElement("div");
           row.className = "channel-person";
+          row.dataset.server = s.id;
+          row.dataset.person = p.id;
+          if (CallUI.isSpeaking(s.id, p.id)) row.classList.add("speaking");
           const n = document.createElement("span");
           n.textContent = p.id === state.me?.id ? `${p.name} (you)` : p.name;
           row.append(newAvatar(p.id, p.name, "xs"), n);
