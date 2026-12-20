@@ -17,8 +17,10 @@ call. Only the selected one is shown.
   the accent bar. Collapsed servers show the unread dot on the server row.
   Your profile card sits at the bottom, with the call bar above it while
   you're in a call.
-- **Top bar**: server avatar and name. The name opens the server menu
-  (invite, leave, and delete for the server's creator). Invite, and in text chat the members toggle, sit on the
+- **Top bar**: server avatar and name. The name, or right-clicking a server in the
+  sidebar, opens the server menu (invite, settings, leave, and delete for
+  the server's creator). The gear on the right opens **Server settings**: who
+  made it, members (with who left), invite, leave and delete. Invite, and in text chat the members toggle, sit on the
   right.
 - **Text chat** (`.app.view-chat`): the feed (avatars, grouping within
   5 minutes, a "New messages" divider, the composer) and the members panel.

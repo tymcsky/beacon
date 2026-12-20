@@ -300,6 +300,141 @@ impl ServerDeletion {
     }
 }
 
+/// Someone joining or leaving a server, signed by them. Records live in the
+/// server's shared feed, so they sync like messages and reach friends who
+/// were offline. A person's newest record says whether they are in the
+/// server: joining again after leaving writes a newer one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Membership {
+    pub server: ServerId,
+    pub member: PublicKey,
+    /// Their display name when they wrote it, so people who never posted
+    /// still show up by name.
+    pub name: String,
+    pub joined: bool,
+    pub at_ms: u64,
+    signature: Signature,
+}
+
+impl Membership {
+    pub fn new(
+        key: &SecretKey,
+        server: ServerId,
+        name: &str,
+        joined: bool,
+        at_ms: u64,
+    ) -> Result<Self, Error> {
+        if name.chars().count() > MAX_NAME_CHARS {
+            return Err(Error::NameTooLong);
+        }
+        let mut m = Self {
+            server,
+            member: key.public(),
+            name: name.to_string(),
+            joined,
+            at_ms,
+            signature: Signature::from_bytes(&[0; Signature::LENGTH]),
+        };
+        m.signature = key.sign(&m.signed_bytes());
+        Ok(m)
+    }
+
+    /// The key this record is stored under in the feed. One per member and
+    /// time, so records are only ever added, never overwritten.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.member, self.at_ms)
+    }
+
+    pub fn verify(&self) -> Result<(), Error> {
+        if self.name.chars().count() > MAX_NAME_CHARS {
+            return Err(Error::NameTooLong);
+        }
+        self.member
+            .verify(&self.signed_bytes(), &self.signature)
+            .map_err(|_| Error::BadSignature)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("postcard encoding to a Vec cannot fail")
+    }
+
+    /// Decodes a record and checks its signature.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let m: Self = postcard::from_bytes(bytes)?;
+        m.verify()?;
+        Ok(m)
+    }
+
+    /// True when this record replaces `other` as its member's state: it is
+    /// newer, or as new and a leave (so a tie can't keep someone in).
+    pub fn supersedes(&self, other: &Membership) -> bool {
+        (self.at_ms, !self.joined) > (other.at_ms, !other.joined)
+    }
+
+    fn signed_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(&(
+            "beacon-membership-v1",
+            self.server,
+            self.member.as_bytes(),
+            &self.name,
+            self.joined,
+            self.at_ms,
+        ))
+        .expect("postcard encoding to a Vec cannot fail")
+    }
+}
+
+/// Deletion of a server made before servers recorded their creator. There
+/// is no proof of who made such a server, so peers accept it from whoever
+/// wrote the server's first message, which is almost always its creator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyServerDeletion {
+    pub server: ServerId,
+    /// Who deleted it: must be the author of the server's first message.
+    pub by: PublicKey,
+    pub deleted_at_ms: u64,
+    signature: Signature,
+}
+
+impl LegacyServerDeletion {
+    pub fn new(key: &SecretKey, server: ServerId, deleted_at_ms: u64) -> Self {
+        let mut d = Self {
+            server,
+            by: key.public(),
+            deleted_at_ms,
+            signature: Signature::from_bytes(&[0; Signature::LENGTH]),
+        };
+        d.signature = key.sign(&d.signed_bytes());
+        d
+    }
+
+    pub fn verify(&self) -> Result<(), Error> {
+        self.by
+            .verify(&self.signed_bytes(), &self.signature)
+            .map_err(|_| Error::BadSignature)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("postcard encoding to a Vec cannot fail")
+    }
+
+    /// Decodes a deletion and checks its signature.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let d: Self = postcard::from_bytes(bytes)?;
+        d.verify()?;
+        Ok(d)
+    }
+
+    fn signed_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(&(
+            "beacon-legacy-server-delete-v1",
+            self.server,
+            self.deleted_at_ms,
+        ))
+        .expect("postcard encoding to a Vec cannot fail")
+    }
+}
+
 /// A single message in a server's text feed, signed by its author.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -840,6 +975,41 @@ mod tests {
         assert!(Profile::new(&key, Some(big), 5).is_err());
         let removed = Profile::new(&key, None, 6).unwrap();
         assert!(removed.verify().is_ok());
+    }
+
+    #[test]
+    fn membership_is_signed_and_newest_wins() {
+        let key = SecretKey::generate();
+        let s = ServerId::random();
+        let join = Membership::new(&key, s, "tyler", true, 5).unwrap();
+        assert_eq!(Membership::from_bytes(&join.to_bytes()).unwrap(), join);
+        let mut forged = join.clone();
+        forged.joined = false;
+        assert!(forged.verify().is_err());
+        let leave = Membership::new(&key, s, "tyler", false, 6).unwrap();
+        assert!(leave.supersedes(&join));
+        assert!(!join.supersedes(&leave));
+        let rejoin = Membership::new(&key, s, "tyler", true, 7).unwrap();
+        assert!(rejoin.supersedes(&leave));
+        // A tie keeps the leave.
+        let tie = Membership::new(&key, s, "tyler", false, 7).unwrap();
+        assert!(tie.supersedes(&rejoin));
+        assert!(!rejoin.supersedes(&tie));
+        assert_ne!(join.key(), leave.key());
+    }
+
+    #[test]
+    fn legacy_deletion_is_signed() {
+        let key = SecretKey::generate();
+        let d = LegacyServerDeletion::new(&key, ServerId::random(), 3);
+        assert_eq!(d.by, key.public());
+        assert_eq!(LegacyServerDeletion::from_bytes(&d.to_bytes()).unwrap(), d);
+        let mut forged = d.clone();
+        forged.by = SecretKey::generate().public();
+        assert!(forged.verify().is_err());
+        let mut other = d;
+        other.server = ServerId::random();
+        assert!(other.verify().is_err());
     }
 
     #[test]
