@@ -196,7 +196,7 @@ function renderHeader() {
     online.append(dot, n === 0 ? "Only you right now" : `${n} friend${n === 1 ? "" : "s"} online`);
   }
   online.classList.toggle("live", !!s && s.online > 0);
-  for (const id of ["invite", "server-menu-btn", "message-input", "send"]) $(id).disabled = !s;
+  for (const id of ["invite", "server-menu-btn", "message-input", "send", "attach"]) $(id).disabled = !s;
   $("message-input").placeholder = s ? `Message ${s.name}` : "Message";
   $("stage").hidden = !s;
   $("empty").hidden = !!s;
@@ -235,6 +235,7 @@ async function selectServer(id, view) {
   renderHeader();
   renderView();
   if (typeof CallUI !== "undefined") CallUI.onServer(id);
+  if (typeof MediaUI !== "undefined") MediaUI.onServer(id);
   if (changed || !view) await loadMessages();
   if (id && state.view === "chat") $("message-input").focus();
 }
@@ -299,10 +300,15 @@ function appendMessage(m) {
     t.textContent = new Date(m.sent_at_ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
     li.append(t);
   }
-  const body = document.createElement("div");
-  body.className = "body";
-  body.textContent = m.body;
-  content.append(body);
+  // Text (with links), then photos, GIFs, videos and link previews.
+  if (typeof MediaUI !== "undefined") {
+    MediaUI.renderMessage(m, content);
+  } else {
+    const body = document.createElement("div");
+    body.className = "body";
+    body.textContent = m.body;
+    content.append(body);
+  }
   li.append(content);
 
   list.insertBefore(li, before);
@@ -401,13 +407,24 @@ $("composer").addEventListener("submit", safe(async (e) => {
   e.preventDefault();
   const input = $("message-input");
   const body = input.value.trim();
-  if (!body || !state.current) return;
+  const server = state.current;
+  if (!server) return;
+  // Attachments that are still being read in finish first.
+  const media = typeof MediaUI !== "undefined" ? await MediaUI.takeOutgoing() : null;
+  if (!body && !media?.attachments.length) return;
   input.value = "";
   try {
-    const m = await call("send_message", { serverId: state.current, body });
+    const m = await call("send_message", {
+      serverId: server,
+      body,
+      attachments: media?.attachments ?? [],
+      previews: media?.previews ?? [],
+    });
+    media?.sent();
     if (m.server_id === state.current) appendMessage(m);
   } catch {
-    input.value = body; // keep the text so it can be retried
+    input.value = body; // keep the text and media so it can be retried
+    media?.restore();
   }
 }));
 
@@ -565,7 +582,9 @@ listen("chat:reload", () => loadMessages());
 
 // ---- start ----
 
-(async () => {
+// Starts once every script has loaded, so media.js and call.js are ready
+// when the first messages render.
+window.addEventListener("DOMContentLoaded", async () => {
   invoke("app_version").then((v) => ($("version").textContent = `v${v}`));
   if (localStorage.getItem("beacon.members") === "0") {
     $("app").classList.add("no-members");
@@ -575,4 +594,4 @@ listen("chat:reload", () => loadMessages());
   renderMe();
   state.current = localStorage.getItem("beacon.server") || null;
   await loadServers();
-})();
+});

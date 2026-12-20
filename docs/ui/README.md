@@ -30,6 +30,34 @@ call. Only the selected one is shown.
 
 ![In a call](in-call-preview.png)
 
+### Media in the text chat
+
+Messages can carry photos, GIFs, videos (`media.js`) and link previews.
+
+![Photo and link preview](chat-media.png)
+
+- `.attachments.single` holds one `.media-item` sized to the media's
+  aspect ratio (max 420×320); `.attachments.grid` tiles 2 to 10 items.
+- `.media-item.image` opens the lightbox (`#lightbox`) on click.
+  `.media-item.gif` plays inline; `.media-item.video` shows its poster
+  with `.media-play` and a duration `.media-chip`, and plays in place.
+- While media is fetched from friends, `.media-item.loading` shows the
+  `.media-progress` bar and `.media-loading` label; `.failed` shows a
+  retry button.
+- `.link-card` is a link preview: site, title (accent link), up to three
+  lines of description, and the image to the right, or below it for
+  `.link-card.large`. A link straight to an image or GIF shows just the
+  media.
+- Links open in the default browser, never inside Beacon.
+
+![Video download and photo grid](chat-media-video.png)
+
+The composer has an attach button on the left. Picked, pasted or dropped
+files and link previews wait in `.composer-tray` above it, each with a
+remove button. Dropping files over the feed shows `.drop-zone`.
+
+![Composer with files and a GIF link](composer-media.png)
+
 ### Call tiles
 
 Fill `#tiles` with one `.tile` per person, and show `#call` instead of

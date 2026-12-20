@@ -16,6 +16,7 @@ group of friends: group video chat and screensharing first, text second.
 | P2P networking | `iroh`, `iroh-gossip` | QUIC connections, hole-punching and pub/sub rooms out of the box |
 | Voice | `cpal`, Opus (`unsafe-libopus`), `nnnoiseless` | Native audio I/O, low-latency voice codec, RNNoise noise suppression; our own jitter buffer and mixer |
 | Video and screenshare | WebCodecs in the webview, iroh QUIC | Hardware H.264 encode/decode where available; frames ride the same iroh connections as everything else |
+| Photos, GIFs, videos | `iroh-blobs` | BLAKE3-verified blob transfer between peers; every peer that has a file can serve it |
 | Storage and sync | `loro`, `rusqlite` | CRDTs merge offline edits without conflicts; SQLite for local persistence |
 | Desktop UI | Tauri v2 | Discord-style HTML/CSS/JS frontend in a native webview, backed by the Rust crates; no web hosting needed |
 
@@ -66,6 +67,34 @@ Each server's text feed is an iroh-gossip topic whose id is the server id.
   back the history it lacks. Neighbors also re-sync every two minutes.
 - **Invites** are `beacon…` tickets holding the server id, its name and a few
   peer addresses. Anyone with an invite can join and read the history.
+
+### Photos, GIFs, videos and link previews
+
+Media never goes through gossip. A message carries each attachment's
+BLAKE3 hash, size, type and pixel size, plus a small JPEG thumbnail's hash,
+all covered by the author's signature. The bytes stay in each peer's
+`iroh-blobs` store (a `<db name>-media` folder beside the database) and move
+over the `/iroh-bytes/4` ALPN, verified against the hash as they stream.
+
+- **Who sends it**: a peer asks the author first, then the server's online
+  peers, then peers seen there recently. Everyone who fetched a file also
+  serves it, so it spreads across the group instead of every friend pulling
+  it from the author, and stays available after the author logs off.
+- **Bandwidth**: the feed fetches thumbnails (at most 720 px) as they scroll
+  into view. Full photos load when opened, videos when played, and GIFs up
+  to 15 MB play inline. Files are capped at 100 MB.
+- **Link previews** are fetched once, by the sender, while they type: the
+  page's OpenGraph or Twitter card title, description and image, or the
+  media itself for a link straight to an image or GIF. The preview and its
+  image travel with the message, so friends never visit the site (or leak
+  their IP to it) just to see the preview.
+- **Disk**: each file is tagged per server. Leaving a server drops its tags
+  and garbage collection deletes media no other server uses.
+- **Access**: any peer that knows a file's hash can fetch it from a peer
+  that has it. Hashes are only shared inside a server's feed.
+- **Mixed versions**: plain text messages keep the original format, so
+  friends on a version without media still get them; they skip messages
+  with media. History from before media still shows.
 
 To try two copies on one machine:
 
