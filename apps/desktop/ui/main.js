@@ -13,6 +13,7 @@ const state = {
   seen: new Set(), // message ids shown in the current feed
   unread: new Set(), // server ids with messages not yet seen
   members: new Map(), // author id -> { name, last } for the current server
+  avatars: new Map(), // person id -> hash of their profile photo in the media store
   view: localStorage.getItem("beacon.view") === "call" ? "call" : "chat", // what the main area shows
   // Servers whose text chat / call entries are shown in the sidebar.
   expanded: new Set(JSON.parse(localStorage.getItem("beacon.expanded") || "[]")),
@@ -53,10 +54,50 @@ function hue(id) {
   return h % 360;
 }
 
+// Profile photos are JPEGs this device re-encoded itself (see avatar.rs),
+// served from the media store.
+const photoBase = window.__TAURI__.core.convertFileSrc("", "beacon-media");
+const photoUrl = (hash) => `${photoBase}${hash}?t=image%2Fjpeg`;
+
+// Shows a person's photo if they have one, else their initials. Remembers
+// who it is for, so refreshAvatars() can update it when the photo changes.
 function avatar(el, id, name) {
-  el.textContent = name ? initials(name) : "";
+  el.dataset.avatarId = id;
+  el.dataset.avatarName = name ?? "";
   el.style.setProperty("--hue", hue(id));
+  const photo = state.avatars.get(id);
+  el.classList.toggle("photo", !!photo);
+  if (photo) {
+    el.textContent = "";
+    el.style.backgroundImage = `url("${photoUrl(photo)}")`;
+  } else {
+    el.textContent = name ? initials(name) : "";
+    el.style.removeProperty("background-image");
+  }
   return el;
+}
+
+// Repaints every avatar of `id` on screen, and call tiles' backdrops.
+function refreshAvatars(id) {
+  const sel = `[data-avatar-id="${CSS.escape(id)}"]`;
+  for (const el of document.querySelectorAll(`.avatar${sel}`)) avatar(el, id, el.dataset.avatarName);
+  for (const el of document.querySelectorAll(`.tile${sel}`)) tilePhoto(el, id);
+}
+
+// A call tile shows a dimmed, blurred copy of the person's photo behind
+// their avatar while their camera is off.
+function tilePhoto(el, id) {
+  el.dataset.avatarId = id;
+  const photo = state.avatars.get(id);
+  el.classList.toggle("has-photo", !!photo);
+  if (photo) el.style.setProperty("--photo", `url("${photoUrl(photo)}")`);
+  else el.style.removeProperty("--photo");
+}
+
+function setAvatar(id, hash) {
+  if (hash) state.avatars.set(id, hash);
+  else state.avatars.delete(id);
+  refreshAvatars(id);
 }
 
 function newAvatar(id, name, cls = "") {
@@ -598,6 +639,7 @@ function renderMe() {
 
 $("me").addEventListener("click", () => {
   $("name-input").value = state.me?.name ?? "";
+  renderPhotoField();
   $("name-dialog").showModal();
   $("name-input").select();
 });
@@ -611,7 +653,47 @@ $("name-form").addEventListener("submit", safe(async (e) => {
   $("name-dialog").close();
 }));
 
+// ---- profile photo ----
+
+function renderPhotoField() {
+  avatar($("photo-preview"), state.me?.id ?? "", state.me?.name ?? "");
+  const has = state.avatars.has(state.me?.id);
+  $("photo-pick").textContent = has ? "Change photo" : "Upload photo";
+  $("photo-remove").hidden = !has;
+}
+
+$("photo-pick").addEventListener("click", () => $("photo-input").click());
+
+$("photo-input").addEventListener("change", safe(async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (!file) return;
+  const pick = $("photo-pick");
+  pick.disabled = true;
+  pick.textContent = "Saving…";
+  try {
+    // Rust decodes, crops and re-encodes it; nothing else from the file
+    // leaves this device.
+    const hash = await call("set_avatar", new Uint8Array(await file.arrayBuffer()));
+    setAvatar(state.me.id, hash);
+  } finally {
+    pick.disabled = false;
+    renderPhotoField();
+  }
+}));
+
+$("photo-remove").addEventListener("click", safe(async () => {
+  await call("clear_avatar");
+  setAvatar(state.me.id, null);
+  renderPhotoField();
+}));
+
 // ---- events from the node ----
+
+listen("profile:photo", ({ payload }) => {
+  setAvatar(payload.id, payload.hash);
+  if (payload.id === state.me?.id) renderPhotoField();
+});
 
 listen("chat:message", ({ payload: m }) => {
   if (m.server_id === state.current && state.view === "chat") {
@@ -660,6 +742,8 @@ window.addEventListener("DOMContentLoaded", async () => {
     $("toggle-members").setAttribute("aria-pressed", "false");
   }
   state.me = await call("whoami");
+  for (const a of await call("avatars")) state.avatars.set(a.id, a.hash);
+  if (state.me.avatar) state.avatars.set(state.me.id, state.me.avatar);
   renderMe();
   state.current = localStorage.getItem("beacon.server") || null;
   await loadServers();
