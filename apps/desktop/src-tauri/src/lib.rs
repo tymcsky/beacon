@@ -213,8 +213,10 @@ fn open_dm(node: State<'_, Node>, peer_id: String) -> CmdResult<DmDto> {
 
 /// Deletes a conversation from this device.
 #[tauri::command]
-fn close_dm(node: State<'_, Node>, dm_id: String) -> CmdResult<()> {
-    node.close_dm(server_id(&dm_id)?).map_err(err)
+fn close_dm(app: tauri::AppHandle, node: State<'_, Node>, dm_id: String) -> CmdResult<()> {
+    node.close_dm(server_id(&dm_id)?).map_err(err)?;
+    app.state::<activity::Activity>().forget(&app, &dm_id);
+    Ok(())
 }
 
 #[derive(Serialize, Clone)]
@@ -573,8 +575,11 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
             };
             let sent = match event {
                 Event::Message(m) => {
-                    app.state::<activity::Activity>()
-                        .on_message(&app, &node, &m);
+                    let activity = app.state::<activity::Activity>();
+                    activity.on_message(&app, &node, &m);
+                    if node.is_dm(m.server) && m.author != node.id() {
+                        activity.on_direct_message(&app, &m, &m.server.to_string());
+                    }
                     app.emit("chat:message", MessageDto::new(&node, m))
                 }
                 Event::Call(e) => {
