@@ -46,7 +46,7 @@ impl ServerDto {
             id: s.id.to_string(),
             online: node.online_peers(s.id),
             owned: s.is_owned_by(&node.id()),
-            name: s.name,
+            name: beacon_core::display_safe(&s.name, beacon_net::MAX_SERVER_NAME_CHARS),
         }
     }
 }
@@ -77,8 +77,8 @@ impl MessageDto {
             server_id: m.server.to_string(),
             author_id: m.author.to_string(),
             mine: m.author == node.id(),
-            author_name: m.author_name,
-            body: m.body,
+            author_name: beacon_core::display_safe(&m.author_name, beacon_core::MAX_NAME_CHARS),
+            body: beacon_core::body_safe(&m.body),
             sent_at_ms: m.sent_at_ms,
             attachments: m.attachments.into_iter().map(Into::into).collect(),
             previews: m.previews.into_iter().map(Into::into).collect(),
@@ -206,7 +206,7 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
                     "server:deleted",
                     DeletedDto {
                         server_id: server.to_string(),
-                        name,
+                        name: beacon_core::display_safe(&name, beacon_net::MAX_SERVER_NAME_CHARS),
                     },
                 ),
                 Event::Peers { server, online } => app.emit(
@@ -222,6 +222,25 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
             }
         }
     });
+}
+
+/// True for Beacon's own pages (and the dev server in `cargo tauri dev`).
+/// Everything else is refused: chat content must never be able to move the
+/// window, which can call Beacon's commands, to another site.
+fn is_app_url(url: &tauri::Url) -> bool {
+    let ok = match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "http" | "https" => {
+            url.host_str() == Some("tauri.localhost")
+                || (cfg!(dev) && matches!(url.host_str(), Some("localhost" | "127.0.0.1")))
+        }
+        "about" => url.as_str() == "about:blank",
+        _ => false,
+    };
+    if !ok {
+        tracing::warn!(%url, "blocked navigation away from Beacon");
+    }
+    ok
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -240,6 +259,23 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol(media::SCHEME, media::protocol)
         .setup(move |app| {
+            // The window is made here rather than from the config alone, to
+            // lock it down: it never leaves Beacon's own pages and never
+            // opens other windows. Links open in the default browser.
+            let config = app
+                .config()
+                .app
+                .windows
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("no window in the config"))?;
+            tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
+                .on_navigation(is_app_url)
+                .on_new_window(|url, _| {
+                    tracing::warn!(%url, "blocked a new window");
+                    tauri::webview::NewWindowResponse::Deny
+                })
+                .build()?;
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             match log_file.open(&dir) {
