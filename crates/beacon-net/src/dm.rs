@@ -230,9 +230,10 @@ impl Node {
         // A repair, if any, is in our doc now and goes out with the next
         // push; only two people share it, so there is no one else to tell.
         let imported = self.store(|s| s.import(id, bytes))?;
-        for msg in imported.new_messages {
-            let _ = self.inner.events.send(Event::Message(msg));
+        for msg in &imported.new_messages {
+            let _ = self.inner.events.send(Event::Message(msg.clone()));
         }
+        self.announce_imported(id, &imported);
         Ok(())
     }
 

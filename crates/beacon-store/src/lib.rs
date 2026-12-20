@@ -22,7 +22,8 @@ use std::{
 };
 
 use beacon_core::{
-    BlobHash, ChatMessage, LegacyServerDeletion, Membership, MessageId, ModAction, ModKind,
+    ActionKind, BlobHash, ChatMessage, LegacyServerDeletion, Membership, MessageAction, MessageId,
+    ModAction, ModKind,
     Profile, PublicKey, SecretKey, Server, ServerDeletion, ServerId, ServerOwner,
 };
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
@@ -38,6 +39,9 @@ const MEMBERS: &str = "members";
 /// Map of signed [`ModAction`] records (kicks, bans, unbans), by
 /// [`ModAction::key`].
 const MODERATION: &str = "moderation";
+/// Map of signed [`MessageAction`]s (extras, edits, reactions, pins), by
+/// [`MessageAction::key`]. Versions from before it sync it along untouched.
+const ACTIONS: &str = "actions";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -53,6 +57,10 @@ pub enum Error {
     WrongServer(ServerId),
     #[error("{0} is already used by another feed")]
     IdInUse(ServerId),
+    #[error("unknown message {0}")]
+    UnknownMessage(MessageId),
+    #[error("only the person who sent a message can do that")]
+    NotAuthor,
     #[error(transparent)]
     Core(#[from] beacon_core::Error),
 }
@@ -75,6 +83,9 @@ pub struct Imported {
     /// When a peer removed or changed kick and ban records this device
     /// accepted, the update that puts them back. Send it to the other peers.
     pub mod_repair: Option<Vec<u8>>,
+    /// Valid edits, reactions, pins and message extras that this peer had
+    /// not seen before, oldest first. Their messages may not have arrived.
+    pub new_actions: Vec<MessageAction>,
 }
 
 /// Where someone stands in a server, from their join and leave records and
@@ -141,6 +152,7 @@ struct Tables {
     snapshots: &'static str,
     updates: &'static str,
     messages: &'static str,
+    actions: &'static str,
     /// The column naming the feed in each of them.
     id: &'static str,
 }
@@ -149,6 +161,7 @@ const SERVER_TABLES: Tables = Tables {
     snapshots: "feed_snapshots",
     updates: "feed_updates",
     messages: "messages",
+    actions: "actions",
     id: "server_id",
 };
 
@@ -156,27 +169,226 @@ const DM_TABLES: Tables = Tables {
     snapshots: "dm_snapshots",
     updates: "dm_updates",
     messages: "dm_messages",
+    actions: "dm_actions",
     id: "dm_id",
 };
 
-/// One server's text feed, or one direct message conversation, in memory.
-struct Feed {
-    server: ServerId,
-    /// For a direct message conversation, the only two people whose
-    /// messages it may hold.
-    pair: Option<[PublicKey; 2]>,
-    /// Everyone who wrote a valid message here.
-    authors: HashSet<PublicKey>,
-    doc: LoroDoc,
-    /// Valid messages, ordered by send time then id.
-    messages: BTreeMap<(u64, MessageId), ChatMessage>,
-    /// The encoded bytes of every valid message, by id. The doc is shared
+/// One person's reaction with one emoji, as everyone sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reaction {
+    pub emoji: String,
+    /// Who reacted with it, earliest first.
+    pub by: Vec<PublicKey>,
+}
+
+/// What a message looks like now, after its edits, reactions and pins.
+/// Every peer with the same records works out the same state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MessageState {
+    /// The current text: the newest edit's, or the original.
+    pub body: String,
+    /// When it was last edited, if ever.
+    pub edited_at_ms: Option<u64>,
+    /// The message it replies to.
+    pub reply_to: Option<MessageId>,
+    /// Who it mentions, as of the newest edit.
+    pub mentions: Vec<PublicKey>,
+    /// Reactions, in the order they were first added.
+    pub reactions: Vec<Reaction>,
+    /// Who pinned it and when, while it is pinned.
+    pub pinned: Option<(PublicKey, u64)>,
+}
+
+/// A message and its current state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedMessage {
+    pub message: ChatMessage,
+    pub state: MessageState,
+}
+
+impl MessageState {
+    /// Works out a message's state from its actions. Only its author's
+    /// extras and edits count; anyone's reactions and pins do.
+    fn of(msg: &ChatMessage, actions: &[MessageAction]) -> Self {
+        let mut state = MessageState {
+            body: msg.body.clone(),
+            ..Default::default()
+        };
+        let mine = actions.iter().filter(|a| a.by == msg.author);
+        // The author writes extras once, with the message. Should there be
+        // more than one, the first wins, so a later one can't rewrite what
+        // a message replied to.
+        if let Some(ActionKind::Extras { reply_to, mentions }) = mine
+            .clone()
+            .filter(|a| matches!(a.kind, ActionKind::Extras { .. }))
+            .min_by_key(|a| a.order())
+            .map(|a| &a.kind)
+        {
+            state.reply_to = reply_to.filter(|r| *r != msg.id);
+            state.mentions = mentions.clone();
+        }
+        let edit = mine
+            .filter(|a| match &a.kind {
+                // Text can only be emptied where media is left to show.
+                ActionKind::Edit { body, .. } => !body.is_empty() || !msg.attachments.is_empty(),
+                _ => false,
+            })
+            .max_by_key(|a| a.order());
+        if let Some(a) = edit
+            && let ActionKind::Edit { body, mentions } = &a.kind
+        {
+            state.body = body.clone();
+            state.mentions = mentions.clone();
+            state.edited_at_ms = Some(a.at_ms);
+        }
+        dedup_keys(&mut state.mentions);
+
+        // Each person's newest record per emoji decides whether they
+        // reacted with it.
+        let mut newest: HashMap<(PublicKey, &str), &MessageAction> = HashMap::new();
+        for a in actions {
+            if let ActionKind::React { emoji, .. } = &a.kind {
+                let slot = newest.entry((a.by, emoji.as_str())).or_insert(a);
+                if a.order() > slot.order() {
+                    *slot = a;
+                }
+            }
+        }
+        let mut on: Vec<&MessageAction> = newest
+            .into_values()
+            .filter(|a| matches!(a.kind, ActionKind::React { on: true, .. }))
+            .collect();
+        on.sort_by_key(|a| a.order());
+        for a in on {
+            let ActionKind::React { emoji, .. } = &a.kind else {
+                continue;
+            };
+            match state.reactions.iter_mut().find(|r| r.emoji == *emoji) {
+                Some(r) => r.by.push(a.by),
+                None => state.reactions.push(Reaction {
+                    emoji: emoji.clone(),
+                    by: vec![a.by],
+                }),
+            }
+        }
+
+        let pin = actions
+            .iter()
+            .filter(|a| matches!(a.kind, ActionKind::Pin { .. }))
+            .max_by_key(|a| a.order());
+        if let Some(a) = pin
+            && matches!(a.kind, ActionKind::Pin { pinned: true })
+        {
+            state.pinned = Some((a.by, a.at_ms));
+        }
+        state
+    }
+}
+
+fn dedup_keys(keys: &mut Vec<PublicKey>) {
+    let mut seen = std::collections::HashSet::new();
+    keys.retain(|k| seen.insert(*k));
+}
+
+/// The entries of one map in a feed's doc that this device checked.
+#[derive(Default)]
+struct Checked {
+    /// The encoded bytes of every valid entry, by key. The doc is shared
     /// with every member, so one of them can overwrite or remove another's
     /// entry; these are what the entry should hold, to put it back.
     valid: HashMap<String, Vec<u8>>,
     /// Entries already rejected, with a hash of the value that was checked,
     /// so they are checked again only if they change.
     rejected: HashMap<String, [u8; 32]>,
+}
+
+impl Checked {
+    /// Decodes the entries of `map` not seen yet with `decode`, which
+    /// returns `None` for invalid ones. Returns the valid new entries,
+    /// with their bytes, and the keys of valid entries a peer overwrote or
+    /// removed. The caller records the new entries with
+    /// [`Checked::accept`].
+    fn scan<T>(
+        &mut self,
+        map: &loro::LoroMap,
+        decode: impl Fn(&str, &[u8]) -> Option<T>,
+    ) -> (Vec<(T, Vec<u8>)>, Vec<String>) {
+        let (mut new, mut damaged) = (Vec::new(), Vec::new());
+        let LoroValue::Map(map) = map.get_value() else {
+            return (new, damaged);
+        };
+        for (key, value) in map.iter() {
+            let bytes = match value {
+                LoroValue::Binary(b) => Some(b.as_slice()),
+                _ => None,
+            };
+            if let Some(good) = self.valid.get(key) {
+                if bytes != Some(good.as_slice()) {
+                    damaged.push(key.clone());
+                }
+                continue;
+            }
+            let digest = *blake3::hash(bytes.unwrap_or_default()).as_bytes();
+            if self.rejected.get(key) == Some(&digest) {
+                continue;
+            }
+            match bytes.and_then(|b| decode(key, b)) {
+                Some(item) => new.push((item, bytes.unwrap_or_default().to_vec())),
+                None => {
+                    self.rejected.insert(key.clone(), digest);
+                }
+            }
+        }
+        // Entries removed outright.
+        for key in self.valid.keys() {
+            if !map.contains_key(key) {
+                damaged.push(key.clone());
+            }
+        }
+        (new, damaged)
+    }
+
+    /// Records a valid entry. Returns false if it was already known.
+    fn accept(&mut self, key: String, bytes: Vec<u8>) -> bool {
+        if self.valid.contains_key(&key) {
+            return false;
+        }
+        self.rejected.remove(&key);
+        self.valid.insert(key, bytes);
+        true
+    }
+
+    /// Writes the valid bytes back into tampered entries of `map`.
+    fn repair(&self, map: &loro::LoroMap, damaged: &[String]) -> Result<()> {
+        for key in damaged {
+            if let Some(bytes) = self.valid.get(key) {
+                map.insert(key, bytes.clone())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One server's text feed, or one direct message conversation, in memory.
+struct Feed {
+    server: ServerId,
+    /// For a direct message conversation, the only two people whose
+    /// messages and actions it may hold.
+    pair: Option<[PublicKey; 2]>,
+    /// Everyone who wrote a valid message here.
+    authors: HashSet<PublicKey>,
+    doc: LoroDoc,
+    /// Valid messages, ordered by send time then id.
+    messages: BTreeMap<(u64, MessageId), ChatMessage>,
+    /// When each valid message was sent, to find it in `messages`.
+    sent_at: HashMap<MessageId, u64>,
+    /// The checked entries of the [`MESSAGES`] map.
+    message_entries: Checked,
+    /// Valid actions, by the message they act on. Kept even when that
+    /// message hasn't arrived yet.
+    actions: HashMap<MessageId, Vec<MessageAction>>,
+    /// The checked entries of the [`ACTIONS`] map.
+    action_entries: Checked,
     /// Version already written to sqlite.
     saved: VersionVector,
 }
@@ -186,8 +398,12 @@ struct Feed {
 struct Scan {
     /// Valid messages not seen before, oldest first.
     new: Vec<ChatMessage>,
-    /// Ids of valid messages whose entry a peer overwrote or removed.
+    /// Valid actions not seen before, oldest first.
+    new_actions: Vec<MessageAction>,
+    /// Keys of valid messages whose entry a peer overwrote or removed.
     damaged: Vec<String>,
+    /// Keys of valid actions whose entry a peer overwrote or removed.
+    damaged_actions: Vec<String>,
 }
 
 impl Feed {
@@ -198,8 +414,10 @@ impl Feed {
             authors: HashSet::new(),
             doc: LoroDoc::new(),
             messages: BTreeMap::new(),
-            valid: HashMap::new(),
-            rejected: HashMap::new(),
+            sent_at: HashMap::new(),
+            message_entries: Checked::default(),
+            actions: HashMap::new(),
+            action_entries: Checked::default(),
             saved: VersionVector::default(),
         }
     }
@@ -207,65 +425,64 @@ impl Feed {
     /// Adds a message known to be valid (from this device's own records).
     /// Returns false if it was already known.
     fn remember(&mut self, msg: ChatMessage, bytes: Vec<u8>) -> bool {
-        let key = msg.id.to_string();
-        if self.valid.contains_key(&key) {
+        if !self.message_entries.accept(msg.id.to_string(), bytes) {
             return false;
         }
-        self.rejected.remove(&key);
-        self.valid.insert(key, bytes);
+        self.sent_at.insert(msg.id, msg.sent_at_ms);
         self.authors.insert(msg.author);
         self.messages.insert((msg.sent_at_ms, msg.id), msg);
         true
     }
 
+    /// Adds an action known to be valid. Returns false if it was already
+    /// known.
+    fn remember_action(&mut self, action: MessageAction, bytes: Vec<u8>) -> bool {
+        if !self.action_entries.accept(action.key(), bytes) {
+            return false;
+        }
+        self.actions.entry(action.target).or_default().push(action);
+        true
+    }
+
     /// Scans the doc for entries not seen yet, keeps the valid ones, and
-    /// notes valid messages whose entry was tampered with.
+    /// notes valid entries that were tampered with.
     fn scan(&mut self) -> Scan {
         let mut out = Scan::default();
-        let LoroValue::Map(map) = self.doc.get_map(MESSAGES).get_value() else {
-            return out;
-        };
-        for (key, value) in map.iter() {
-            let bytes = match value {
-                LoroValue::Binary(b) => Some(b.as_slice()),
-                _ => None,
-            };
-            if let Some(good) = self.valid.get(key) {
-                if bytes != Some(good.as_slice()) {
-                    out.damaged.push(key.clone());
-                }
-                continue;
-            }
-            let digest = *blake3::hash(bytes.unwrap_or_default()).as_bytes();
-            if self.rejected.get(key) == Some(&digest) {
-                continue;
-            }
-            // Peers can put anything in the doc. Keep only entries that are
-            // signed messages for this server, stored under their own id,
-            // and in a direct message conversation, by one of its two people.
-            let msg = bytes
-                .and_then(|b| ChatMessage::from_bytes(b).ok())
-                .filter(|m| m.server == self.server && m.id.to_string() == *key)
-                .filter(|m| self.pair.is_none_or(|pair| pair.contains(&m.author)));
-            match msg {
-                Some(msg) => {
-                    let bytes = bytes.unwrap_or_default().to_vec();
-                    if self.remember(msg.clone(), bytes) {
-                        out.new.push(msg);
-                    }
-                }
-                None => {
-                    self.rejected.insert(key.clone(), digest);
-                }
-            }
-        }
-        // Entries removed outright.
-        for key in self.valid.keys() {
-            if !map.contains_key(key) {
-                out.damaged.push(key.clone());
+        let server = self.server;
+        let pair = self.pair;
+        // Peers can put anything in the doc. Keep only entries that are
+        // signed messages for this server, stored under their own id,
+        // and in a direct message conversation, by one of its two people.
+        let (new, damaged) = self
+            .message_entries
+            .scan(&self.doc.get_map(MESSAGES), |key, b| {
+                ChatMessage::from_bytes(b)
+                    .ok()
+                    .filter(|m| m.server == server && m.id.to_string() == *key)
+                    .filter(|m| pair.is_none_or(|p| p.contains(&m.author)))
+            });
+        out.damaged = damaged;
+        for (msg, bytes) in new {
+            if self.remember(msg.clone(), bytes) {
+                out.new.push(msg);
             }
         }
         out.new.sort_by_key(|m| (m.sent_at_ms, m.id));
+        let (new, damaged) = self
+            .action_entries
+            .scan(&self.doc.get_map(ACTIONS), |key, b| {
+                MessageAction::from_bytes(b)
+                    .ok()
+                    .filter(|a| a.server == server && a.key() == *key)
+                    .filter(|a| pair.is_none_or(|p| p.contains(&a.by)))
+            });
+        out.damaged_actions = damaged;
+        for (action, bytes) in new {
+            if self.remember_action(action.clone(), bytes) {
+                out.new_actions.push(action);
+            }
+        }
+        out.new_actions.sort_by_key(|a| a.order());
         out
     }
 
@@ -279,19 +496,106 @@ impl Feed {
         }
     }
 
-    fn repair(&mut self, damaged: &[String]) -> Result<Option<Vec<u8>>> {
-        if damaged.is_empty() {
+    fn repair(&mut self, scan: &Scan) -> Result<Option<Vec<u8>>> {
+        if scan.damaged.is_empty() && scan.damaged_actions.is_empty() {
             return Ok(None);
         }
         let before = self.doc.oplog_vv();
-        let map = self.doc.get_map(MESSAGES);
-        for key in damaged {
-            if let Some(bytes) = self.valid.get(key) {
-                map.insert(key, bytes.clone())?;
-            }
-        }
+        self.message_entries
+            .repair(&self.doc.get_map(MESSAGES), &scan.damaged)?;
+        self.action_entries
+            .repair(&self.doc.get_map(ACTIONS), &scan.damaged_actions)?;
         self.doc.commit();
         Ok(Some(self.doc.export(ExportMode::updates(&before))?))
+    }
+
+    /// A message and its current state.
+    fn get(&self, id: MessageId) -> Option<FeedMessage> {
+        let at = *self.sent_at.get(&id)?;
+        let message = self.messages.get(&(at, id))?.clone();
+        Some(self.with_state(message))
+    }
+
+    fn with_state(&self, message: ChatMessage) -> FeedMessage {
+        let actions = self
+            .actions
+            .get(&message.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        FeedMessage {
+            state: MessageState::of(&message, actions),
+            message,
+        }
+    }
+}
+
+/// A search of chat history. Words must all appear in a message's text or
+/// its attachments' names, in any case. `from:name` keeps messages whose
+/// author's name contains `name`, `has:media` (or `has:image`,
+/// `has:video`, `has:link`) ones with that, and `is:pinned` pinned ones.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SearchQuery {
+    pub words: Vec<String>,
+    pub from: Option<String>,
+    pub has: Vec<String>,
+    pub pinned: bool,
+}
+
+impl SearchQuery {
+    pub fn parse(q: &str) -> Self {
+        let mut out = Self::default();
+        for token in q.split_whitespace() {
+            let lower = token.to_lowercase();
+            if let Some(name) = lower.strip_prefix("from:").filter(|n| !n.is_empty()) {
+                out.from = Some(name.trim_start_matches('@').to_string());
+            } else if let Some(what) = lower.strip_prefix("has:").filter(|n| !n.is_empty()) {
+                out.has.push(what.to_string());
+            } else if lower == "is:pinned" {
+                out.pinned = true;
+            } else {
+                out.words.push(lower);
+            }
+        }
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty() && self.from.is_none() && self.has.is_empty() && !self.pinned
+    }
+
+    pub fn matches(&self, m: &FeedMessage) -> bool {
+        let msg = &m.message;
+        if self.pinned && m.state.pinned.is_none() {
+            return false;
+        }
+        if let Some(from) = &self.from
+            && !msg.author_name.to_lowercase().contains(from.as_str())
+        {
+            return false;
+        }
+        for what in &self.has {
+            let ok = match what.as_str() {
+                "media" | "file" | "attachment" => !msg.attachments.is_empty(),
+                "image" | "photo" | "gif" => {
+                    msg.attachments.iter().any(|a| a.mime.starts_with("image/"))
+                }
+                "video" => msg.attachments.iter().any(|a| a.mime.starts_with("video/")),
+                "link" => !msg.previews.is_empty() || m.state.body.contains("://"),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if self.words.is_empty() {
+            return true;
+        }
+        let mut text = m.state.body.to_lowercase();
+        for a in &msg.attachments {
+            text.push(' ');
+            text.push_str(&a.name.to_lowercase());
+        }
+        self.words.iter().all(|w| text.contains(w.as_str()))
     }
 }
 
@@ -361,6 +665,12 @@ impl Store {
                  data       BLOB NOT NULL,
                  PRIMARY KEY (server_id, id)
              );
+             CREATE TABLE IF NOT EXISTS actions (
+                 server_id  BLOB NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+                 id         BLOB NOT NULL,
+                 data       BLOB NOT NULL,
+                 PRIMARY KEY (server_id, id)
+             );
              CREATE TABLE IF NOT EXISTS deleted_servers (
                  id         BLOB PRIMARY KEY,
                  deletion   BLOB NOT NULL
@@ -386,6 +696,12 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS dm_updates_dm ON dm_updates(dm_id, seq);
              CREATE TABLE IF NOT EXISTS dm_messages (
+                 dm_id  BLOB NOT NULL REFERENCES dms(id) ON DELETE CASCADE,
+                 id     BLOB NOT NULL,
+                 data   BLOB NOT NULL,
+                 PRIMARY KEY (dm_id, id)
+             );
+             CREATE TABLE IF NOT EXISTS dm_actions (
                  dm_id  BLOB NOT NULL REFERENCES dms(id) ON DELETE CASCADE,
                  id     BLOB NOT NULL,
                  data   BLOB NOT NULL,
@@ -1036,26 +1352,40 @@ impl Store {
                     feed.remember(msg, bytes);
                 }
             }
+            let mut stmt = self
+                .conn
+                .prepare(&format!("SELECT data FROM {} WHERE {} = ?1", t.actions, t.id))?;
+            let rows = stmt.query_map([&server.0[..]], |r| r.get::<_, Vec<u8>>(0))?;
+            for row in rows {
+                let bytes = row?;
+                if let Ok(action) = MessageAction::from_bytes(&bytes)
+                    && action.server == server
+                    && pair.is_none_or(|p| p.contains(&action.by))
+                {
+                    feed.remember_action(action, bytes);
+                }
+            }
         }
         self.feeds.insert(server, feed);
         self.scan(server)?;
         Ok(())
     }
 
-    /// Scans a feed for new and tampered messages: saves the new ones and
-    /// repairs the tampered ones. Returns the new messages and the repair.
-    fn scan(&mut self, server: ServerId) -> Result<(Vec<ChatMessage>, Option<Vec<u8>>)> {
+    /// Scans a feed for new and tampered messages and actions: saves the
+    /// new ones and repairs the tampered ones. Returns the new messages,
+    /// the new actions and the repair.
+    fn scan(&mut self, server: ServerId) -> Result<(Scan, Option<Vec<u8>>)> {
         let feed = self
             .feeds
             .get_mut(&server)
             .ok_or(Error::UnknownServer(server))?;
         let scan = feed.scan();
-        let repair = feed.repair(&scan.damaged)?;
+        let repair = feed.repair(&scan)?;
         let t = feed.tables();
-        if !scan.new.is_empty() {
+        if !scan.new.is_empty() || !scan.new_actions.is_empty() {
             let tx = self.conn.transaction()?;
             for msg in &scan.new {
-                if let Some(bytes) = feed.valid.get(&msg.id.to_string()) {
+                if let Some(bytes) = feed.message_entries.valid.get(&msg.id.to_string()) {
                     tx.execute(
                         &format!(
                             "INSERT OR IGNORE INTO {} ({}, id, data) VALUES (?1, ?2, ?3)",
@@ -1065,12 +1395,23 @@ impl Store {
                     )?;
                 }
             }
+            for action in &scan.new_actions {
+                if let Some(bytes) = feed.action_entries.valid.get(&action.key()) {
+                    tx.execute(
+                        &format!(
+                            "INSERT OR IGNORE INTO {} ({}, id, data) VALUES (?1, ?2, ?3)",
+                            t.actions, t.id
+                        ),
+                        params![&server.0[..], &action.id.0[..], bytes],
+                    )?;
+                }
+            }
             tx.commit()?;
         }
         if repair.is_some() {
             self.persist(server)?;
         }
-        Ok((scan.new, repair))
+        Ok((scan, repair))
     }
 
     /// Writes what changed in a feed since the last save.
@@ -1127,12 +1468,36 @@ impl Store {
     /// Adds a message written on this device. Returns the CRDT update to
     /// broadcast to the other peers.
     pub fn append(&mut self, msg: &ChatMessage) -> Result<Vec<u8>> {
+        self.append_with(msg, None)
+    }
+
+    /// Adds a message written on this device together with its extras
+    /// (what it replies to, who it mentions), in one update so peers get
+    /// both at once. Returns the CRDT update to broadcast.
+    pub fn append_with(
+        &mut self,
+        msg: &ChatMessage,
+        extras: Option<&MessageAction>,
+    ) -> Result<Vec<u8>> {
         msg.verify()?;
+        if let Some(a) = extras {
+            a.verify()?;
+            if a.target != msg.id
+                || a.by != msg.author
+                || a.server != msg.server
+                || !matches!(a.kind, ActionKind::Extras { .. })
+            {
+                return Err(beacon_core::Error::BadSignature.into());
+            }
+        }
         let feed = self.feed(msg.server)?;
         let before = feed.doc.oplog_vv();
         feed.doc
             .get_map(MESSAGES)
             .insert(&msg.id.to_string(), msg.to_bytes())?;
+        if let Some(a) = extras {
+            feed.doc.get_map(ACTIONS).insert(&a.key(), a.to_bytes())?;
+        }
         feed.doc.commit();
         let update = feed.doc.export(ExportMode::updates(&before))?;
         self.scan(msg.server)?;
@@ -1148,7 +1513,7 @@ impl Store {
         let status = feed.doc.import(bytes)?;
         let pending = status.pending.is_some();
         let members_changed = counts(&feed.doc) != before;
-        let (new_messages, repair) = self.scan(server)?;
+        let (scan, repair) = self.scan(server)?;
         let mod_repair = if members_changed {
             self.repair_moderation(server)?
         } else {
@@ -1156,7 +1521,8 @@ impl Store {
         };
         self.persist(server)?;
         Ok(Imported {
-            new_messages,
+            new_messages: scan.new,
+            new_actions: scan.new_actions,
             pending,
             repair,
             members_changed,
@@ -1188,6 +1554,41 @@ impl Store {
         feed.doc.commit();
         let update = feed.doc.export(ExportMode::updates(&before))?;
         self.save_mod_action(action)?;
+        self.persist(action.server)?;
+        Ok(update)
+    }
+
+    /// Adds an edit, reaction or pin made on this device. Returns the CRDT
+    /// update to broadcast to the other peers.
+    ///
+    /// Edits are refused unless this device has the message and the edit
+    /// is by its author. Peers check the same when they work out a
+    /// message's state, so a forged edit changes nothing anywhere.
+    pub fn act(&mut self, action: &MessageAction) -> Result<Vec<u8>> {
+        action.verify()?;
+        let feed = self.feed(action.server)?;
+        let target = feed
+            .get(action.target)
+            .ok_or(Error::UnknownMessage(action.target))?;
+        match &action.kind {
+            ActionKind::Extras { .. } => return Err(Error::NotAuthor),
+            ActionKind::Edit { body, .. } => {
+                if target.message.author != action.by {
+                    return Err(Error::NotAuthor);
+                }
+                if body.is_empty() && target.message.attachments.is_empty() {
+                    return Err(beacon_core::Error::EmptyBody.into());
+                }
+            }
+            _ => {}
+        }
+        let before = feed.doc.oplog_vv();
+        feed.doc
+            .get_map(ACTIONS)
+            .insert(&action.key(), action.to_bytes())?;
+        feed.doc.commit();
+        let update = feed.doc.export(ExportMode::updates(&before))?;
+        self.scan(action.server)?;
         self.persist(action.server)?;
         Ok(update)
     }
@@ -1363,6 +1764,94 @@ impl Store {
         }
         out.sort_by_key(|e| e.name.to_lowercase());
         Ok(out)
+    }
+
+    /// A time for a new action on message `target`: `now`, or later than
+    /// every action on it this device has seen, so the new one wins over
+    /// them even if a clock is off (e.g. unpinning what a friend whose
+    /// clock runs ahead just pinned).
+    pub fn next_action_time(
+        &mut self,
+        server: ServerId,
+        target: MessageId,
+        now: u64,
+    ) -> Result<u64> {
+        let feed = self.feed(server)?;
+        let last = feed
+            .actions
+            .get(&target)
+            .into_iter()
+            .flatten()
+            .map(|a| a.at_ms + 1)
+            .max();
+        Ok(now.max(last.unwrap_or(0)))
+    }
+
+    /// A message and its current state, if this device has it.
+    pub fn message(&mut self, server: ServerId, id: MessageId) -> Result<Option<FeedMessage>> {
+        Ok(self.feed(server)?.get(id))
+    }
+
+    /// Up to `limit` of the newest messages with their current state,
+    /// oldest first.
+    pub fn history(&mut self, server: ServerId, limit: usize) -> Result<Vec<FeedMessage>> {
+        let feed = self.feed(server)?;
+        let skip = feed.messages.len().saturating_sub(limit);
+        Ok(feed
+            .messages
+            .values()
+            .skip(skip)
+            .map(|m| feed.with_state(m.clone()))
+            .collect())
+    }
+
+    /// The pinned messages of a server, most recently pinned first.
+    pub fn pinned(&mut self, server: ServerId) -> Result<Vec<FeedMessage>> {
+        let feed = self.feed(server)?;
+        let mut out: Vec<FeedMessage> = feed
+            .actions
+            .keys()
+            .filter_map(|id| feed.get(*id))
+            .filter(|m| m.state.pinned.is_some())
+            .collect();
+        out.sort_by_key(|m| std::cmp::Reverse(m.state.pinned.map(|(_, at)| at)));
+        Ok(out)
+    }
+
+    /// Searches the history on this device, in one server or in all of
+    /// them, newest first. See [`SearchQuery`] for what a query can say.
+    pub fn search(
+        &mut self,
+        server: Option<ServerId>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<FeedMessage>> {
+        let query = SearchQuery::parse(query);
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let feeds: Vec<&Feed> = match server {
+            Some(id) => vec![self.feeds.get(&id).ok_or(Error::UnknownServer(id))?],
+            None => self.feeds.values().collect(),
+        };
+        let mut hits = Vec::new();
+        for feed in feeds {
+            // Newest first, so each feed stops once it has `limit` hits.
+            let mut found = 0;
+            for msg in feed.messages.values().rev() {
+                if found >= limit {
+                    break;
+                }
+                let m = feed.with_state(msg.clone());
+                if query.matches(&m) {
+                    hits.push(m);
+                    found += 1;
+                }
+            }
+        }
+        hits.sort_by_key(|m| std::cmp::Reverse((m.message.sent_at_ms, m.message.id)));
+        hits.truncate(limit);
+        Ok(hits)
     }
 
     /// Adds a join or leave record written on this device. Returns the CRDT
@@ -2003,5 +2492,276 @@ mod tests {
         let left = Membership::new(&friend, s.id, "pal", false, 2).unwrap();
         store.record_membership(&left).unwrap();
         assert!(!store.shares_server(&friend.public()).unwrap());
+    }
+
+    fn act(key: &SecretKey, m: &ChatMessage, kind: ActionKind, t: u64) -> MessageAction {
+        MessageAction::new(key, m.server, m.id, kind, t).unwrap()
+    }
+
+    fn edit(body: &str) -> ActionKind {
+        ActionKind::Edit {
+            body: body.into(),
+            mentions: vec![],
+        }
+    }
+
+    fn react(emoji: &str, on: bool) -> ActionKind {
+        ActionKind::React {
+            emoji: emoji.into(),
+            on,
+        }
+    }
+
+    /// Two peers on one server, each with its own key.
+    fn pair() -> (Store, Store, Server, SecretKey, SecretKey) {
+        let (mut a, mut b) = (
+            Store::open_in_memory().unwrap(),
+            Store::open_in_memory().unwrap(),
+        );
+        let s = server(&mut a);
+        b.add_server(&s).unwrap();
+        let (ka, kb) = (a.secret_key().unwrap(), b.secret_key().unwrap());
+        (a, b, s, ka, kb)
+    }
+
+    fn sync(a: &mut Store, b: &mut Store, s: ServerId) {
+        let to_b = a.export_since(s, &b.version(s).unwrap()).unwrap();
+        let to_a = b.export_since(s, &a.version(s).unwrap()).unwrap();
+        if !to_b.is_empty() {
+            b.import(s, &to_b).unwrap();
+        }
+        if !to_a.is_empty() {
+            a.import(s, &to_a).unwrap();
+        }
+    }
+
+    fn state(st: &mut Store, s: ServerId, id: MessageId) -> MessageState {
+        st.message(s, id).unwrap().unwrap().state
+    }
+
+    #[test]
+    fn edits_and_reactions_merge_offline() {
+        let (mut a, mut b, s, ka, kb) = pair();
+        let m = msg(&ka, &s, "gg ez", 1);
+        let u = a.append(&m).unwrap();
+        b.import(s.id, &u).unwrap();
+        // Apart: Alice edits twice; both react, Bob twice with one emoji
+        // then takes one back.
+        a.act(&act(&ka, &m, edit("gg"), 10)).unwrap();
+        a.act(&act(&ka, &m, edit("gg wp"), 20)).unwrap();
+        a.act(&act(&ka, &m, react("🔥", true), 11)).unwrap();
+        b.act(&act(&kb, &m, react("🔥", true), 12)).unwrap();
+        b.act(&act(&kb, &m, react("😂", true), 13)).unwrap();
+        b.act(&act(&kb, &m, react("😂", false), 14)).unwrap();
+        b.act(&act(&kb, &m, ActionKind::Pin { pinned: true }, 15))
+            .unwrap();
+        sync(&mut a, &mut b, s.id);
+        let st = state(&mut a, s.id, m.id);
+        assert_eq!(st, state(&mut b, s.id, m.id));
+        assert_eq!(st.body, "gg wp");
+        assert_eq!(st.edited_at_ms, Some(20));
+        assert_eq!(
+            st.reactions,
+            vec![Reaction {
+                emoji: "🔥".into(),
+                by: vec![ka.public(), kb.public()]
+            }]
+        );
+        assert_eq!(st.pinned, Some((kb.public(), 15)));
+        // The original stays signed and untouched underneath.
+        assert_eq!(a.message(s.id, m.id).unwrap().unwrap().message, m);
+        // Alice unpins it; then nothing is pinned anywhere.
+        let u = a
+            .act(&act(&ka, &m, ActionKind::Pin { pinned: false }, 30))
+            .unwrap();
+        b.import(s.id, &u).unwrap();
+        assert!(b.pinned(s.id).unwrap().is_empty());
+        assert_eq!(state(&mut b, s.id, m.id).pinned, None);
+    }
+
+    #[test]
+    fn only_the_author_can_edit() {
+        let (mut a, mut b, s, ka, kb) = pair();
+        let m = msg(&ka, &s, "original", 1);
+        let u = a.append(&m).unwrap();
+        b.import(s.id, &u).unwrap();
+        assert!(matches!(
+            b.act(&act(&kb, &m, edit("hijacked"), 5)),
+            Err(Error::NotAuthor)
+        ));
+        // Written into the doc anyway, it changes nothing for anyone.
+        let before = a.version(s.id).unwrap();
+        let forged = act(&kb, &m, edit("hijacked"), 5);
+        let feed = b.feed(s.id).unwrap();
+        feed.doc
+            .get_map(ACTIONS)
+            .insert(&forged.key(), forged.to_bytes())
+            .unwrap();
+        feed.doc.commit();
+        let fake_extras = act(
+            &kb,
+            &m,
+            ActionKind::Extras {
+                reply_to: Some(MessageId::random()),
+                mentions: vec![kb.public()],
+            },
+            0,
+        );
+        feed.doc
+            .get_map(ACTIONS)
+            .insert(&fake_extras.key(), fake_extras.to_bytes())
+            .unwrap();
+        feed.doc.commit();
+        let update = b.export_since(s.id, &before).unwrap();
+        a.import(s.id, &update).unwrap();
+        for st in [state(&mut a, s.id, m.id), state(&mut b, s.id, m.id)] {
+            assert_eq!(st.body, "original");
+            assert_eq!(st.edited_at_ms, None);
+            assert_eq!(st.reply_to, None);
+            assert!(st.mentions.is_empty());
+        }
+        // A text-only message can't be edited to nothing.
+        assert!(a.act(&act(&ka, &m, edit("   "), 6)).is_err());
+    }
+
+    #[test]
+    fn replies_and_mentions_travel_with_the_message() {
+        let (mut a, mut b, s, ka, kb) = pair();
+        let first = msg(&kb, &s, "who's on?", 1);
+        let u = b.append(&first).unwrap();
+        a.import(s.id, &u).unwrap();
+        let reply = msg(&ka, &s, "@bob me", 2);
+        let extras = act(
+            &ka,
+            &reply,
+            ActionKind::Extras {
+                reply_to: Some(first.id),
+                mentions: vec![kb.public(), kb.public()],
+            },
+            2,
+        );
+        let u = a.append_with(&reply, Some(&extras)).unwrap();
+        let imported = b.import(s.id, &u).unwrap();
+        assert_eq!(imported.new_messages, vec![reply.clone()]);
+        assert_eq!(imported.new_actions, vec![extras.clone()]);
+        let st = state(&mut b, s.id, reply.id);
+        assert_eq!(st.reply_to, Some(first.id));
+        assert_eq!(st.mentions, vec![kb.public()]);
+        // Extras must belong to the message they come with.
+        let wrong = act(
+            &ka,
+            &first,
+            ActionKind::Extras {
+                reply_to: None,
+                mentions: vec![],
+            },
+            3,
+        );
+        assert!(a.append_with(&msg(&ka, &s, "x", 3), Some(&wrong)).is_err());
+        // An edit replaces who is mentioned.
+        let u = a
+            .act(&act(
+                &ka,
+                &reply,
+                ActionKind::Edit {
+                    body: "me".into(),
+                    mentions: vec![],
+                },
+                9,
+            ))
+            .unwrap();
+        b.import(s.id, &u).unwrap();
+        let st = state(&mut b, s.id, reply.id);
+        assert!(st.mentions.is_empty());
+        assert_eq!(st.reply_to, Some(first.id));
+    }
+
+    #[test]
+    fn actions_before_their_message_wait_for_it() {
+        let (mut a, mut b, s, ka, kb) = pair();
+        let m = msg(&ka, &s, "hi", 1);
+        a.append(&m).unwrap();
+        // Bob reacts to a message he only has from a third peer, then that
+        // reaction reaches Alice's other device before the message does.
+        let mut c = Store::open_in_memory().unwrap();
+        c.add_server(&s).unwrap();
+        sync(&mut a, &mut b, s.id);
+        b.act(&act(&kb, &m, react("👋", true), 2)).unwrap();
+        let reaction_only = {
+            let feed = b.feed(s.id).unwrap();
+            let r = feed.actions.get(&m.id).unwrap()[0].clone();
+            r.to_bytes()
+        };
+        let feed = c.feed(s.id).unwrap();
+        feed.doc
+            .get_map(ACTIONS)
+            .insert(
+                &MessageAction::from_bytes(&reaction_only).unwrap().key(),
+                reaction_only,
+            )
+            .unwrap();
+        feed.doc.commit();
+        assert!(c.message(s.id, m.id).unwrap().is_none());
+        sync(&mut a, &mut c, s.id);
+        assert_eq!(state(&mut c, s.id, m.id).reactions[0].by, vec![kb.public()]);
+    }
+
+    #[test]
+    fn tampered_actions_are_repaired_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.db");
+        let (mut a, _, s, ka, _) = pair();
+        let m = msg(&ka, &s, "hi", 1);
+        a.append(&m).unwrap();
+        let e = act(&ka, &m, edit("hello"), 2);
+        a.act(&e).unwrap();
+        {
+            let mut b = Store::open(&path).unwrap();
+            b.add_server(&s).unwrap();
+            sync(&mut a, &mut b, s.id);
+            assert_eq!(state(&mut b, s.id, m.id).body, "hello");
+            // Someone wipes the edit.
+            let before = b.version(s.id).unwrap();
+            let feed = a.feed(s.id).unwrap();
+            feed.doc.get_map(ACTIONS).delete(&e.key()).unwrap();
+            feed.doc.commit();
+            let attack = a.export_since(s.id, &before).unwrap();
+            let imported = b.import(s.id, &attack).unwrap();
+            assert!(imported.repair.is_some());
+            assert_eq!(state(&mut b, s.id, m.id).body, "hello");
+        }
+        let mut b = Store::open(&path).unwrap();
+        assert_eq!(state(&mut b, s.id, m.id).body, "hello");
+    }
+
+    #[test]
+    fn search_finds_current_text() {
+        let (mut a, _, s, ka, _) = pair();
+        let kb = SecretKey::generate();
+        let m1 = ChatMessage::new(&ka, s.id, "alice", "Valorant at 9?", 1).unwrap();
+        let m2 = ChatMessage::new(&kb, s.id, "bob", "can't tonight", 2).unwrap();
+        let m3 = ChatMessage::new(&kb, s.id, "bob", "valorant tomorrow", 3).unwrap();
+        for m in [&m1, &m2, &m3] {
+            a.append(m).unwrap();
+        }
+        let ids = |r: Vec<FeedMessage>| r.into_iter().map(|m| m.message.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(a.search(Some(s.id), "VALORANT", 10).unwrap()),
+            [m3.id, m1.id]
+        );
+        assert_eq!(
+            ids(a.search(None, "valorant from:bob", 10).unwrap()),
+            [m3.id]
+        );
+        assert_eq!(ids(a.search(Some(s.id), "valorant", 1).unwrap()), [m3.id]);
+        assert!(a.search(Some(s.id), "   ", 10).unwrap().is_empty());
+        // Edits are searched, not the original text.
+        a.act(&act(&ka, &m1, edit("Apex at 9?"), 5)).unwrap();
+        assert_eq!(ids(a.search(Some(s.id), "valorant", 10).unwrap()), [m3.id]);
+        assert_eq!(ids(a.search(Some(s.id), "apex", 10).unwrap()), [m1.id]);
+        a.act(&act(&kb, &m2, ActionKind::Pin { pinned: true }, 6))
+            .unwrap();
+        assert_eq!(ids(a.search(Some(s.id), "is:pinned", 10).unwrap()), [m2.id]);
+        assert_eq!(ids(a.pinned(s.id).unwrap()), [m2.id]);
     }
 }

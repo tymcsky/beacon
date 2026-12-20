@@ -49,14 +49,16 @@ use tracing::{debug, warn};
 
 pub mod avatar;
 pub mod call;
+pub mod chat;
 pub mod dm;
 pub mod friends;
 pub mod media;
 mod preview;
-pub use beacon_store::{Dm, Friend, RosterEntry, Standing};
+pub use beacon_store::{Dm, FeedMessage, Friend, MessageState, Reaction, RosterEntry, Standing};
 pub use call::{
     CALL_ALPN, Call, CallEvent, CallPeer, MediaSink, MediaState, Track, TrackInfo, VideoFrame,
 };
+pub use chat::{MAX_SEARCH_RESULTS, MentionReason};
 pub use dm::DM_ALPN;
 pub use friends::FriendCode;
 pub use media::{MEDIA_ALPN, MediaProgress};
@@ -98,6 +100,15 @@ pub enum Event {
     DmDelivered { dm: ServerId },
     /// Our friend list changed.
     Friends,
+    /// A message was edited, reacted to, pinned or unpinned, by us or by a
+    /// peer. Carries its new state.
+    MessageChanged(FeedMessage),
+    /// A message from someone else mentions us, replies to us, or says
+    /// @everyone or @here. Sent once, after its [`Event::Message`].
+    Mention {
+        message: ChatMessage,
+        reason: MentionReason,
+    },
     /// The number of directly connected peers in a server changed.
     Peers { server: ServerId, online: usize },
     /// Something about calls changed.
@@ -850,24 +861,6 @@ impl Node {
         Ok(())
     }
 
-    /// Sends a CRDT update to whoever is online in a server. With no one
-    /// there, it goes out with the next sync instead.
-    async fn broadcast_update(&self, server: ServerId, update: Vec<u8>) {
-        let sender = self
-            .inner
-            .topics
-            .lock()
-            .unwrap()
-            .get(&server)
-            .map(|t| t.sender.clone());
-        if let Some(sender) = sender
-            && let Ok(wire) = postcard::to_stdvec(&Wire::Update(update))
-            && let Err(err) = sender.broadcast(Bytes::from(wire)).await
-        {
-            warn!(%server, "broadcast failed: {err}");
-        }
-    }
-
     /// Applies a ban on this peer that a member answered a sync with. Ignored
     /// unless it is valid: signed by someone who may moderate the server,
     /// as far as this device can tell.
@@ -947,8 +940,19 @@ impl Node {
         attachments: Vec<Attachment>,
         preview_urls: &[String],
     ) -> Result<ChatMessage> {
-        let dm = self.dm(server)?;
-        if dm.is_none() && !self.servers()?.iter().any(|s| s.id == server) {
+        self.send_message(server, body, attachments, preview_urls, None, vec![])
+            .await
+    }
+
+    /// Signs a new message, keeping its media and fetching its previews.
+    pub(crate) async fn build_message(
+        &self,
+        server: ServerId,
+        body: &str,
+        attachments: Vec<Attachment>,
+        preview_urls: &[String],
+    ) -> Result<ChatMessage> {
+        if !self.is_dm(server) && !self.servers()?.iter().any(|s| s.id == server) {
             bail!("unknown server {server}");
         }
         let name = self.display_name()?;
@@ -962,7 +966,7 @@ impl Node {
                 previews.push(p);
             }
         }
-        let msg = ChatMessage::with_media(
+        Ok(ChatMessage::with_media(
             &key,
             server,
             &name,
@@ -970,31 +974,7 @@ impl Node {
             attachments,
             previews,
             beacon_core::now_ms(),
-        )?;
-        let update = self.store(|s| s.append(&msg))?;
-        if dm.is_some() {
-            // Straight to the other person, or as soon as they are online.
-            let _ = self.inner.events.send(Event::Message(msg.clone()));
-            self.spawn_dm_sync(server);
-            return Ok(msg);
-        }
-        let sender = self
-            .inner
-            .topics
-            .lock()
-            .unwrap()
-            .get(&server)
-            .map(|t| t.sender.clone());
-        if let Some(sender) = sender {
-            let wire = postcard::to_stdvec(&Wire::Update(update))?;
-            // With no neighbors yet, the message stays local and goes out
-            // with the next sync.
-            if let Err(err) = sender.broadcast(Bytes::from(wire)).await {
-                warn!(%server, "broadcast failed: {err}");
-            }
-        }
-        let _ = self.inner.events.send(Event::Message(msg.clone()));
-        Ok(msg)
+        )?)
     }
 
     /// Stops networking. The store is closed when the last clone drops.
@@ -1134,12 +1114,12 @@ impl Node {
     fn import(&self, server: ServerId, bytes: &[u8]) -> Result<bool> {
         let imported = self.store(|s| s.import(server, bytes))?;
         let banned = self.store(|s| s.banned(server))?;
-        for msg in imported.new_messages {
+        for msg in &imported.new_messages {
             if !banned.contains(&msg.author) {
-                let _ = self.inner.events.send(Event::Message(msg));
+                let _ = self.inner.events.send(Event::Message(msg.clone()));
             }
         }
-        if let Some(repair) = imported.mod_repair {
+        if let Some(repair) = imported.mod_repair.clone() {
             // Someone removed kicks or bans we accepted: put them back.
             warn!(%server, "a peer tampered with kicks or bans; repairing them");
             let node = self.clone();
@@ -1151,6 +1131,7 @@ impl Node {
             let _ = self.inner.events.send(Event::Members { server });
             self.check_standing(server);
         }
+        self.announce_imported(server, &imported);
         if let Some(repair) = imported.repair {
             // Someone overwrote or removed messages we have: put them back
             // for everyone.

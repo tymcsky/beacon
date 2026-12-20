@@ -442,7 +442,7 @@ function renderHeader() {
     online.append(dot, n === 0 ? "Only you right now" : `${n} friend${n === 1 ? "" : "s"} online`);
   }
   online.classList.toggle("live", !!s && s.online > 0);
-  for (const id of ["invite", "server-options", "server-menu-btn", "message-input", "send", "attach"]) $(id).disabled = !s;
+  for (const id of ["invite", "server-options", "server-menu-btn", "message-input", "send", "attach", "open-search", "open-pins"]) $(id).disabled = !s;
   $("message-input").placeholder = s ? `Message ${s.name}` : "Message";
   $("stage").hidden = !s;
   $("empty").hidden = !!s;
@@ -483,6 +483,7 @@ async function selectServer(id, view) {
   // Conversations have no call.
   if (typeof CallUI !== "undefined") CallUI.onServer(currentDm() ? null : id);
   if (typeof MediaUI !== "undefined") MediaUI.onServer(id);
+  if (changed && typeof ChatUI !== "undefined") ChatUI.onServer(id);
   if (changed || !view) await loadMessages();
   if (id && state.view === "chat") $("message-input").focus();
 }
@@ -518,10 +519,13 @@ function appendMessage(m) {
   li.className = "message" + (m.mine ? " mine" : "");
   li.dataset.time = m.sent_at_ms;
   li.dataset.author = m.author_id;
+  li.dataset.id = m.id;
   noteMember(m);
 
   const prev = before ? before.previousElementSibling : list.lastElementChild;
+  // A reply always shows who sent it, under the quote.
   const grouped =
+    !m.reply_to &&
     prev &&
     prev.dataset.author === m.author_id &&
     m.sent_at_ms - Number(prev.dataset.time) < 5 * 60 * 1000;
@@ -557,6 +561,8 @@ function appendMessage(m) {
     content.append(body);
   }
   li.append(content);
+  // Replies, mentions, edits, reactions and pins.
+  if (typeof ChatUI !== "undefined") ChatUI.decorate(li, m);
 
   list.insertBefore(li, before);
   if (stick) list.scrollTop = list.scrollHeight;
@@ -753,18 +759,23 @@ $("composer").addEventListener("submit", safe(async (e) => {
   const media = typeof MediaUI !== "undefined" ? await MediaUI.takeOutgoing() : null;
   if (!body && !media?.attachments.length) return;
   input.value = "";
+  // What it replies to and who it mentions.
+  const extra = typeof ChatUI !== "undefined" ? ChatUI.takeCompose(body) : null;
   try {
     const m = await call("send_message", {
       serverId: server,
       body,
       attachments: media?.attachments ?? [],
       previews: media?.previews ?? [],
+      replyTo: extra?.replyTo ?? null,
+      mentions: extra?.mentions ?? [],
     });
     media?.sent();
     if (m.server_id === state.current) appendMessage(m);
   } catch {
     input.value = body; // keep the text and media so it can be retried
     media?.restore();
+    extra?.restore();
   }
 }));
 
