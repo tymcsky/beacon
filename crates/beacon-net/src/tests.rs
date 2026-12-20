@@ -7,7 +7,20 @@ use beacon_core::PublicKey;
 
 const WAIT: Duration = Duration::from_secs(20);
 
+/// Logs at the level the app does, so what only runs when logging is on is
+/// tested too: a deadlock inside a log line froze every call in 1.3.0.
+fn log_like_the_app() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_test_writer()
+            .try_init();
+    });
+}
+
 async fn node(dir: &tempfile::TempDir, name: &str) -> Node {
+    log_like_the_app();
     let node = Node::spawn(dir.path().join(format!("{name}.db")), NetMode::LocalOnly)
         .await
         .unwrap();
