@@ -18,7 +18,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -48,6 +48,13 @@ const VOICE_BITRATE: i32 = 64_000;
 const INITIAL_LOSS: i32 = 3;
 /// Most loss FEC is ever tuned for: beyond this FEC costs too much quality.
 const MAX_LOSS: i32 = 25;
+/// Default push-to-talk release delay.
+pub const DEFAULT_PTT_DELAY_MS: u32 = 200;
+/// After a key press, this long counts as "typing".
+const TYPING_WINDOW_MS: u64 = 150;
+/// While typing, frames with less voice probability than this are taken as
+/// key clicks.
+const TYPING_VAD: f32 = 0.7;
 /// Zero frames sent after the gate closes, so the decoder ends cleanly.
 const TAIL_FRAMES: u32 = 3;
 /// RNNoise voice probability above which a frame counts as speech.
@@ -73,6 +80,40 @@ struct Shared {
     deafened: AtomicBool,
     noise_suppression: AtomicBool,
     speaking: AtomicBool,
+    /// Push-to-talk: the mic opens only while the key is held (plus the
+    /// release delay), instead of on voice activity.
+    ptt: AtomicBool,
+    ptt_down: AtomicBool,
+    /// When the key was let go, in ms since `epoch`.
+    ptt_released_ms: AtomicU64,
+    ptt_delay_ms: AtomicU32,
+    /// When a keyboard key last went down, in ms since `epoch` (0: never).
+    typed_ms: AtomicU64,
+    epoch: Instant,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Shared {
+            mixer: Mutex::new(Mixer::default()),
+            expected_loss: AtomicI32::new(INITIAL_LOSS),
+            auto_gain: AtomicBool::new(true),
+            muted: AtomicBool::new(false),
+            deafened: AtomicBool::new(false),
+            noise_suppression: AtomicBool::new(true),
+            speaking: AtomicBool::new(false),
+            ptt: AtomicBool::new(false),
+            ptt_down: AtomicBool::new(false),
+            ptt_released_ms: AtomicU64::new(0),
+            ptt_delay_ms: AtomicU32::new(DEFAULT_PTT_DELAY_MS),
+            typed_ms: AtomicU64::new(0),
+            epoch: Instant::now(),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
 }
 
 /// A running audio engine. Stops when dropped.
@@ -169,15 +210,7 @@ impl AudioEngine {
 
     /// Like [`AudioEngine::start`], with the given devices.
     pub fn start_with(choice: DeviceChoice, on_packet: PacketSink) -> Result<(Self, AudioDevices)> {
-        let shared = Arc::new(Shared {
-            mixer: Mutex::new(Mixer::default()),
-            expected_loss: AtomicI32::new(INITIAL_LOSS),
-            auto_gain: AtomicBool::new(true),
-            muted: AtomicBool::new(false),
-            deafened: AtomicBool::new(false),
-            noise_suppression: AtomicBool::new(true),
-            speaking: AtomicBool::new(false),
-        });
+        let shared = Arc::new(Shared::new());
         let (ready_tx, ready_rx) = mpsc::channel();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let thread_shared = shared.clone();
@@ -261,6 +294,39 @@ impl AudioEngine {
     pub fn set_expected_loss(&self, percent: u8) {
         let p = (percent as i32).min(MAX_LOSS);
         self.shared.expected_loss.store(p, Ordering::Relaxed);
+    }
+
+    /// Switches between push-to-talk (`true`) and voice activity.
+    pub fn set_push_to_talk(&self, on: bool) {
+        self.shared.ptt.store(on, Ordering::Relaxed);
+        if !on {
+            self.shared.ptt_down.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// The push-to-talk key went down or up.
+    pub fn set_ptt_pressed(&self, down: bool) {
+        let was = self.shared.ptt_down.swap(down, Ordering::Relaxed);
+        if was && !down {
+            let now = self.shared.now_ms();
+            self.shared.ptt_released_ms.store(now, Ordering::Relaxed);
+        }
+    }
+
+    /// How long the mic stays open after the push-to-talk key is let go, so
+    /// the end of a word isn't cut (0 to 2000 ms).
+    pub fn set_ptt_release_delay(&self, ms: u32) {
+        self.shared
+            .ptt_delay_ms
+            .store(ms.min(2000), Ordering::Relaxed);
+    }
+
+    /// A keyboard key was just pressed (not the push-to-talk key): for a
+    /// moment, sound without clear speech in it is taken as typing and
+    /// kept off the call.
+    pub fn note_typing(&self) {
+        let now = self.shared.now_ms().max(1);
+        self.shared.typed_ms.store(now, Ordering::Relaxed);
     }
 
     /// Automatic gain control (on by default).
@@ -350,6 +416,8 @@ struct Capture {
     last_voice: Option<Instant>,
     /// Whether the gate was open for the previous frame.
     was_open: bool,
+    /// Gain for key-click ducking at the end of the last frame.
+    duck_gain: f32,
     on_packet: PacketSink,
     mono: Vec<f32>,
 }
@@ -420,13 +488,33 @@ impl Capture {
         let rms = rms(&self.frame);
         let muted = self.shared.muted.load(Ordering::Relaxed)
             || self.shared.deafened.load(Ordering::Relaxed);
-        if !muted && self.frame_vad >= VAD_THRESHOLD && rms > QUIET_RMS {
-            self.last_voice = Some(now);
-        }
-        let open = !muted
-            && self
-                .last_voice
-                .is_some_and(|t| now.duration_since(t) < HANGOVER);
+        let now_ms = self.shared.now_ms();
+        let typed = self.shared.typed_ms.load(Ordering::Relaxed);
+        // Key clicks: right after a key press, a frame RNNoise isn't sure
+        // is speech is taken as the click it most likely is.
+        let clicky = typed != 0
+            && now_ms.saturating_sub(typed) < TYPING_WINDOW_MS
+            && self.frame_vad < TYPING_VAD;
+        let open = if self.shared.ptt.load(Ordering::Relaxed) {
+            let held = self.shared.ptt_down.load(Ordering::Relaxed);
+            let released = self.shared.ptt_released_ms.load(Ordering::Relaxed);
+            let delay = self.shared.ptt_delay_ms.load(Ordering::Relaxed) as u64;
+            !muted && (held || (released != 0 && now_ms.saturating_sub(released) < delay))
+        } else {
+            if !muted && !clicky && self.frame_vad >= VAD_THRESHOLD && rms > QUIET_RMS {
+                self.last_voice = Some(now);
+            }
+            !muted
+                && self
+                    .last_voice
+                    .is_some_and(|t| now.duration_since(t) < HANGOVER)
+        };
+        // Keep clicks out even while the gate is held open by speech just
+        // before (in voice-activity mode, with noise suppression's detector).
+        let duck = clicky
+            && !self.shared.ptt.load(Ordering::Relaxed)
+            && self.shared.noise_suppression.load(Ordering::Relaxed);
+        self.duck(duck);
         self.shared.speaking.store(open, Ordering::Relaxed);
         if open {
             self.closed_frames = 0;
@@ -565,6 +653,51 @@ impl Agc {
     }
 }
 
+impl Capture {
+    fn new(shared: Arc<Shared>, rate: u32, channels: usize, on_packet: PacketSink) -> Result<Self> {
+        Ok(Capture {
+            shared,
+            channels,
+            resampler: Resampler::new(rate, SAMPLE_RATE),
+            highpass: Biquad::highpass(80.0, SAMPLE_RATE as f32),
+            agc: Agc::default(),
+            loss: INITIAL_LOSS,
+            closed_frames: TAIL_FRAMES + 2,
+            denoise: DenoiseState::new(),
+            pending: Vec::with_capacity(DenoiseState::FRAME_SIZE),
+            denoised: vec![0.0; DenoiseState::FRAME_SIZE],
+            frame: [0; FRAME_SAMPLES],
+            filled: 0,
+            frame_vad: 0.0,
+            encoder: Encoder::new(VOICE_BITRATE, INITIAL_LOSS)?,
+            packet: [0; MAX_PACKET],
+            // A fresh random start, so a restarted engine (new device) never
+            // looks like late packets to the listeners' jitter buffers.
+            seq: random_seq(),
+            last_voice: None,
+            was_open: false,
+            duck_gain: 1.0,
+            on_packet,
+            mono: Vec::new(),
+        })
+    }
+
+    /// Ramps the frame toward silence while `on` (key clicks), and back.
+    fn duck(&mut self, on: bool) {
+        let target = if on { 0.05 } else { 1.0 };
+        if self.duck_gain == 1.0 && target == 1.0 {
+            return;
+        }
+        let start = self.duck_gain;
+        let n = self.frame.len() as f32;
+        for (i, s) in self.frame.iter_mut().enumerate() {
+            let g = start + (target - start) * (i as f32 / n);
+            *s = (*s as f32 * g) as i16;
+        }
+        self.duck_gain = target;
+    }
+}
+
 fn random_seq() -> u32 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -584,30 +717,12 @@ fn open_input(device: &Device, shared: Arc<Shared>, on_packet: PacketSink) -> Re
     let rate = supported.sample_rate();
     let channels = supported.channels();
     let format = supported.sample_format();
-    let capture = Arc::new(Mutex::new(Capture {
+    let capture = Arc::new(Mutex::new(Capture::new(
         shared,
-        channels: channels as usize,
-        resampler: Resampler::new(rate, SAMPLE_RATE),
-        highpass: Biquad::highpass(80.0, SAMPLE_RATE as f32),
-        agc: Agc::default(),
-        loss: INITIAL_LOSS,
-        closed_frames: TAIL_FRAMES + 2,
-        denoise: DenoiseState::new(),
-        pending: Vec::with_capacity(DenoiseState::FRAME_SIZE),
-        denoised: vec![0.0; DenoiseState::FRAME_SIZE],
-        frame: [0; FRAME_SAMPLES],
-        filled: 0,
-        frame_vad: 0.0,
-        encoder: Encoder::new(VOICE_BITRATE, INITIAL_LOSS)?,
-        packet: [0; MAX_PACKET],
-        // A fresh random start, so a restarted engine (new device) never
-        // looks like late packets to the listeners' jitter buffers.
-        seq: random_seq(),
-        last_voice: None,
-        was_open: false,
+        rate,
+        channels as usize,
         on_packet,
-        mono: Vec::new(),
-    }));
+    )?));
     let mut last_err = None;
     for config in configs(rate, channels) {
         let stream = match format {
@@ -847,6 +962,89 @@ mod tests {
         }
         assert!(peak <= 32_767.0, "{peak}");
         assert!(agc.gain < 0.6, "{}", agc.gain);
+    }
+
+    fn capture_counting() -> (Arc<Shared>, Capture, Arc<Mutex<u32>>) {
+        let shared = Arc::new(Shared::new());
+        // No RNNoise: every loud frame counts as voice, so the test is about
+        // the gate alone.
+        shared.noise_suppression.store(false, Ordering::Relaxed);
+        let sent = Arc::new(Mutex::new(0u32));
+        let counter = sent.clone();
+        let capture = Capture::new(
+            shared.clone(),
+            48_000,
+            1,
+            Box::new(move |_, _| *counter.lock().unwrap() += 1),
+        )
+        .unwrap();
+        (shared, capture, sent)
+    }
+
+    fn talk(capture: &mut Capture, ms: usize) {
+        let samples: Vec<f32> = (0..48 * ms)
+            .map(|i| (i as f32 / 48_000.0 * 220.0 * std::f32::consts::TAU).sin() * 0.3)
+            .collect();
+        capture.process(&samples);
+    }
+
+    #[test]
+    fn push_to_talk_sends_only_while_held() {
+        let (shared, mut capture, sent) = capture_counting();
+        shared.ptt.store(true, Ordering::Relaxed);
+        shared.ptt_delay_ms.store(0, Ordering::Relaxed);
+        talk(&mut capture, 500);
+        assert_eq!(*sent.lock().unwrap(), 0, "sent without the key");
+        shared.ptt_down.store(true, Ordering::Relaxed);
+        talk(&mut capture, 500);
+        let held = *sent.lock().unwrap();
+        assert!((24..=26).contains(&held), "{held} frames while held");
+        shared.ptt_down.store(false, Ordering::Relaxed);
+        shared
+            .ptt_released_ms
+            .store(shared.now_ms(), Ordering::Relaxed);
+        talk(&mut capture, 500);
+        let after = *sent.lock().unwrap() - held;
+        // Only the fade and the silent tail after release.
+        assert!(after <= TAIL_FRAMES + 1, "{after} frames after release");
+    }
+
+    #[test]
+    fn push_to_talk_release_delay_keeps_word_endings() {
+        let (shared, mut capture, sent) = capture_counting();
+        shared.ptt.store(true, Ordering::Relaxed);
+        shared.ptt_delay_ms.store(60_000, Ordering::Relaxed);
+        shared.ptt_down.store(true, Ordering::Relaxed);
+        talk(&mut capture, 100);
+        shared.ptt_down.store(false, Ordering::Relaxed);
+        shared
+            .ptt_released_ms
+            .store(shared.now_ms().max(1), Ordering::Relaxed);
+        let before = *sent.lock().unwrap();
+        talk(&mut capture, 200);
+        assert_eq!(
+            *sent.lock().unwrap() - before,
+            10,
+            "still open in the delay"
+        );
+    }
+
+    #[test]
+    fn key_clicks_are_ducked() {
+        let (_, mut capture, _) = capture_counting();
+        capture.frame.fill(10_000);
+        capture.duck(true);
+        assert!(
+            capture.frame[FRAME_SAMPLES - 1].abs() < 700,
+            "{}",
+            capture.frame[FRAME_SAMPLES - 1]
+        );
+        capture.frame.fill(10_000);
+        capture.duck(true);
+        assert!(capture.frame.iter().all(|s| s.abs() <= 500));
+        capture.frame.fill(10_000);
+        capture.duck(false);
+        assert!(capture.frame[0].abs() <= 500 && capture.frame[FRAME_SAMPLES - 1] > 9_900);
     }
 
     #[test]

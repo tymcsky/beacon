@@ -778,3 +778,14 @@ dialog input:focus-visible, dialog textarea:focus-visible, .composer input:focus
   border-radius: 6px;
   background: rgba(127, 127, 127, 0.12);
 }
+
+/* Voice settings: input mode and push-to-talk key */
+.seg { display: inline-flex; gap: 4px; padding: 3px; margin-top: 6px; border-radius: 10px; background: var(--bg-3); }
+.seg label { display: flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 8px; font-size: 13px; cursor: pointer; }
+.seg input { position: absolute; opacity: 0; pointer-events: none; }
+.seg label:has(input:checked) { background: var(--bg-1); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3); }
+.seg label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ptt-key-row { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
+#ptt-key { min-width: 120px; font-family: var(--mono, ui-monospace, monospace); }
+#ptt-key.listening { border-color: var(--accent); color: var(--accent); }
+input[type="range"]#ptt-delay { width: 100%; accent-color: var(--accent); padding: 0; height: auto; }

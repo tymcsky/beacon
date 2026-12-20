@@ -44,6 +44,17 @@ struct Active {
 
 type EngineSlot = Arc<Mutex<Option<Arc<AudioEngine>>>>;
 
+impl CallApp {
+    /// The running audio engine, if we are in a call.
+    pub fn engine(&self) -> Option<Arc<AudioEngine>> {
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Active::engine)
+    }
+}
+
 impl Active {
     fn engine(&self) -> Option<Arc<AudioEngine>> {
         self.engine.lock().unwrap().clone()
@@ -62,6 +73,8 @@ pub struct CallApp {
     /// Chosen mic and speakers, for this and later calls.
     devices: Mutex<DeviceChoice>,
     noise_suppression_off: AtomicBool,
+    /// Push-to-talk and key-click settings.
+    pub ptt: crate::ptt::Ptt,
     /// Worst voice loss our listeners report plus one, for the encoder's
     /// FEC; 0 until someone reports.
     audio_loss: AtomicU8,
@@ -247,6 +260,7 @@ async fn start_engine(
             if let Some(loss) = app.audio_loss.load(Ordering::Relaxed).checked_sub(1) {
                 engine.set_expected_loss(loss);
             }
+            crate::ptt::apply(&engine, &app.ptt.config());
             for (peer, volume) in app.volumes.lock().unwrap().iter() {
                 engine.set_volume(*peer, *volume);
             }

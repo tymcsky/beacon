@@ -201,6 +201,22 @@ immediately, even mid-call, and fall back to the system default if a device
 is unplugged. Each person's tile has a volume slider (0-200%) and a "mute for
 you" button that only changes what you hear, remembered per person.
 
+### Push to talk and key clicks
+
+Settings has an input mode: voice activity (the default) or push to talk.
+Push to talk takes any key or mouse button (middle and side buttons too), set
+by pressing it. On Windows the key is read with `GetAsyncKeyState` from a
+background thread, so it works while a game has focus, without a keyboard hook
+that anti-cheat could object to. A release delay (0-1000 ms, default 200 ms)
+keeps word endings from being clipped.
+
+"Suppress keyboard clicks" (on by default) watches for key presses anywhere on
+the system. In voice activity mode, a key press within 150 ms of a frame that
+RNNoise doesn't rate as clear speech stops that frame from opening the gate
+and ducks it, so typing and game inputs stay off the call while speech over
+the top still goes through. Push to talk sends whatever is said while the key
+is held.
+
 ### Relays
 
 iroh connects through a relay first and switches to a direct path once hole
