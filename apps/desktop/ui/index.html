@@ -205,6 +205,39 @@
     </form>
   </dialog>
 
+  <dialog id="share-dialog" class="settings">
+    <form method="dialog" id="share-form">
+      <h2>Share your screen</h2>
+      <label class="field">Quality
+        <select id="share-quality">
+          <option value="720p30">720p, 30 fps · lightest</option>
+          <option value="720p60">720p, 60 fps · smooth, light</option>
+          <option value="1080p30">1080p, 30 fps</option>
+          <option value="1080p60">1080p, 60 fps · best for games</option>
+          <option value="1440p60">1440p, 60 fps · needs fast upload</option>
+          <option value="text">Sharp text, 15 fps · slides, code, docs</option>
+        </select>
+      </label>
+      <label class="field">Bitrate limit
+        <select id="share-bitrate">
+          <option value="auto">Auto (recommended for this quality)</option>
+          <option value="1000000">1 Mbps</option>
+          <option value="2000000">2 Mbps</option>
+          <option value="3000000">3 Mbps</option>
+          <option value="4000000">4 Mbps</option>
+          <option value="6000000">6 Mbps</option>
+          <option value="8000000">8 Mbps</option>
+          <option value="12000000">12 Mbps</option>
+        </select>
+      </label>
+      <p class="muted small" id="share-note"></p>
+      <div class="row">
+        <button type="submit" class="btn primary" id="share-go">Choose what to share</button>
+        <button type="button" class="btn ghost" data-close>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="leave-dialog">
     <h2>Leave <span id="leave-name"></span>?</h2>
     <p class="muted">Its history is deleted from this device. Friends keep their copies, and you can rejoin with an invite.</p>

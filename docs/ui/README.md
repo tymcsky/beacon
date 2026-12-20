@@ -39,7 +39,10 @@ Fill `#tiles` with one `.tile` per person, and show `#call` instead of
 - `.tile.speaking` draws the green speaking ring.
 - `.tile.screen` is a screenshare: it spans the whole first row, so the
   game is what everyone sees.
-- `.tile.screen.mine` is your own screen's preview, at normal tile size.
+- `.tile.screen.mine` is your own screen's preview, at normal tile size;
+  its label shows the quality and bitrate ceiling you picked.
+- `#share-dialog` (a `dialog.settings`) opens from the share button and
+  asks for quality and bitrate before the system picker opens.
 - `.tile.has-video` shows the tile's `<video>` (yours) or `<canvas>`
   (decoded remote video) instead of the avatar.
 - `.tile-actions` holds hover buttons (full screen, stop watching);
