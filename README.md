@@ -55,8 +55,11 @@ cargo tauri dev                  # run the desktop app
 
 ### Releasing
 
-GitHub Actions builds the Windows installer and publishes it on the repo's
-Releases page (`.github/workflows/release.yml`). Bump `version` in
+GitHub Actions builds Beacon for Windows, macOS (Apple Silicon and Intel) and
+Linux and publishes it on the repo's Releases page
+(`.github/workflows/release.yml`). Installed copies update themselves from
+there; see [docs/updates.md](docs/updates.md), which also has the one-time
+signing key setup. Bump `version` in
 `Cargo.toml` and `apps/desktop/src-tauri/tauri.conf.json`, put the release
 notes in `docs/releases/v<version>.md`, and merge to `main`. Then either open
 Actions > Release > Run workflow on `main` (it creates the `v<version>` tag),
