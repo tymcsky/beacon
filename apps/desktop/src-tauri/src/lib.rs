@@ -7,8 +7,10 @@
 //! Photos, GIFs, videos and link previews are in [`media`]. Profile photos
 //! are set with [`set_avatar`] and change with `profile:photo` events.
 //! Automatic updates are in [`updater`], with an `update:ready` event.
+//! Identity backup and restore are in [`identity`].
 
 mod call;
+mod identity;
 mod logs;
 mod media;
 mod updater;
@@ -480,6 +482,10 @@ pub fn run() {
             call::watch,
             call::request_keyframe,
             call::ui_log,
+            identity::backup_identity,
+            identity::reveal_backup,
+            identity::inspect_backup,
+            identity::restore_identity,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Beacon")

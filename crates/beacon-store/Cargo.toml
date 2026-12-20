@@ -5,11 +5,18 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# Identity backups: Argon2id turns the password into a key for
+# ChaCha20-Poly1305.
+argon2 = "0.5"
 beacon-core.workspace = true
 blake3 = "1"
+chacha20poly1305 = "0.10"
+data-encoding = "2"
+getrandom = "0.3"
 loro = "1.21"
 postcard = { version = "1", features = ["use-std"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
 [dev-dependencies]

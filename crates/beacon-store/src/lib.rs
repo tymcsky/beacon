@@ -22,6 +22,9 @@ use beacon_core::{
     BlobHash, ChatMessage, LegacyServerDeletion, Membership, MessageId, Profile, PublicKey,
     SecretKey, Server, ServerDeletion, ServerId, ServerOwner,
 };
+pub mod backup;
+pub use backup::{BackupError, Identity};
+
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
 use rusqlite::{Connection, OptionalExtension, params};
 
