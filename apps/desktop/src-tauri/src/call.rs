@@ -242,6 +242,7 @@ pub async fn join_call(
     let call = node.join_call(server, sink).await.map_err(err)?;
     call.set_upload_limit(app.upload_limit.load(Ordering::Relaxed));
     let (input, output, audio_error) = start_engine(&app, &call, &slot).await?;
+    crate::tray::set_in_call(&handle, true);
     let speaking = tauri::async_runtime::spawn(speaking_loop(handle, slot.clone()));
     let active = Active {
         call,
@@ -402,9 +403,14 @@ async fn speaking_loop(handle: AppHandle, slot: EngineSlot) {
 }
 
 #[tauri::command]
-pub async fn leave_call(node: State<'_, Node>, app: State<'_, CallApp>) -> CmdResult<()> {
+pub async fn leave_call(
+    handle: AppHandle,
+    node: State<'_, Node>,
+    app: State<'_, CallApp>,
+) -> CmdResult<()> {
     node.leave_call();
     app.active.lock().unwrap().take();
+    crate::tray::set_in_call(&handle, false);
     Ok(())
 }
 

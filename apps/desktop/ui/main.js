@@ -179,12 +179,12 @@ function renderServers() {
       if (active || !open) toggleExpanded(s.id, !open);
       if (!active) selectServer(s.id);
     });
-    // Right-click a server for its menu (invite, leave, delete).
+    // Right-click a server for its settings (invite, leave, delete).
     b.addEventListener("contextmenu", async (e) => {
       e.preventDefault();
       e.stopPropagation();
       if (!active) await selectServer(s.id);
-      openMenu();
+      openSettings();
     });
     group.append(b);
 
@@ -563,7 +563,7 @@ function renderHeader() {
           : `Direct message · only you and ${d.name} can see this`,
     );
     $("online").classList.remove("live");
-    for (const id of ["invite", "server-options", "server-menu-btn"]) $(id).disabled = true;
+    for (const id of ["invite", "server-options"]) $(id).disabled = true;
     for (const id of ["message-input", "send", "attach"]) $(id).disabled = false;
     $("message-input").placeholder = `Message ${d.name}`;
     $("stage").hidden = true;
@@ -589,7 +589,7 @@ function renderHeader() {
     online.append(dot, n === 0 ? "Only you right now" : `${n} friend${n === 1 ? "" : "s"} online`);
   }
   online.classList.toggle("live", !!s && s.online > 0);
-  for (const id of ["invite", "server-options", "server-menu-btn", "message-input", "send", "attach", "open-search", "open-pins"]) $(id).disabled = !s;
+  for (const id of ["invite", "server-options", "message-input", "send", "attach", "open-search", "open-pins"]) $(id).disabled = !s;
   $("message-input").placeholder = s ? `Message ${s.name}` : "Message";
   $("stage").hidden = !s;
   $("empty").hidden = !!s;
@@ -607,7 +607,6 @@ async function loadServers() {
 
 // Shows a server, and optionally switches between its text chat and call.
 async function selectServer(id, view) {
-  closeMenu();
   closeMemberMenu();
   const changed = id !== state.current;
   state.current = id;
@@ -940,7 +939,6 @@ function closeMemberMenu() {
 function openMemberMenu(li, id, name) {
   if (memberMenu.id === id) return closeMemberMenu();
   closeMemberMenu();
-  closeMenu();
   memberMenu.id = id;
   memberMenu.name = name;
   li.classList.add("menu-open");
@@ -1132,38 +1130,6 @@ function openLeave() {
   $("leave-dialog").showModal();
 }
 
-// ---- server menu ----
-
-function closeMenu() {
-  $("server-menu").hidden = true;
-  $("server-menu-btn").setAttribute("aria-expanded", "false");
-}
-
-// Opens the server menu under the server name.
-function openMenu() {
-  const s = currentServer();
-  if (!s) return;
-  // Only the person who made a server can delete it.
-  const del = $("server-menu").querySelector('[data-action="delete"]');
-  del.hidden = !s.owned;
-  $("server-menu").hidden = false;
-  $("server-menu-btn").setAttribute("aria-expanded", "true");
-  $("server-menu").querySelector("button").focus();
-  // For older servers this depends on who posted first, which can change
-  // as history syncs, so ask again.
-  invoke("can_delete_server", { serverId: s.id })
-    .then((can) => {
-      s.owned = can;
-      if (currentServer() === s) del.hidden = !can;
-    })
-    .catch(() => {});
-}
-
-$("server-menu-btn").addEventListener("click", (e) => {
-  e.stopPropagation();
-  if ($("server-menu").hidden) openMenu();
-  else closeMenu();
-});
 $("server-options").addEventListener("click", () => openSettings());
 
 // ---- server settings ----
@@ -1327,22 +1293,6 @@ $("ss-delete").addEventListener("click", () => {
   $("server-settings").close();
   openDelete();
 });
-$("server-menu").addEventListener("click", (e) => {
-  const action = e.target.closest("[data-action]")?.dataset.action;
-  closeMenu();
-  if (action === "invite") openInvite();
-  if (action === "leave") openLeave();
-  if (action === "delete") openDelete();
-});
-document.addEventListener("click", (e) => {
-  if (!e.target.closest("#server-menu")) closeMenu();
-});
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !$("server-menu").hidden) {
-    closeMenu();
-    $("server-menu-btn").focus();
-  }
-});
 
 $("confirm-leave").addEventListener("click", safe(async () => {
   const id = state.current;
@@ -1462,6 +1412,7 @@ const PREF_BOXES = {
   "pref-messages": "notify_messages",
   "pref-calls": "notify_calls",
   "pref-dms": "notify_dms",
+  "pref-close-to-tray": "close_to_tray",
 };
 
 function renderActivityPrefs() {

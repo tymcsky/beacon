@@ -104,17 +104,8 @@
     <header class="topbar">
       <span id="server-avatar" class="avatar square"></span>
       <div class="topbar-title">
-        <button id="server-menu-btn" class="title-btn" title="Server options" aria-haspopup="menu" aria-expanded="false" disabled>
-          <span id="server-name">Welcome to Beacon</span>
-          <svg class="icon sm"><use href="#i-chevron"/></svg>
-        </button>
+        <h1 class="title"><span id="server-name">Welcome to Beacon</span></h1>
         <div id="online" class="subtitle"></div>
-      </div>
-      <div id="server-menu" class="menu" role="menu" hidden>
-        <button role="menuitem" data-action="invite"><svg class="icon"><use href="#i-user-plus"/></svg> Invite friends</button>
-        <button role="menuitem" data-action="settings"><svg class="icon"><use href="#i-gear"/></svg> Server settings</button>
-        <button role="menuitem" data-action="leave" class="danger"><svg class="icon"><use href="#i-logout"/></svg> Leave server</button>
-        <button role="menuitem" data-action="delete" class="danger" hidden><svg class="icon"><use href="#i-trash"/></svg> Delete server</button>
       </div>
       <div class="topbar-actions">
         <button id="dm-friend" class="icon-btn" title="Add as a friend" aria-label="Friend" aria-pressed="false" hidden>
@@ -385,6 +376,11 @@
         <span>Friends joining a call</span>
       </label>
       <p class="muted small">Notifications show only while Beacon is in the background.</p>
+      <div class="settings-section">Closing Beacon</div>
+      <label class="check">
+        <input type="checkbox" id="pref-close-to-tray" />
+        <span>Keep running in the tray when I close the window<span class="muted"> · your call carries on; quit from the tray icon by the clock</span></span>
+      </label>
       <div class="settings-section">Video</div>
       <label class="field">Camera
         <select id="camera-select"></select>

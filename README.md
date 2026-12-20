@@ -153,6 +153,9 @@ BEACON_DB=/tmp/alice.db cargo tauri dev   # in one terminal
 BEACON_DB=/tmp/bob.db   cargo run         # in another
 ```
 
+Normally a second launch just brings the running Beacon to the front;
+setting `BEACON_DB` lets a second copy start.
+
 Set `BEACON_LOCAL_ONLY=1` to skip relays and address lookup (LAN only).
 
 ## Direct messages
@@ -195,6 +198,11 @@ topic (signed, repeated every 15 s), so everyone sees who is in the call
 before joining. People in the call form a full mesh of direct iroh QUIC
 connections over the `beacon/call/0` ALPN: for a group of friends that is
 lower latency than routing through anyone, and iroh hole-punches each pair.
+
+Closing the window keeps Beacon, and the call, running in the tray (the
+hidden icons by the clock on Windows). Left-click the icon to open Beacon;
+right-click it to leave the call or quit. Settings has a switch to make the
+close button quit instead.
 
 Built for low latency and low bandwidth:
 
