@@ -191,7 +191,16 @@ impl Store {
     /// Makes this device the backed-up identity: its key and name, plus its
     /// servers alongside the ones already here. Servers deleted by their
     /// owner are skipped. Takes effect when the node next starts.
+    ///
+    /// This PC keeps an endpoint key of its own, so it can be online at the
+    /// same time as the account's other PCs; see [`beacon_core::DeviceCert`].
     pub fn restore_identity(&mut self, identity: &Identity) -> Result<()> {
+        let current = self.secret_key()?;
+        if current.to_bytes() != identity.secret_key && self.kv_get("device_key")?.is_none() {
+            // A fresh endpoint key rather than the old account's: that one
+            // still means the old account to everyone who knew it.
+            self.kv_set("device_key", &SecretKey::generate().to_bytes())?;
+        }
         self.kv_set("secret_key", &identity.secret_key)?;
         if let Some(name) = &identity.display_name
             && name.chars().count() <= beacon_core::MAX_NAME_CHARS
@@ -277,6 +286,10 @@ mod tests {
             fresh.secret_key().unwrap().public(),
             old.secret_key().unwrap().public()
         );
+        // This PC gets an endpoint key of its own, so both can be online.
+        let device = fresh.device_key().unwrap().public();
+        assert_ne!(device, old.device_key().unwrap().public());
+        assert_ne!(device, old.secret_key().unwrap().public());
         assert_eq!(fresh.display_name().unwrap().as_deref(), Some("alice"));
         let servers = fresh.servers().unwrap();
         assert_eq!(servers.len(), 2, "servers already here are kept");

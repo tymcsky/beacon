@@ -540,6 +540,7 @@ dependencies = [
  "beacon-store",
  "bytes",
  "data-encoding",
+ "getrandom 0.3.4",
  "image",
  "iroh",
  "iroh-blobs",

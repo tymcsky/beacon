@@ -116,7 +116,7 @@ impl Node {
         let extras = (reply_to.is_some() || !mentions.is_empty())
             .then(|| {
                 MessageAction::new(
-                    self.inner.endpoint.secret_key(),
+                    &self.inner.account,
                     server,
                     msg.id,
                     ActionKind::Extras {
@@ -176,7 +176,7 @@ impl Node {
     async fn act(&self, server: ServerId, id: MessageId, kind: ActionKind) -> Result<FeedMessage> {
         // Newer than anything done to this message that we've seen.
         let at = self.store(|s| s.next_action_time(server, id, beacon_core::now_ms()))?;
-        let action = MessageAction::new(self.inner.endpoint.secret_key(), server, id, kind, at)?;
+        let action = MessageAction::new(&self.inner.account, server, id, kind, at)?;
         let update = self.store(|s| s.act(&action))?;
         self.broadcast_update(server, update).await;
         let m = self

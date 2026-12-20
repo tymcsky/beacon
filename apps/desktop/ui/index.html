@@ -377,10 +377,11 @@
       </label>
       <p class="muted small">Theme and device changes apply right away, also during a call.</p>
       <div class="settings-section">Identity</div>
-      <p class="muted small id-note">Your account is a key stored on this PC. Back it up so a reinstall or a new PC can be you again, in all your servers.</p>
+      <p class="muted small id-note">Your account is a key stored on this PC. Back it up so a reinstall can be you again, and link your other PCs so you can use Beacon on all of them, even at the same time.</p>
       <div class="photo-actions">
         <button type="button" id="backup-open" class="btn sm">Back up identity</button>
         <button type="button" id="restore-open" class="btn ghost sm">Restore from backup</button>
+        <button type="button" id="link-open" class="btn ghost sm">Link another PC</button>
       </div>
       <div class="row">
         <button type="submit" class="btn primary">Save</button>
@@ -413,6 +414,28 @@
     </form>
   </dialog>
 
+  <dialog id="link-dialog" class="settings">
+    <form method="dialog" id="link-form">
+      <h2>Use Beacon on another PC</h2>
+      <p class="muted small"><b>On the PC you're adding:</b> open Settings &gt; Link another PC and paste this code. It becomes you, with your servers, and both PCs can be online at once.</p>
+      <textarea id="link-code" rows="3" readonly placeholder="Making a code…"></textarea>
+      <div class="photo-actions">
+        <button type="button" id="link-copy" class="btn sm" disabled>Copy code</button>
+        <span class="muted small link-note">Works once, for 10 minutes, while Beacon is open here.</span>
+      </div>
+      <p class="warn small">Anyone with this code can become you. Only paste it on your own PC.</p>
+      <div class="or">or, on the new PC</div>
+      <label class="field">Code from your other PC
+        <textarea id="link-input" rows="3" placeholder="beaconlink…"></textarea>
+      </label>
+      <p class="muted small">This PC becomes the account the code is from. The identity here now is replaced, so back it up first if you want to keep it. Beacon restarts afterwards.</p>
+      <div class="row">
+        <button type="submit" class="btn danger" id="link-go" disabled>Link and restart</button>
+        <button type="button" class="btn ghost" data-close>Close</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="restore-dialog" class="settings">
     <form method="dialog" id="restore-form">
       <h2>Restore your identity</h2>
@@ -425,7 +448,7 @@
       <label class="field" id="restore-pass-field" hidden>Backup password
         <input type="password" id="restore-pass" autocomplete="current-password" />
       </label>
-      <p class="warn small">The identity on this PC now is replaced. Back it up first if you want to keep it. Only use one identity on one PC at a time: two copies online together will keep knocking each other offline.</p>
+      <p class="warn small">The identity on this PC now is replaced. Back it up first if you want to keep it.</p>
       <div class="row">
         <button type="submit" class="btn danger" id="restore-go" disabled>Restore and restart</button>
         <button type="button" class="btn ghost" data-close>Cancel</button>
