@@ -258,6 +258,51 @@
         <input type="checkbox" id="ns-input" checked />
         <span>Noise suppression<span class="muted"> · filters keyboard, fans and background noise from your mic</span></span>
       </label>
+      <label class="check">
+        <input type="checkbox" id="aec-input" checked />
+        <span>Echo cancellation<span class="muted"> · stops others hearing themselves when you use speakers</span></span>
+      </label>
+      <div class="field">Input mode
+        <div class="seg" role="radiogroup" aria-label="Input mode">
+          <label><input type="radio" name="input-mode" value="vad" checked /> Voice activity</label>
+          <label><input type="radio" name="input-mode" value="ptt" /> Push to talk</label>
+        </div>
+      </div>
+      <div id="ptt-options" hidden>
+        <div class="field">Push-to-talk key
+          <div class="ptt-key-row">
+            <button type="button" class="btn sm" id="ptt-key">Set key</button>
+            <span class="muted small" id="ptt-key-hint">Works while a game is focused. Mouse side buttons work too.</span>
+          </div>
+        </div>
+        <label class="field"><span>Release delay <span class="muted" id="ptt-delay-value"></span></span>
+          <input type="range" id="ptt-delay" min="0" max="1000" step="20" value="200" />
+        </label>
+      </div>
+      <label class="check">
+        <input type="checkbox" id="typing-input" checked />
+        <span>Suppress keyboard clicks<span class="muted"> · keeps typing and key presses off the call when you're not talking</span></span>
+      </label>
+      <div class="settings-section">In-game overlay</div>
+      <label class="check">
+        <input type="checkbox" id="overlay-input" />
+        <span>Show overlay<span class="muted"> · who's in the call and who's talking, on top of your game</span></span>
+      </label>
+      <div id="overlay-options" hidden>
+        <label class="field">Position
+          <select id="overlay-corner">
+            <option value="top-left">Top left</option>
+            <option value="top-right">Top right</option>
+            <option value="bottom-left">Bottom left</option>
+            <option value="bottom-right">Bottom right</option>
+          </select>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="overlay-only-speaking" />
+          <span>Only show who's talking</span>
+        </label>
+        <p class="muted small">Works over games in borderless or windowed mode. Exclusive fullscreen draws over it.</p>
+      </div>
       <div class="settings-section">Video</div>
       <label class="field">Camera
         <select id="camera-select"></select>
@@ -296,6 +341,10 @@
           <option value="8000000">8 Mbps</option>
           <option value="12000000">12 Mbps</option>
         </select>
+      </label>
+      <label class="check" id="share-audio-row" hidden>
+        <input type="checkbox" id="share-audio" checked />
+        <span>Share computer audio<span class="muted"> · your game, videos and music, never the call itself. About 80 kbps per watcher</span></span>
       </label>
       <p class="muted small" id="share-note"></p>
       <div class="row">
