@@ -87,7 +87,9 @@ button:disabled { cursor: default; }
 .btn.ghost { background: transparent; color: var(--text-2); }
 .btn.ghost:hover:not(:disabled) { background: var(--bg-3); color: var(--text); }
 .btn.danger { background: var(--red); color: #fff; }
-.btn.wide { width: 100%; height: 44px; font-size: 15px; }
+.btn.wide { width: 100%; }
+#add-server { height: 34px; font-size: 13px; gap: 6px; }
+#add-server .icon { width: 16px; height: 16px; }
 
 .icon-btn {
   display: grid; place-items: center; width: 36px; height: 36px;
@@ -297,37 +299,33 @@ button:disabled { cursor: default; }
 .stage > .call { flex: 1; min-height: 0; }
 
 .lobby {
-  --hue: 24;
-  position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center;
-  flex: 1; margin: 16px; padding: 32px; border-radius: var(--r-lg); text-align: center;
-  border: 1px solid var(--line);
-  background:
-    radial-gradient(60% 70% at 50% 110%, hsl(var(--hue) 55% 50% / 0.18), transparent 70%),
-    linear-gradient(180deg, color-mix(in srgb, var(--bg-1) 50%, var(--bg-2)), color-mix(in srgb, var(--bg-1) 60%, var(--bg-0)));
+  display: flex; align-items: center; justify-content: center;
+  flex: 1; padding: 32px; text-align: center;
 }
-.lobby::after { /* faint grid, like light through a window */
-  content: ""; position: absolute; inset: 0; pointer-events: none; opacity: 0.5;
-  background-image: linear-gradient(var(--hover-wash) 1px, transparent 1px), linear-gradient(90deg, var(--hover-wash) 1px, transparent 1px);
-  background-size: 28px 28px;
-  mask-image: radial-gradient(closest-side, #000, transparent);
+.lobby-body { width: 100%; max-width: 440px; display: flex; flex-direction: column; align-items: center; }
+.lobby h2 { font-size: 20px; font-weight: 600; letter-spacing: -0.01em; line-height: 1.3; }
+.lobby-sub { color: var(--text-2); margin-top: 4px; font-size: 13.5px; }
+.lobby-actions { display: flex; align-items: center; gap: 8px; margin-top: 20px; }
+.lobby-actions .btn { height: 36px; }
+#join-call { padding: 0 20px; }
+#lobby-settings { padding: 0 12px; font-size: 13px; font-weight: 500; }
+
+/* Who's in the call, as avatars with names; an empty seat when nobody is. */
+.lobby-people { display: flex; justify-content: center; gap: 14px; margin-bottom: 20px; }
+.lobby-person { display: flex; flex-direction: column; align-items: center; gap: 6px; width: 64px; }
+.lobby-person .avatar { width: 48px; height: 48px; font-size: 15px; }
+.lobby-person span:last-child {
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; color: var(--text-2);
 }
-.lobby-mark {
-  position: absolute; left: 50%; top: 50%; width: 520px; height: 520px; transform: translate(-50%, -50%);
-  color: var(--accent); opacity: 0.05;
+.lobby-person.more .count {
+  width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center;
+  background: var(--bg-3); color: var(--text-2); font-size: 13px; font-weight: 600;
 }
-.lobby-body { position: relative; z-index: 1; }
-.eyebrow {
-  display: inline-flex; align-items: center; gap: 6px; margin-bottom: 8px;
-  font-size: 11.5px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent);
+.lobby-empty {
+  width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center;
+  border: 1px dashed var(--bg-4); color: var(--text-3);
 }
-.lobby h2 { font-size: 30px; font-weight: 700; letter-spacing: -0.01em; line-height: 1.15; }
-.lobby-sub { color: var(--text-2); margin-top: 6px; font-size: 15px; }
-.lobby-actions { display: flex; flex-direction: column; align-items: center; gap: 16px; margin-top: 22px; }
-.lobby-actions .btn { height: 44px; padding: 0 22px; font-size: 15px; }
-.lobby-people { display: flex; align-items: center; }
-.lobby-people .avatar { width: 30px; height: 30px; font-size: 11px; border: 2px solid var(--bg-1); margin-left: -8px; }
-.lobby-people .avatar:first-child { margin-left: 0; }
-.lobby-people .more { margin-left: 8px; font-size: 12.5px; color: var(--text-2); }
 
 .call { height: 100%; display: flex; flex-direction: column; gap: 14px; padding: 16px; background: var(--bg-deep); }
 /* Tiles: video or avatar per person. A .tile.screen (a screenshare) spans
