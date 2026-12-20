@@ -26,5 +26,10 @@ beacon-store = { path = "crates/beacon-store" }
 opt-level = 3
 [profile.dev.package.nnnoiseless]
 opt-level = 3
+# Profile photos: a camera photo takes seconds to decode and scale unoptimized.
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
 [profile.dev.package.beacon-media]
 opt-level = 3

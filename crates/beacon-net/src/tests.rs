@@ -624,3 +624,93 @@ async fn link_previews_travel_with_the_message() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+
+async fn wait_avatar(
+    rx: &mut broadcast::Receiver<Event>,
+    who: PublicKey,
+) -> Option<beacon_core::BlobHash> {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::Avatar { peer, photo } = rx.recv().await.unwrap()
+                && peer == who
+            {
+                return photo;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for a profile photo")
+}
+
+fn test_png(w: u32, h: u32) -> Vec<u8> {
+    use image::ImageEncoder;
+    let img = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([x as u8, y as u8, 120]));
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_photos_are_checked_and_reencoded() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mine = a.set_avatar(test_png(800, 500).into()).await.unwrap();
+    assert_eq!(a.my_avatar().unwrap(), Some(mine));
+
+    // Bob joins later and still gets it, as his own re-encoded copy.
+    let b = node(&dir, "bob").await;
+    let mut b_rx = b.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    let got = wait_avatar(&mut b_rx, a.id()).await.expect("a photo");
+    let (_, bytes) = b.read_media(got, (0, u64::MAX)).await.unwrap();
+    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).unwrap();
+    assert_eq!(
+        (img.width(), img.height()),
+        (avatar::AVATAR_PX, avatar::AVATAR_PX)
+    );
+    assert!(b.avatars().unwrap().contains(&(a.id(), got)));
+
+    // A forged profile (someone else's key, Alice's name on it) is ignored.
+    let mut forged = beacon_core::Profile::new(
+        &beacon_core::SecretKey::generate(),
+        None,
+        beacon_core::now_ms() + 10_000,
+    )
+    .unwrap();
+    forged.peer = a.id();
+    b.on_profile(server.id, &forged.to_bytes());
+    assert!(b.avatars().unwrap().contains(&(a.id(), got)));
+
+    // Removing it reaches Bob too.
+    a.clear_avatar().await.unwrap();
+    assert_eq!(wait_avatar(&mut b_rx, a.id()).await, None);
+    assert!(b.avatars().unwrap().is_empty());
+
+    // Carol's version skips the checks and shares a PNG as her photo:
+    // Bob refuses it and never shows it.
+    let c = node(&dir, "carol").await;
+    c.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    let raw = Bytes::from(test_png(64, 64));
+    let (h, size) = c.add_media(server.id, raw).await.unwrap();
+    c.publish_profile(Some(beacon_core::AvatarRef { hash: h, size }))
+        .await
+        .unwrap();
+    wait_until("Bob refuses Carol's photo", || {
+        b.store(|s| s.profile(&c.id()))
+            .unwrap()
+            .is_some_and(|p| p.bad)
+    })
+    .await;
+    assert!(b.avatars().unwrap().is_empty());
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    c.shutdown().await.unwrap();
+}

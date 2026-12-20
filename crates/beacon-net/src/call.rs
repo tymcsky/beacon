@@ -450,8 +450,13 @@ impl Node {
     }
 
     /// Re-announces after a new gossip neighbor appears, so it learns who is
-    /// in the call without waiting for the next repeat.
+    /// in the call (and our profile photo) without waiting for the next
+    /// repeat.
     pub(crate) fn on_neighbor_up(&self, server: ServerId) {
+        let node = self.clone();
+        self.inner
+            .rt
+            .spawn(async move { node.announce_profile(server).await });
         if self.call().is_some_and(|c| c.server() == server) {
             let node = self.clone();
             self.inner

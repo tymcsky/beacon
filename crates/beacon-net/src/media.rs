@@ -71,7 +71,7 @@ enum Download {
 }
 
 pub(crate) struct Media {
-    store: BlobStore,
+    pub(crate) store: BlobStore,
     /// Keeps the on-disk store's actor alive.
     _fs: Option<FsStore>,
     downloader: Downloader,
