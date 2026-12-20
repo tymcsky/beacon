@@ -958,36 +958,48 @@ const CallUI = (() => {
 
   // ---- lobby, controls, sidebar bar ----
 
-  function names(list) {
-    const n = list.map((p) => (p.id === state.me?.id ? "You" : p.name));
-    if (n.length === 1) return n[0];
-    if (n.length === 2) return `${n[0]} and ${n[1]}`;
-    if (n.length === 3) return `${n[0]}, ${n[1]} and ${n[2]}`;
-    return `${n[0]}, ${n[1]} and ${n.length - 2} others`;
-  }
-
   function renderLobby() {
     const server = state.current;
     const peers = st.presence.get(server) ?? [];
     const count = peers.length;
     $("lobby-title").textContent =
-      count === 0 ? "Nobody's in the call" : `${names(peers)} ${count === 1 && peers[0].id !== state.me?.id ? "is" : "are"} in the call`;
+      count === 0 ? "No one's in the call" : count === 1 ? "1 person in the call" : `${count} people in the call`;
     const elsewhere = st.server && st.server !== server ? state.servers.find((s) => s.id === st.server) : null;
     $("lobby-sub").textContent = elsewhere
       ? `Joining leaves your call in ${elsewhere.name}.`
-      : "Hop in to talk, share your camera or stream your game.";
+      : count === 0
+        ? "Start it, and friends can hop in when they're ready."
+        : "Talk, turn on your camera or share your screen.";
     $("join-call").disabled = st.joining;
+    $("join-call").textContent = count === 0 ? "Start call" : "Join call";
     const people = $("lobby-people");
     people.replaceChildren();
-    for (const p of peers.slice(0, 5)) {
-      const a = newAvatar(p.id, p.name);
-      a.title = p.name;
-      people.append(a);
+    if (count === 0) {
+      const seat = document.createElement("span");
+      seat.className = "lobby-empty";
+      seat.append(svgIcon("volume"));
+      people.append(seat);
+      return;
     }
-    if (count > 5) {
-      const more = document.createElement("span");
-      more.className = "more";
-      more.textContent = `+${count - 5}`;
+    const shown = count > 6 ? 5 : count;
+    for (const p of peers.slice(0, shown)) {
+      const person = document.createElement("div");
+      person.className = "lobby-person";
+      person.title = p.name;
+      const name = document.createElement("span");
+      name.textContent = p.id === state.me?.id ? "You" : p.name;
+      person.append(newAvatar(p.id, p.name), name);
+      people.append(person);
+    }
+    if (count > shown) {
+      const more = document.createElement("div");
+      more.className = "lobby-person more";
+      const n = document.createElement("span");
+      n.className = "count";
+      n.textContent = `+${count - shown}`;
+      const label = document.createElement("span");
+      label.textContent = "more";
+      more.append(n, label);
       people.append(more);
     }
   }
@@ -1191,6 +1203,7 @@ const CallUI = (() => {
   });
 
   $("join-call").addEventListener("click", safe(join));
+  $("lobby-settings").addEventListener("click", () => $("me").click());
   $("call-bar-leave").addEventListener("click", safe(leave));
   $("call-bar-mic").addEventListener("click", safe(toggleMute));
   $("call-bar-go").addEventListener("click", () => st.server && selectServer(st.server, "call"));

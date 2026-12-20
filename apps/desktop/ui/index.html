@@ -146,16 +146,15 @@
          (.app.in-call): a tile grid with the controls below. -->
     <section class="stage" id="stage" aria-label="Voice and video call">
       <div class="lobby" id="lobby">
-        <svg class="lobby-mark" aria-hidden="true"><use href="#i-logo"/></svg>
         <div class="lobby-body">
-          <div class="eyebrow"><svg class="icon sm"><use href="#i-volume"/></svg> Voice &amp; screen</div>
-          <h2 id="lobby-title">Nobody's in the call</h2>
-          <p class="lobby-sub" id="lobby-sub">Hop in to talk, share your camera or stream your game.</p>
+          <div class="lobby-people" id="lobby-people"></div>
+          <h2 id="lobby-title">No one's in the call</h2>
+          <p class="lobby-sub" id="lobby-sub">Talk, turn on your camera or share your screen.</p>
           <div class="lobby-actions">
-            <button id="join-call" class="btn primary">
-              <svg class="icon"><use href="#i-volume"/></svg> Join call
+            <button id="join-call" class="btn primary">Join call</button>
+            <button id="lobby-settings" class="btn ghost">
+              <svg class="icon sm"><use href="#i-gear"/></svg> Mic and camera
             </button>
-            <div class="lobby-people" id="lobby-people"></div>
           </div>
         </div>
       </div>
