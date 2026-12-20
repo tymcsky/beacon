@@ -1,49 +1,64 @@
 # Builds the Windows installer and publishes it as a GitHub Release.
 #
 # To release: bump the version in Cargo.toml ([workspace.package]) and
-# apps/desktop/src-tauri/tauri.conf.json, merge to main, then push a tag
-# that matches, e.g.
+# apps/desktop/src-tauri/tauri.conf.json, optionally add release notes in
+# docs/releases/v<version>.md, and merge to main. Then either:
 #
-#   git tag v0.2.0 && git push origin v0.2.0
-#
-# It can also be started by hand from the Actions tab ("Run workflow") with
-# an existing tag.
+#   - Actions tab > Release > Run workflow on main. It builds main and creates
+#     the tag v<version> for you; or
+#   - push the tag yourself: git tag v1.0.0 && git push origin v1.0.0
 name: Release
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Tag to build and release, e.g. v0.2.0"
-        required: true
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   windows:
     runs-on: windows-latest
-    env:
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ env.TAG }}
 
-      - name: Check the tag matches the app version
+      - name: Work out the release tag
+        id: tag
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $version = (Get-Content apps/desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          if ("v$version" -ne $env:TAG) {
-            Write-Error "Tag $env:TAG does not match the app version $version in tauri.conf.json"
-            exit 1
+          $tag = "v$version"
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            if ($env:GITHUB_REF_NAME -ne $tag) {
+              Write-Error "Tag $env:GITHUB_REF_NAME does not match the app version $version in tauri.conf.json. Bump the version or push the tag $tag instead."
+              exit 1
+            }
+          } else {
+            gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Error "Release $tag already exists. Bump the version in Cargo.toml and tauri.conf.json before running this again."
+              exit 1
+            }
+            $global:LASTEXITCODE = 0
           }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          $notes = "docs/releases/$tag.md"
+          if (Test-Path $notes) {
+            $body = Get-Content $notes -Raw
+          } else {
+            $body = "Beacon $tag for Windows (64-bit).`n`nDownload **Beacon_${version}_x64-setup.exe** below and run it. The app isn't code-signed yet, so if Windows says it ""protected your PC"", click **More info**, then **Run anyway**."
+          }
+          "body<<BEACON_NOTES_EOF" >> $env:GITHUB_OUTPUT
+          $body >> $env:GITHUB_OUTPUT
+          "BEACON_NOTES_EOF" >> $env:GITHUB_OUTPUT
+          Write-Host "Releasing $tag from $env:GITHUB_SHA"
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -57,11 +72,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: apps/desktop
-          tagName: ${{ env.TAG }}
-          releaseName: Beacon ${{ env.TAG }}
-          releaseBody: |
-            Download **Beacon_*_x64-setup.exe** below and run it to install Beacon on Windows.
-
-            Windows may show "Windows protected your PC" because the installer isn't signed yet. Click **More info**, then **Run anyway**.
+          tagName: ${{ steps.tag.outputs.tag }}
+          releaseName: Beacon ${{ steps.tag.outputs.tag }}
+          releaseBody: ${{ steps.tag.outputs.body }}
           releaseDraft: false
           prerelease: false
