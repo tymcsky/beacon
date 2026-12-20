@@ -193,7 +193,6 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
-        id: rust-cache
         with:
           workspaces: ". -> target"
           key: ${{ matrix.target }}
@@ -201,9 +200,6 @@ jobs:
       - name: Build and upload
         uses: tauri-apps/tauri-action@v1
         env:
-          # A full cache hit already has every crate in Cargo.lock, so Cargo
-          # can skip refreshing the crates.io index (~30s on Windows).
-          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -211,18 +207,9 @@ jobs:
           projectPath: apps/desktop
           # Empty for test builds: tauri-action then builds without uploading.
           releaseId: ${{ needs.prepare.outputs.release_id }}
-          args: --target ${{ matrix.target }} ${{ matrix.bundles }} -- --timings
+          args: --target ${{ matrix.target }} ${{ matrix.bundles }}
           # The publish job writes latest.json once every platform is up.
           uploadUpdaterJson: false
-
-      - name: Timing summary
-        shell: python
-        run: |
-          import re, json
-          h = open("target/cargo-timings/cargo-timing.html", encoding="utf8").read()
-          d = json.loads(re.search(r"const UNIT_DATA = (\[.*?\]);", h, re.S).group(1))
-          for u in sorted(d, key=lambda u: -u["duration"])[:12]:
-              print("TIMING", u["name"], u.get("target", ""), "start", round(u["start"], 1), "dur", round(u["duration"], 1), "rmeta", u.get("rmeta_time"))
 
   publish:
     needs: [prepare, build]
