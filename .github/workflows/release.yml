@@ -15,6 +15,13 @@
 # Installed apps only see a release once it is published, so they never pick
 # up a half-uploaded one.
 #
+# Test builds: Run workflow with "Test build only" ticked builds every
+# platform without making a release, so workflow changes can be tried on any
+# branch. The same test build also runs every morning on main to keep the Rust
+# build cache fresh: GitHub drops caches nobody touched for 7 days, and a new
+# Rust version starts the cache over, and either one turns a ~5 minute release
+# into a ~14 minute one. The daily run takes that hit instead of a release.
+#
 # Signing for updates needs the TAURI_SIGNING_PRIVATE_KEY secret and the
 # UPDATER_PUBKEY variable; see docs/updates.md.
 name: Release
@@ -23,13 +30,26 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Test build only (build every platform, don't release)
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 9 * * *"
 
 permissions:
   contents: write
 
+env:
+  # Scheduled runs are always test builds.
+  DRY_RUN: ${{ github.event_name == 'schedule' || inputs.dry_run == true }}
+
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  # A test build never holds up a real release, and a newer test build
+  # replaces one still running.
+  group: release-${{ github.ref }}-${{ (github.event_name == 'schedule' || inputs.dry_run == true) && 'test' || 'release' }}
+  cancel-in-progress: ${{ github.event_name == 'schedule' || inputs.dry_run == true }}
 
 jobs:
   prepare:
@@ -42,6 +62,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Check the update signing setup
+        if: env.DRY_RUN != 'true'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           UPDATER_PUBKEY: ${{ vars.UPDATER_PUBKEY }}
@@ -60,6 +81,11 @@ jobs:
           $version = (Get-Content apps/desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           $tag = "v$version"
           $repo = $env:GITHUB_REPOSITORY
+          if ($env:DRY_RUN -eq "true") {
+            "version=$version" >> $env:GITHUB_OUTPUT
+            Write-Host "Test build of $version from $env:GITHUB_SHA; no release."
+            exit 0
+          }
           if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne $tag) {
             Write-Error "Tag $env:GITHUB_REF_NAME does not match the app version $version in tauri.conf.json. Bump the version or push the tag $tag instead."
             exit 1
@@ -108,6 +134,7 @@ jobs:
           Write-Host "Releasing $tag from $env:GITHUB_SHA (draft release $id)"
 
       - uses: actions/upload-artifact@v4
+        if: env.DRY_RUN != 'true'
         with:
           name: release-notes
           path: ${{ runner.temp }}/release/notes.md
@@ -121,6 +148,10 @@ jobs:
           - name: Windows
             os: windows-latest
             target: x86_64-pc-windows-msvc
+            # Only the NSIS installer: it's what the release notes point to
+            # and what the updater installs. The MSI took another ~20s to
+            # build and upload and nobody used it.
+            bundles: --bundles nsis
           - name: macOS (Apple Silicon)
             os: macos-latest
             target: aarch64-apple-darwin
@@ -147,6 +178,7 @@ jobs:
       # builds don't need the private key.
       - name: Set up update signing
         shell: pwsh
+        if: vars.UPDATER_PUBKEY != ''
         env:
           UPDATER_PUBKEY: ${{ vars.UPDATER_PUBKEY }}
         run: |
@@ -173,13 +205,15 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/desktop
+          # Empty for test builds: tauri-action then builds without uploading.
           releaseId: ${{ needs.prepare.outputs.release_id }}
-          args: --target ${{ matrix.target }}
+          args: --target ${{ matrix.target }} ${{ matrix.bundles }}
           # The publish job writes latest.json once every platform is up.
           uploadUpdaterJson: false
 
   publish:
     needs: [prepare, build]
+    if: needs.prepare.outputs.release_id != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
