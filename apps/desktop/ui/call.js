@@ -141,8 +141,12 @@ const CallUI = (() => {
     return [Math.max(2, Math.round((w * scale) / 2) * 2), Math.max(2, Math.round((h * scale) / 2) * 2)];
   }
 
+  // Cameras: 720p30 when the links allow (1.5 Mbps is clean 720p H.264),
+  // stepping down in resolution as the bitrate drops (see setBitrate).
+  const CAMERA = { width: 1280, height: 720, bps: 1_500_000 };
+
   async function openCamera() {
-    const video = { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 30, max: 30 } };
+    const video = { width: { ideal: CAMERA.width }, height: { ideal: CAMERA.height }, frameRate: { ideal: 30, max: 30 } };
     const id = localStorage.getItem("beacon.camera");
     if (id) {
       try {
@@ -179,10 +183,10 @@ const CallUI = (() => {
     const s = track.getSettings();
     // Never upscale: a 1080p screen shared at "1440p" stays 1080p.
     const [width, height] = camera
-      ? fit(s.width || 640, s.height || 360, 640, 360)
+      ? fit(s.width || CAMERA.width, s.height || CAMERA.height, CAMERA.width, CAMERA.height)
       : fit(s.width || preset.width, s.height || preset.height, preset.width, preset.height);
     const fps = camera ? 30 : Math.max(1, Math.min(preset.fps, Math.round(s.frameRate || preset.fps)));
-    const maxBitrate = camera ? 700_000 : shareBitrate(preset, choice.bitrate, width, height);
+    const maxBitrate = camera ? CAMERA.bps : shareBitrate(preset, choice.bitrate, width, height);
     let config;
     try {
       // Temporal layers let a weak link get half the frames instead of a
@@ -208,6 +212,10 @@ const CallUI = (() => {
       width,
       height,
       maxBitrate,
+      // Text stays at full size (blurry text is worse than a low frame
+      // rate); everything else may step down on a weak link.
+      scalable: camera || preset.hint !== "detail",
+      scale: 1,
       paused: true, // until Rust says someone is watching
       forceKey: true,
       bitrate: 0,
@@ -334,11 +342,32 @@ const CallUI = (() => {
     }
     if (t.paused) t.forceKey = true;
     t.paused = false;
-    if (t.bitrate !== bps && t.encoder.state === "configured") {
+    const scale = t.scalable ? pickScale(t.scale, bps / t.maxBitrate) : 1;
+    if ((t.bitrate !== bps || t.scale !== scale) && t.encoder.state === "configured") {
       t.bitrate = bps;
-      t.config = { ...t.config, bitrate: bps };
+      const resized = scale !== t.scale;
+      t.scale = scale;
+      const [width, height] = fit(t.width * scale, t.height * scale, t.width * scale, t.height * scale);
+      t.config = { ...t.config, bitrate: bps, width, height };
       t.encoder.configure(t.config);
+      if (resized) {
+        // The encoder scales our frames to the new size; a new size starts
+        // with a keyframe.
+        t.forceKey = true;
+        uiLog("info", `${t.kind} now ${width}x${height} at ${bps} bps`);
+      }
     }
+  }
+
+  // Resolution for a bitrate, as a fraction of the full size: fewer pixels
+  // with enough bits look sharper than many starved ones (blocky smears).
+  // Steps down at once, back up only with some margin, so it doesn't flap.
+  function pickScale(current, ratio) {
+    const down = ratio < 0.25 ? 0.5 : ratio < 0.5 ? 0.75 : 1;
+    const up = ratio >= 0.65 ? 1 : ratio >= 0.33 ? 0.75 : 0.5;
+    if (down < current) return down;
+    if (up > current) return up;
+    return current;
   }
 
   // ---- receiving video ----

@@ -11,7 +11,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -62,6 +62,9 @@ pub struct CallApp {
     /// Chosen mic and speakers, for this and later calls.
     devices: Mutex<DeviceChoice>,
     noise_suppression_off: AtomicBool,
+    /// Worst voice loss our listeners report plus one, for the encoder's
+    /// FEC; 0 until someone reports.
+    audio_loss: AtomicU8,
     /// Per-person volume, heard only by us (0 mutes them for us).
     volumes: Mutex<HashMap<PublicKey, f32>>,
     /// Where received video goes: the webview's decoders.
@@ -241,6 +244,9 @@ async fn start_engine(
             engine.set_muted(state.muted);
             engine.set_deafened(state.deafened);
             engine.set_noise_suppression(!app.noise_suppression_off.load(Ordering::Relaxed));
+            if let Some(loss) = app.audio_loss.load(Ordering::Relaxed).checked_sub(1) {
+                engine.set_expected_loss(loss);
+            }
             for (peer, volume) in app.volumes.lock().unwrap().iter() {
                 engine.set_volume(*peer, *volume);
             }
@@ -607,6 +613,17 @@ pub fn emit_event(handle: &AppHandle, app: &CallApp, event: CallEvent) -> tauri:
                 bps: Some(bps),
             },
         ),
+        CallEvent::AudioLoss { percent } => {
+            app.audio_loss
+                .store(percent.saturating_add(1), Ordering::Relaxed);
+            if let Some(active) = app.active.lock().unwrap().as_ref()
+                && let Some(engine) = active.engine()
+            {
+                engine.set_expected_loss(percent);
+            }
+            tracing::info!(percent, "voice FEC tuned for listeners' loss");
+            Ok(())
+        }
         CallEvent::Ended { server } => {
             let mut active = app.active.lock().unwrap();
             if active.as_ref().is_some_and(|a| a.call.server() == server) {
