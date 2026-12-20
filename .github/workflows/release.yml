@@ -193,6 +193,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        id: rust-cache
         with:
           workspaces: ". -> target"
           key: ${{ matrix.target }}
@@ -200,6 +201,9 @@ jobs:
       - name: Build and upload
         uses: tauri-apps/tauri-action@v1
         env:
+          # A full cache hit already has every crate in Cargo.lock, so Cargo
+          # can skip refreshing the crates.io index (~30s on Windows).
+          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
