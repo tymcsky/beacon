@@ -6,6 +6,9 @@ const { listen } = window.__TAURI__.event;
 
 const list = document.getElementById("people");
 
+// No webview right-click menu (back, refresh, inspect) on the overlay.
+document.addEventListener("contextmenu", (e) => e.preventDefault());
+
 function render(view) {
   const corner = view?.corner ?? "top-left";
   document.body.classList.toggle("bottom", corner.startsWith("bottom"));
