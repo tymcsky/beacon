@@ -376,11 +376,59 @@
         <select id="camera-select"></select>
       </label>
       <p class="muted small">Theme and device changes apply right away, also during a call.</p>
+      <div class="settings-section">Identity</div>
+      <p class="muted small id-note">Your account is a key stored on this PC. Back it up so a reinstall or a new PC can be you again, in all your servers.</p>
+      <div class="photo-actions">
+        <button type="button" id="backup-open" class="btn sm">Back up identity</button>
+        <button type="button" id="restore-open" class="btn ghost sm">Restore from backup</button>
+      </div>
       <div class="row">
         <button type="submit" class="btn primary">Save</button>
         <button type="button" class="btn ghost" data-close>Close</button>
         <span class="muted version">Beacon <span id="version"></span>
           · <button type="button" class="link-btn" id="update-check">Check for updates</button></span>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="backup-dialog" class="settings">
+    <form method="dialog" id="backup-form">
+      <h2>Back up your identity</h2>
+      <p class="muted small">Saves a small file with your key, name and server list to your Downloads folder. Your chat history isn't in it: it syncs back from friends once you're in again.</p>
+      <label class="field">Password (recommended)
+        <input type="password" id="backup-pass" autocomplete="new-password" />
+      </label>
+      <label class="field">Password again
+        <input type="password" id="backup-pass2" autocomplete="new-password" />
+      </label>
+      <p class="muted small">Anyone with the file can be you, so keep it somewhere safe. If you forget the password, the backup can't be opened.</p>
+      <div id="backup-done" class="backup-done" hidden>
+        <div>Saved <b id="backup-file"></b></div>
+        <button type="button" class="link-btn" id="backup-reveal">Show in folder</button>
+      </div>
+      <div class="row">
+        <button type="submit" class="btn primary" id="backup-go">Save backup</button>
+        <button type="button" class="btn ghost" data-close>Close</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="restore-dialog" class="settings">
+    <form method="dialog" id="restore-form">
+      <h2>Restore your identity</h2>
+      <p class="muted small">Makes this PC the identity in a backup, and rejoins its servers. Servers already on this PC stay. Beacon restarts afterwards.</p>
+      <div class="photo-actions">
+        <button type="button" id="restore-pick" class="btn sm">Choose backup file</button>
+        <span id="restore-file" class="muted small restore-file"></span>
+      </div>
+      <input type="file" id="restore-input" accept=".txt,text/plain" hidden />
+      <label class="field" id="restore-pass-field" hidden>Backup password
+        <input type="password" id="restore-pass" autocomplete="current-password" />
+      </label>
+      <p class="warn small">The identity on this PC now is replaced. Back it up first if you want to keep it. Only use one identity on one PC at a time: two copies online together will keep knocking each other offline.</p>
+      <div class="row">
+        <button type="submit" class="btn danger" id="restore-go" disabled>Restore and restart</button>
+        <button type="button" class="btn ghost" data-close>Cancel</button>
       </div>
     </form>
   </dialog>
@@ -536,5 +584,6 @@
   <script src="media.js"></script>
   <script src="chat.js"></script>
   <script src="call.js"></script>
+  <script src="identity.js"></script>
 </body>
 </html>

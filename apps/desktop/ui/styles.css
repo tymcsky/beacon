@@ -1007,3 +1007,39 @@ input[type="range"]#ptt-delay { width: 100%; accent-color: var(--accent); paddin
 @media (max-width: 1080px) {
   .app.panel-open { grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--panel-w, 300px); }
 }
+/* Connection badge on a friend's tile: signal bars colored by link
+   quality, and whether the link is direct or through a relay. */
+.tile-label .link-q {
+  display: inline-flex; align-items: center; gap: 5px; margin-left: 2px; padding: 0;
+  background: none; border: 0; font: inherit; font-weight: 500; font-size: 11.5px;
+  color: var(--text-2); cursor: pointer;
+}
+.tile-label .link-q:hover { color: var(--text); }
+.tile-label .link-q.relayed { color: var(--amber); }
+.link-q .bars { display: inline-flex; align-items: flex-end; gap: 1.5px; height: 11px; }
+.link-q .bars i { display: block; width: 3px; border-radius: 1px; background: currentColor; opacity: 0.3; }
+.link-q .bars i:nth-child(1) { height: 4px; }
+.link-q .bars i:nth-child(2) { height: 7px; }
+.link-q .bars i:nth-child(3) { height: 11px; }
+.link-q.good .bars i { background: var(--green); opacity: 1; }
+.link-q.fair .bars i:nth-child(-n+2) { background: var(--amber); opacity: 1; }
+.link-q.poor .bars i:nth-child(1) { background: var(--red); opacity: 1; }
+.tile-strip .tile-label .link-q { font-size: 0; gap: 0; }
+/* Call stats overlay, shown on every friend's tile when turned on. */
+.tile-stats {
+  position: absolute; left: 10px; top: 10px; max-width: calc(100% - 20px);
+  padding: 6px 9px; border-radius: var(--r-sm); background: rgba(0, 0, 0, 0.66); backdrop-filter: blur(6px);
+  font-size: 11.5px; line-height: 1.45; color: #e8e8ea; font-variant-numeric: tabular-nums; pointer-events: none;
+}
+.tile-strip .tile-stats { display: none; }
+
+/* Settings > Identity */
+.id-note { margin: 0; }
+.backup-done {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 12px; border-radius: var(--r-md); font-size: 12.5px;
+  background: color-mix(in srgb, var(--green) 12%, var(--bg-1)); border: 1px solid color-mix(in srgb, var(--green) 40%, var(--bg-1));
+}
+.backup-done b { font-weight: 600; word-break: break-all; }
+.restore-file { align-self: center; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.warn { color: var(--amber); margin: 4px 0 0; }

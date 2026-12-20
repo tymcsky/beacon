@@ -78,6 +78,21 @@ audio packets and video frames sent, received and lost, and keyframe
 requests, plus which video encoder was picked and when the first frame from
 each friend was shown. Set `RUST_LOG=beacon=debug` for more.
 
+A pair of iroh warnings, `Ignoring connection: accepting failed:
+authentication failed`, can show up now and then. They are harmless: QUIC
+couldn't decrypt one stray connection-opening packet, typically a late copy
+(often one that came the slow way, through a relay) of a handshake for a
+short connection that had already finished, so the packet is dropped. No
+connection is lost.
+
+### Identity backup
+
+Your identity is the key in `beacon.db`. Settings > Identity saves it, with
+your name and server list, to an (optionally password-encrypted) text file
+in Downloads; restoring one on a new install makes that PC you again and
+rejoins your servers, whose history then syncs back from friends. Run one
+identity on one PC at a time.
+
 ## Text chat
 
 Each server's text feed is an iroh-gossip topic whose id is the server id.

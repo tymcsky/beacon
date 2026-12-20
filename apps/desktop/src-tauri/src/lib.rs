@@ -14,10 +14,12 @@
 //! with `chat:update` (a message's new state) and `chat:mention` events.
 //! Online status is in [`presence`] (`presence:me`, `presence:changed`),
 //! and unread counts and notifications in [`activity`] (`unread:changed`).
+//! Identity backup and restore are in [`identity`].
 
 mod activity;
 mod call;
 mod chat;
+mod identity;
 mod logs;
 mod media;
 mod overlay;
@@ -836,6 +838,10 @@ pub fn run() {
             overlay::overlay_update,
             overlay::overlay_state,
             ptt::ptt_local_key,
+            identity::backup_identity,
+            identity::reveal_backup,
+            identity::inspect_backup,
+            identity::restore_identity,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Beacon")
