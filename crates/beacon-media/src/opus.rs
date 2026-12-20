@@ -77,6 +77,17 @@ impl Encoder {
         Ok(enc)
     }
 
+    /// Tunes the encoder for music and game sound rather than speech.
+    pub fn set_music(&mut self) {
+        unsafe {
+            opus_encoder_ctl!(
+                self.0,
+                unsafe_ffi::OPUS_SET_SIGNAL_REQUEST,
+                unsafe_ffi::OPUS_SIGNAL_MUSIC
+            );
+        }
+    }
+
     /// Retunes in-band FEC for this much expected packet loss (0-100). At 0
     /// no FEC is sent and every bit goes to quality.
     pub fn set_packet_loss(&mut self, percent: i32) {
