@@ -122,7 +122,8 @@ impl Track {
     /// Where the estimate starts for a new watcher.
     fn start_bps(self) -> f64 {
         match self {
-            Track::Camera => 500_000.0,
+            // 540p at once; 720p after a few seconds of probing.
+            Track::Camera => 900_000.0,
             Track::Screen => 2_000_000.0,
         }
     }
@@ -232,6 +233,11 @@ pub enum CallEvent {
         track: Track,
         bps: u32,
     },
+    /// The worst voice packet loss any listener reports, in percent: tune
+    /// the voice encoder's FEC for it.
+    AudioLoss {
+        percent: u8,
+    },
     /// Our call ended without us leaving (e.g. we left the server).
     Ended {
         server: ServerId,
@@ -295,10 +301,23 @@ pub(crate) struct PresenceEntry {
 /// Messages on a call's control stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum Control {
-    Hello { server: ServerId, name: String },
+    Hello {
+        server: ServerId,
+        name: String,
+    },
     State(MediaState),
-    Watch { track: Track, on: bool },
-    Keyframe { track: Track },
+    Watch {
+        track: Track,
+        on: bool,
+    },
+    Keyframe {
+        track: Track,
+    },
+    /// How much of the sender's voice is lost on the way to us, in percent,
+    /// so its encoder can size FEC for it.
+    AudioLoss {
+        percent: u8,
+    },
 }
 
 // ---- node API ----
@@ -321,6 +340,7 @@ impl Node {
             local: Mutex::new(MediaState::default()),
             tracks: Default::default(),
             keyframe_asked: Default::default(),
+            audio_loss: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             rt: self.inner.rt.clone(),
         });
@@ -564,6 +584,8 @@ pub(crate) struct CallState {
     local: Mutex<MediaState>,
     tracks: [Mutex<LocalTrack>; 2],
     keyframe_asked: [Mutex<Option<Instant>>; 2],
+    /// Voice loss last given to the app.
+    audio_loss: Mutex<Option<u8>>,
     tasks: Mutex<Vec<AbortOnDropHandle<()>>>,
     rt: tokio::runtime::Handle,
 }
@@ -674,6 +696,24 @@ impl CallState {
     fn emit(&self, event: CallEvent) {
         if let Some(inner) = self.inner.upgrade() {
             let _ = inner.events.send(Event::Call(event));
+        }
+    }
+
+    /// Tells our voice encoder the worst loss any listener reports.
+    fn update_audio_loss(&self) {
+        let worst = self
+            .links
+            .lock()
+            .unwrap()
+            .values()
+            .map(|l| l.shared.remote_loss.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(0) as u8;
+        let mut last = self.audio_loss.lock().unwrap();
+        if *last != Some(worst) {
+            *last = Some(worst);
+            drop(last);
+            self.emit(CallEvent::AudioLoss { percent: worst });
         }
     }
 
@@ -817,6 +857,8 @@ impl CallState {
             relayed: AtomicBool::new(true),
             rtt_ms: AtomicU32::new(0),
             stats: LinkStats::default(),
+            audio_loss: Mutex::new(LossMeter::default()),
+            remote_loss: AtomicU32::new(0),
         });
         let me = Arc::downgrade(self);
         let tasks = vec![
@@ -866,6 +908,7 @@ impl CallState {
         if removed.is_some() {
             info!(peer = %peer.fmt_short(), "call link down");
             self.emit(CallEvent::PeerLeft { peer });
+            self.update_audio_loss();
             self.update_bitrates();
         }
     }
@@ -889,6 +932,73 @@ struct LinkShared {
     relayed: AtomicBool,
     rtt_ms: AtomicU32,
     stats: LinkStats,
+    /// Voice loss on the way to us from this peer.
+    audio_loss: Mutex<LossMeter>,
+    /// Voice loss this peer reports from us, in percent.
+    remote_loss: AtomicU32,
+}
+
+/// Counts voice packets lost on a link. Senders stop sending between words,
+/// and those gaps are long; a gap of a few frames inside speech is loss.
+#[derive(Default)]
+struct LossMeter {
+    last_seq: Option<u32>,
+    received: u32,
+    lost: u32,
+    /// Smoothed loss, percent.
+    percent: f32,
+    reported: Option<u8>,
+    reported_at: Option<Instant>,
+}
+
+/// A gap of more frames than this is a pause, not loss.
+const MAX_LOSS_GAP: u32 = 5;
+
+impl LossMeter {
+    fn packet(&mut self, seq: u32) {
+        match self.last_seq {
+            Some(last) if seq > last => {
+                let gap = seq - last - 1;
+                if gap <= MAX_LOSS_GAP {
+                    self.lost += gap;
+                }
+                self.last_seq = Some(seq);
+            }
+            // Late, after we counted it lost.
+            Some(last) if last - seq <= MAX_LOSS_GAP => self.lost = self.lost.saturating_sub(1),
+            _ => self.last_seq = Some(seq),
+        }
+        self.received += 1;
+    }
+
+    /// Folds in the last interval. Returns a new percentage to report, when
+    /// it changed enough or it's been a while.
+    fn update(&mut self) -> Option<u8> {
+        let total = self.received + self.lost;
+        // Half a second of speech at least, or it's noise.
+        if total >= 25 {
+            let now = 100.0 * self.lost as f32 / total as f32;
+            // Rise fast, fall slowly: a burst of loss should get FEC now.
+            let k = if now > self.percent { 0.6 } else { 0.2 };
+            self.percent += (now - self.percent) * k;
+            self.received = 0;
+            self.lost = 0;
+        }
+        let p = self.percent.round().clamp(0.0, 100.0) as u8;
+        let stale = self
+            .reported_at
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(20));
+        let changed = self
+            .reported
+            .is_none_or(|r| r.abs_diff(p) >= 2 || (p == 0) != (r == 0));
+        if changed || stale {
+            self.reported = Some(p);
+            self.reported_at = Some(Instant::now());
+            Some(p)
+        } else {
+            None
+        }
+    }
 }
 
 /// Counters for the log, reset each time they are written.
@@ -925,6 +1035,8 @@ impl LinkShared {
             frames_rx = take(&self.stats.frames_rx),
             frames_rx_lost = take(&self.stats.frames_rx_lost),
             keyframes_asked = take(&self.stats.keyframes_asked),
+            audio_loss_in = self.audio_loss.lock().unwrap().percent.round() as u32,
+            audio_loss_out = self.remote_loss.load(Ordering::Relaxed),
             watching_cam = self.watching[0].load(Ordering::Relaxed),
             watching_screen = self.watching[1].load(Ordering::Relaxed),
             cam_kbps = est(Track::Camera),
@@ -1165,6 +1277,10 @@ async fn call_tick(call: Weak<CallState>) {
                 );
             }
             link.log_stats();
+            let report = link.audio_loss.lock().unwrap().update();
+            if let Some(percent) = report {
+                let _ = link.control.send(Control::AudioLoss { percent });
+            }
             if was.0 != now.0 || was.1.abs_diff(now.1) > (was.1 / 5).max(5) {
                 call.emit(CallEvent::PeerLink {
                     peer: link.id,
@@ -1315,6 +1431,10 @@ async fn write_control(send: &mut SendStream, msg: &Control) -> Result<()> {
 }
 
 async fn read_control(recv: &mut RecvStream) -> Result<Control> {
+    Ok(postcard::from_bytes(&read_control_body(recv).await?)?)
+}
+
+async fn read_control_body(recv: &mut RecvStream) -> Result<Vec<u8>> {
     let mut len = [0u8; 4];
     recv.read_exact(&mut len).await?;
     let len = u32::from_le_bytes(len) as usize;
@@ -1323,7 +1443,7 @@ async fn read_control(recv: &mut RecvStream) -> Result<Control> {
     }
     let mut body = vec![0u8; len];
     recv.read_exact(&mut body).await?;
-    Ok(postcard::from_bytes(&body)?)
+    Ok(body)
 }
 
 async fn control_writer(mut send: SendStream, mut rx: mpsc::UnboundedReceiver<Control>) {
@@ -1336,8 +1456,13 @@ async fn control_writer(mut send: SendStream, mut rx: mpsc::UnboundedReceiver<Co
 
 async fn control_reader(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: RecvStream) {
     loop {
-        let Ok(msg) = read_control(&mut recv).await else {
+        let Ok(body) = read_control_body(&mut recv).await else {
             return;
+        };
+        // A message from a newer version we don't know: skip it, rather
+        // than stop listening to this peer.
+        let Ok(msg) = postcard::from_bytes::<Control>(&body) else {
+            continue;
         };
         let Some(call) = call.upgrade() else { return };
         match msg {
@@ -1387,6 +1512,10 @@ async fn control_reader(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: 
                 link.tx[track.idx()].lock().unwrap().need_key = true;
                 call.request_keyframe(track);
             }
+            Control::AudioLoss { percent } => {
+                link.remote_loss.store(percent as u32, Ordering::Relaxed);
+                call.update_audio_loss();
+            }
         }
     }
 }
@@ -1401,6 +1530,7 @@ async fn datagram_reader(call: Weak<CallState>, link: Arc<LinkShared>) {
         if d.len() > 5 && d[0] == DATAGRAM_AUDIO {
             let seq = u32::from_le_bytes([d[1], d[2], d[3], d[4]]);
             link.stats.audio_rx.fetch_add(1, Ordering::Relaxed);
+            link.audio_loss.lock().unwrap().packet(seq);
             sink.audio(link.id, seq, &d[5..]);
         }
     }
@@ -1702,6 +1832,44 @@ mod tests {
         assert!(
             frame_deadline(&f, 250_000.0, Duration::from_millis(150)) >= Duration::from_secs(4)
         );
+    }
+
+    #[test]
+    fn loss_meter_tells_loss_from_pauses() {
+        let mut m = LossMeter::default();
+        // 100 frames of speech with every 10th lost, then a long pause,
+        // then more speech: 10% loss, the pause isn't counted.
+        for seq in 0..100u32 {
+            if seq % 10 != 5 {
+                m.packet(seq);
+            }
+        }
+        for seq in 400..450u32 {
+            m.packet(seq);
+        }
+        let first = m.update().unwrap();
+        // 10 of 150 lost, smoothed up from 0 on the first report.
+        assert!((3..=7).contains(&first), "{first}");
+        for _ in 0..5 {
+            for seq in 0..100u32 {
+                if seq % 10 != 5 {
+                    m.packet(1000 + seq);
+                }
+            }
+            m.update();
+        }
+        assert!((m.percent - 10.0).abs() < 2.0, "{}", m.percent);
+        // Clean from now on: it comes back down to 0 and says so.
+        let mut last = None;
+        for round in 0..30u32 {
+            for seq in 0..100u32 {
+                m.packet(5000 + round * 100 + seq);
+            }
+            if let Some(p) = m.update() {
+                last = Some(p);
+            }
+        }
+        assert_eq!(last, Some(0));
     }
 
     #[test]
