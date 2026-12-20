@@ -183,8 +183,62 @@ async fn invite(node: State<'_, Node>, server_id: String) -> CmdResult<String> {
 }
 
 #[tauri::command]
-fn leave_server(node: State<'_, Node>, server_id: String) -> CmdResult<()> {
-    node.leave(self::server_id(&server_id)?).map_err(err)
+async fn leave_server(node: State<'_, Node>, server_id: String) -> CmdResult<()> {
+    node.leave(self::server_id(&server_id)?).await.map_err(err)
+}
+
+#[derive(Serialize, Clone)]
+struct MemberDto {
+    id: String,
+    name: String,
+    /// False once they left (until they rejoin).
+    joined: bool,
+    at_ms: u64,
+}
+
+/// What the server settings page shows.
+#[derive(Serialize, Clone)]
+struct ServerInfoDto {
+    id: String,
+    name: String,
+    /// Who made it, when known: servers from before creators were recorded
+    /// have none.
+    creator_id: Option<String>,
+    /// This device made it (or, for an older server, posted first).
+    can_delete: bool,
+    /// The server is from before creators were recorded.
+    legacy: bool,
+    members: Vec<MemberDto>,
+}
+
+#[tauri::command]
+fn server_info(node: State<'_, Node>, server_id: String) -> CmdResult<ServerInfoDto> {
+    let id = self::server_id(&server_id)?;
+    let server = node
+        .servers()
+        .map_err(err)?
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| "unknown server".to_string())?;
+    let members = node
+        .members(id)
+        .map_err(err)?
+        .into_iter()
+        .map(|m| MemberDto {
+            id: m.member.to_string(),
+            name: beacon_core::display_safe(&m.name, beacon_core::MAX_NAME_CHARS),
+            joined: m.joined,
+            at_ms: m.at_ms,
+        })
+        .collect();
+    Ok(ServerInfoDto {
+        id: server.id.to_string(),
+        name: beacon_core::display_safe(&server.name, beacon_net::MAX_SERVER_NAME_CHARS),
+        creator_id: server.owner.map(|o| o.key.to_string()),
+        can_delete: node.can_delete(&server),
+        legacy: server.owner.is_none(),
+        members,
+    })
 }
 
 /// Whether this device may delete the server for everyone. Asked when the
@@ -258,6 +312,13 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
                 Event::Message(m) => app.emit("chat:message", MessageDto::new(&node, m)),
                 Event::Call(e) => call::emit_event(&app, &app.state::<call::CallApp>(), e),
                 Event::MediaProgress(p) => app.emit("media:progress", media::ProgressDto::from(p)),
+                Event::Members { server } => app.emit(
+                    "server:members",
+                    PeersDto {
+                        server_id: server.to_string(),
+                        online: node.online_peers(server),
+                    },
+                ),
                 Event::ServerDeleted { server, name } => app.emit(
                     "server:deleted",
                     DeletedDto {
@@ -387,6 +448,7 @@ pub fn run() {
             leave_server,
             delete_server,
             can_delete_server,
+            server_info,
             messages,
             send_message,
             media::add_media,
