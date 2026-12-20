@@ -158,6 +158,7 @@ impl JitterBuffer {
             }
         };
 
+        let mut advance = true;
         let kind = if let Some(packet) = self.packets.remove(&next) {
             self.missing_run = 0;
             match self.decoder.decode(&packet, out) {
@@ -184,25 +185,42 @@ impl JitterBuffer {
             if !repaired && self.decoder.conceal(out).is_err() {
                 out.fill(0);
             }
+            // Nothing newer has arrived either: the packet is late, not
+            // lost. Wait for it instead of skipping it, which deepens the
+            // buffer by one frame exactly when the network shows it needs
+            // more (packets that came later would only be thrown away).
+            if self.packets.is_empty() {
+                advance = false;
+            }
             Frame::Concealed
         };
-        let mut next = next.wrapping_add(1);
+        let mut next = if advance { next.wrapping_add(1) } else { next };
 
         // Holding more than we need adds latency: skip a frame now and then
-        // until we are back at the target.
+        // until we are back at the target. Skip quiet frames where we can,
+        // which can't be heard; decoding the skipped frame keeps the
+        // decoder's state continuous.
         let held = self
             .packets
             .last_key_value()
             .map(|(&last, _)| last.saturating_sub(next) + 1)
             .unwrap_or(0);
-        if held > target + 2 {
+        if advance && held > target + 2 {
             self.deep_run += 1;
-            // Far too much (after a burst): catch up quickly. A little too
-            // much: drop one frame in five, which is barely audible.
-            let every = if held > target * 2 + 4 { 1 } else { 5 };
-            if self.deep_run >= every {
+            let far = held > target * 2 + 4;
+            let quiet = is_quiet(out);
+            // Far too much (after a burst): catch up now. A little too
+            // much: wait for a quiet frame, or drop one in 25.
+            if (far || quiet || self.deep_run >= 25)
+                && let Some(packet) = self.packets.remove(&next)
+            {
+                let mut skipped = [0i16; FRAME_SAMPLES];
+                if self.decoder.decode(&packet, &mut skipped).is_ok() && !quiet {
+                    // Play the frame after instead: the decoder's state
+                    // stays continuous, and only the output jumps.
+                    *out = skipped;
+                }
                 self.deep_run = 0;
-                self.packets.remove(&next);
                 next = next.wrapping_add(1);
             }
         } else {
@@ -212,6 +230,12 @@ impl JitterBuffer {
         self.next = Some(next);
         kind
     }
+}
+
+/// Whether a decoded frame is near silence (RMS under about -50 dBFS).
+fn is_quiet(pcm: &[i16; FRAME_SAMPLES]) -> bool {
+    let sum: i64 = pcm.iter().map(|&s| (s as i64) * (s as i64)).sum();
+    sum < 100 * 100 * FRAME_SAMPLES as i64
 }
 
 #[cfg(test)]
@@ -253,7 +277,9 @@ mod tests {
         }
         let audio = kinds.iter().filter(|k| **k == Frame::Audio).count();
         let concealed = kinds.iter().filter(|k| **k == Frame::Concealed).count();
-        assert_eq!(concealed, 1, "{kinds:?}");
+        // The loss is noticed when nothing newer has arrived yet, so the
+        // buffer first waits one frame for it, then repairs it from FEC.
+        assert_eq!(concealed, 2, "{kinds:?}");
         assert!(audio >= 37, "{kinds:?}");
     }
 
@@ -284,20 +310,139 @@ mod tests {
 
     #[test]
     fn trims_excess_latency() {
-        let pk = packets(60);
+        let pk = packets(200);
         let mut jb = JitterBuffer::new().unwrap();
         let t0 = Instant::now();
         let mut out = [0i16; FRAME_SAMPLES];
-        // A burst: 20 frames arrive at once, then one per tick.
+        // A burst: 20 frames arrive at once, then one per tick. The sound
+        // never pauses, so the last bit of excess goes one frame in 25.
         for i in 0..20u32 {
             jb.push(i, &pk[i as usize], t0);
         }
-        for i in 20..60u32 {
+        for i in 20..200u32 {
             let now = t0 + Duration::from_millis((i - 19) as u64 * 20);
             jb.push(i, &pk[i as usize], now);
             jb.pop(&mut out, now);
         }
         let held = jb.packets.len() as u32;
         assert!(held <= jb.target() + 3, "still holding {held} frames");
+    }
+}
+
+#[cfg(test)]
+mod sim {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::opus::{Encoder, MAX_PACKET};
+
+    /// Plays `secs` of speech through a jittery network into a sound card
+    /// that asks for `callback_ms` at a time; returns (glitches, avg delay ms).
+    pub(super) fn run(
+        secs: u32,
+        callback_ms: u32,
+        jitter_ms: u32,
+        drift_ppm: i64,
+        seed: u64,
+    ) -> (u32, u32) {
+        let mut rng = seed;
+        let mut rand = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % 10_000) as f64 / 10_000.0
+        };
+        let mut enc = Encoder::new(32_000, 10).unwrap();
+        let mut buf = [0u8; MAX_PACKET];
+        let frames = secs * 50;
+        let t0 = Instant::now();
+        // Sender: frame i captured at i*20ms on its own clock, then delayed.
+        let mut arrivals = vec![];
+        let mut last_arrival = 0f64;
+        for i in 0..frames {
+            let mut pcm = [0i16; FRAME_SAMPLES];
+            for (k, s) in pcm.iter_mut().enumerate() {
+                let t = (i as usize * FRAME_SAMPLES + k) as f32 / 48_000.0;
+                *s = ((t * 300.0 * std::f32::consts::TAU).sin() * 6000.0) as i16;
+            }
+            let n = enc.encode(&pcm, &mut buf).unwrap().unwrap();
+            let sent = i as f64 * 20.0 * (1.0 + drift_ppm as f64 / 1e6);
+            let mut delay = 30.0 + rand() * jitter_ms as f64;
+            if rand() < 0.02 {
+                delay += jitter_ms as f64 * 2.0; // wifi spike
+            }
+            // In order, like one network path.
+            let at = (sent + delay).max(last_arrival);
+            last_arrival = at;
+            arrivals.push((at, i, buf[..n].to_vec()));
+        }
+        let mut jb = JitterBuffer::new().unwrap();
+        let mut out = [0i16; FRAME_SAMPLES];
+        let mut next_pkt = 0;
+        let mut glitches = 0;
+        let mut started = false;
+        let mut samples_left = 0usize;
+        let mut played = 0u32;
+        let mut delay_sum = 0f64;
+        let mut t = 0f64;
+        let end = frames as f64 * 20.0 + 200.0;
+        while t < end {
+            while next_pkt < arrivals.len() && arrivals[next_pkt].0 <= t {
+                let (at, seq, ref p) = arrivals[next_pkt];
+                jb.push(seq, p, t0 + Duration::from_micros((at * 1000.0) as u64));
+                next_pkt += 1;
+            }
+            let now = t0 + Duration::from_micros((t * 1000.0) as u64);
+            let mut need = (callback_ms * 48) as usize;
+            while need > 0 {
+                if samples_left == 0 {
+                    let before = jb.next;
+                    let k = jb.pop(&mut out, now);
+                    if k != Frame::Silent {
+                        started = true;
+                        if let Some(seq) = before {
+                            played += 1;
+                            delay_sum += t - seq as f64 * 20.0;
+                        }
+                    }
+                    if started && k == Frame::Concealed {
+                        glitches += 1;
+                    }
+                    if let (Some(b), Some(a)) = (before, jb.next)
+                        && a > b + 1
+                    {
+                        glitches += 1; // dropped a frame
+                    }
+                    samples_left = FRAME_SAMPLES;
+                }
+                let take = need.min(samples_left);
+                samples_left -= take;
+                need -= take;
+            }
+            t += callback_ms as f64;
+        }
+        (glitches, (delay_sum / played.max(1) as f64) as u32)
+    }
+
+    /// Before the buffer could grow mid-stream, this was 400-1200 a minute.
+    #[test]
+    fn few_glitches_on_a_jittery_network() {
+        for (cb, j) in [(10, 20), (30, 20), (40, 40)] {
+            let (glitches, delay) = run(20, cb, j, 200, 0x2545f4914f6cdd1d);
+            assert!(
+                glitches <= 10,
+                "callback {cb}ms jitter {j}ms: {glitches} glitches"
+            );
+            assert!(delay < 250, "callback {cb}ms jitter {j}ms: {delay}ms delay");
+        }
+    }
+
+    #[test]
+    #[ignore = "prints a table: cargo test -p beacon-media --release report -- --ignored --nocapture"]
+    fn report() {
+        for (cb, j) in [(10, 5), (10, 20), (10, 40), (20, 20), (30, 20), (40, 40)] {
+            let (g, d) = run(60, cb, j, 200, 0x9e3779b97f4a7c15);
+            println!("callback {cb}ms jitter {j}ms: {g} glitches/min, delay {d}ms");
+        }
     }
 }
