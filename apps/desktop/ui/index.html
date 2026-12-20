@@ -38,6 +38,12 @@
     <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13a1 1 0 0 0 1.5.9l10.2-6.5a1 1 0 0 0 0-1.8L9.5 4.6A1 1 0 0 0 8 5.5z" fill="currentColor"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
     <symbol id="i-retry" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.5 6.2L3 16M3 21v-5h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20.5l1.4-4.6A8 8 0 1 1 21 12z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></g></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 3h6l-1 6 4 4v2H6v-2l4-4zM12 15v6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-reply" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 6 6v5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16zM13.5 6.5l4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-smile" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M8 14a5 5 0 0 0 8 0"/></g><circle cx="9" cy="9.5" r="1.2" fill="currentColor"/><circle cx="15" cy="9.5" r="1.2" fill="currentColor"/></symbol>
     <symbol id="i-volume" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></g></symbol>
   </svg>
 
@@ -72,13 +78,21 @@
         <button class="btn primary sm" id="update-restart">Restart</button>
       </div>
       <div class="me-card">
-        <div class="avatar-wrap">
-          <span id="me-avatar" class="avatar"></span>
-          <span class="presence online"></span>
-        </div>
-        <div class="me-text">
-          <div id="me-name" class="me-name"></div>
-          <div class="me-status">Online</div>
+        <button id="me-status-btn" class="me-status-btn" title="Set your status" aria-haspopup="menu" aria-expanded="false">
+          <span class="avatar-wrap">
+            <span id="me-avatar" class="avatar"></span>
+            <span id="me-dot" class="presence online"></span>
+          </span>
+          <span class="me-text">
+            <span id="me-name" class="me-name"></span>
+            <span id="me-status" class="me-status">Online</span>
+          </span>
+        </button>
+        <div id="status-menu" class="menu status-menu" role="menu" hidden>
+          <button role="menuitemradio" data-status="online" aria-checked="true"><span class="presence online"></span><span><strong>Online</strong><small>Goes idle after 10 minutes away</small></span></button>
+          <button role="menuitemradio" data-status="idle" aria-checked="false"><span class="presence idle"></span><span><strong>Idle</strong></span></button>
+          <button role="menuitemradio" data-status="dnd" aria-checked="false"><span class="presence dnd"></span><span><strong>Do not disturb</strong><small>No notifications</small></span></button>
+          <button role="menuitemradio" data-status="invisible" aria-checked="false"><span class="presence invisible"></span><span><strong>Invisible</strong><small>Friends see you as offline</small></span></button>
         </div>
         <button id="me" class="icon-btn" title="Settings" aria-label="Settings">
           <svg class="icon"><use href="#i-gear"/></svg>
@@ -102,6 +116,18 @@
         <button role="menuitem" data-action="delete" class="danger" hidden><svg class="icon"><use href="#i-trash"/></svg> Delete server</button>
       </div>
       <div class="topbar-actions">
+        <button id="dm-friend" class="icon-btn" title="Add as a friend" aria-label="Friend" aria-pressed="false" hidden>
+          <svg class="icon"><use href="#i-user-plus"/></svg>
+        </button>
+        <button id="close-dm" class="icon-btn" title="Delete conversation" aria-label="Delete conversation" hidden>
+          <svg class="icon"><use href="#i-trash"/></svg>
+        </button>
+        <button id="open-search" class="icon-btn" title="Search messages (Ctrl+F)" aria-label="Search messages" aria-pressed="false" disabled>
+          <svg class="icon"><use href="#i-search"/></svg>
+        </button>
+        <button id="open-pins" class="icon-btn" title="Pinned messages" aria-label="Pinned messages" aria-pressed="false" disabled>
+          <svg class="icon"><use href="#i-pin"/></svg>
+        </button>
         <button id="server-options" class="icon-btn" title="Server settings" aria-label="Server settings" aria-haspopup="dialog" disabled>
           <svg class="icon"><use href="#i-gear"/></svg>
         </button>
@@ -153,6 +179,13 @@
         <button id="empty-add" class="btn primary">Create or join a server</button>
       </div>
       <ol class="messages" id="messages" aria-live="polite"></ol>
+      <div id="dm-note" class="dm-note" role="status" hidden></div>
+      <div id="reply-bar" class="reply-bar" hidden>
+        <svg class="icon sm"><use href="#i-reply"/></svg>
+        <span>Replying to <strong id="reply-name"></strong></span>
+        <button id="reply-cancel" class="icon-btn sm" type="button" title="Cancel reply (Esc)" aria-label="Cancel reply"><svg class="icon sm"><use href="#i-x"/></svg></button>
+      </div>
+      <ul id="mention-list" class="mention-list" role="listbox" aria-label="People to mention" hidden></ul>
       <div id="composer-tray" class="composer-tray" hidden>
         <div id="pending-media" class="pending-media"></div>
         <div id="pending-previews" class="pending-previews"></div>
@@ -179,9 +212,28 @@
     <aside class="members" id="members" aria-label="Members">
       <div class="section-label" id="members-online"></div>
       <ul id="member-list" class="member-list"></ul>
-      <p class="members-note">Everyone who has posted in this server.</p>
+      <p class="members-note">Everyone in this server, online first.</p>
+    </aside>
+    <!-- Search and pinned messages, shown in place of the members list. -->
+    <aside class="side-panel" id="side-panel" aria-label="Search and pins" hidden>
+      <div class="side-head">
+        <h3 id="side-title">Search</h3>
+        <button id="side-close" class="icon-btn" title="Close (Esc)" aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button>
+      </div>
+      <form id="search-form" class="search-form" role="search">
+        <svg class="icon sm"><use href="#i-search"/></svg>
+        <input id="search-input" type="search" placeholder="Search messages" aria-label="Search messages" autocomplete="off" maxlength="200" />
+      </form>
+      <div id="search-scope" class="search-scope" role="radiogroup" aria-label="Where to search">
+        <button type="button" role="radio" data-scope="server" aria-checked="true">This server</button>
+        <button type="button" role="radio" data-scope="all" aria-checked="false">All servers</button>
+      </div>
+      <p id="search-help" class="side-help">Try <code>from:name</code>, <code>has:image</code>, <code>has:link</code> or <code>is:pinned</code>.</p>
+      <ol id="side-results" class="side-results"></ol>
     </aside>
   </div>
+
+  <div id="emoji-picker" class="emoji-picker" role="dialog" aria-label="Add a reaction" hidden></div>
 
   <div id="error" class="toast" role="alert" hidden></div>
 
@@ -204,6 +256,14 @@
   <dialog id="invite-dialog">
     <h2>Invite friends</h2>
     <p class="muted">Send this to friends. Anyone with it can join and read the history.</p>
+    <label class="field invite-expiry">Stops working after
+      <select id="invite-expiry">
+        <option value="3600">1 hour</option>
+        <option value="86400">1 day</option>
+        <option value="604800" selected>7 days</option>
+        <option value="">Never</option>
+      </select>
+    </label>
     <textarea id="invite-ticket" rows="5" readonly></textarea>
     <div class="row">
       <button id="copy-invite" class="btn primary">Copy</button>
@@ -242,16 +302,133 @@
         <input type="checkbox" id="ns-input" checked />
         <span>Noise suppression<span class="muted"> · filters keyboard, fans and background noise from your mic</span></span>
       </label>
+      <label class="check">
+        <input type="checkbox" id="aec-input" checked />
+        <span>Echo cancellation<span class="muted"> · stops others hearing themselves when you use speakers</span></span>
+      </label>
+      <div class="field">Input mode
+        <div class="seg" role="radiogroup" aria-label="Input mode">
+          <label><input type="radio" name="input-mode" value="vad" checked /> Voice activity</label>
+          <label><input type="radio" name="input-mode" value="ptt" /> Push to talk</label>
+        </div>
+      </div>
+      <div id="ptt-options" hidden>
+        <div class="field">Push-to-talk key
+          <div class="ptt-key-row">
+            <button type="button" class="btn sm" id="ptt-key">Set key</button>
+            <span class="muted small" id="ptt-key-hint">Works while a game is focused. Mouse side buttons work too.</span>
+          </div>
+        </div>
+        <label class="field"><span>Release delay <span class="muted" id="ptt-delay-value"></span></span>
+          <input type="range" id="ptt-delay" min="0" max="1000" step="20" value="200" />
+        </label>
+      </div>
+      <label class="check">
+        <input type="checkbox" id="typing-input" checked />
+        <span>Suppress keyboard clicks<span class="muted"> · keeps typing and key presses off the call when you're not talking</span></span>
+      </label>
+      <div class="settings-section">In-game overlay</div>
+      <label class="check">
+        <input type="checkbox" id="overlay-input" />
+        <span>Show overlay<span class="muted"> · who's in the call and who's talking, on top of your game</span></span>
+      </label>
+      <div id="overlay-options" hidden>
+        <label class="field">Position
+          <select id="overlay-corner">
+            <option value="top-left">Top left</option>
+            <option value="top-right">Top right</option>
+            <option value="bottom-left">Bottom left</option>
+            <option value="bottom-right">Bottom right</option>
+          </select>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="overlay-only-speaking" />
+          <span>Only show who's talking</span>
+        </label>
+        <p class="muted small">Works over games in borderless or windowed mode. Exclusive fullscreen draws over it.</p>
+      </div>
+      <div class="settings-section">Activity</div>
+      <label class="check">
+        <input type="checkbox" id="pref-share-game" />
+        <span>Share the game I'm playing<span class="muted"> · <span id="game-detected"></span></span></span>
+      </label>
+      <div class="settings-section">Notifications</div>
+      <p class="muted small" id="pref-dnd-note" hidden>You're on Do not disturb, so none of these show until you change your status.</p>
+      <label class="check">
+        <input type="checkbox" id="pref-mentions" />
+        <span>Mentions<span class="muted"> · when someone writes @your name, @everyone or @here</span></span>
+      </label>
+      <label class="check">
+        <input type="checkbox" id="pref-messages" />
+        <span>Every message<span class="muted"> · in every server</span></span>
+      </label>
+      <label class="check">
+        <input type="checkbox" id="pref-dms" />
+        <span>Direct messages</span>
+      </label>
+      <label class="check">
+        <input type="checkbox" id="pref-calls" />
+        <span>Friends joining a call</span>
+      </label>
+      <p class="muted small">Notifications show only while Beacon is in the background.</p>
       <div class="settings-section">Video</div>
       <label class="field">Camera
         <select id="camera-select"></select>
       </label>
       <p class="muted small">Theme and device changes apply right away, also during a call.</p>
+      <div class="settings-section">Identity</div>
+      <p class="muted small id-note">Your account is a key stored on this PC. Back it up so a reinstall or a new PC can be you again, in all your servers.</p>
+      <div class="photo-actions">
+        <button type="button" id="backup-open" class="btn sm">Back up identity</button>
+        <button type="button" id="restore-open" class="btn ghost sm">Restore from backup</button>
+      </div>
       <div class="row">
         <button type="submit" class="btn primary">Save</button>
         <button type="button" class="btn ghost" data-close>Close</button>
         <span class="muted version">Beacon <span id="version"></span>
           · <button type="button" class="link-btn" id="update-check">Check for updates</button></span>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="backup-dialog" class="settings">
+    <form method="dialog" id="backup-form">
+      <h2>Back up your identity</h2>
+      <p class="muted small">Saves a small file with your key, name and server list to your Downloads folder. Your chat history isn't in it: it syncs back from friends once you're in again.</p>
+      <label class="field">Password (recommended)
+        <input type="password" id="backup-pass" autocomplete="new-password" />
+      </label>
+      <label class="field">Password again
+        <input type="password" id="backup-pass2" autocomplete="new-password" />
+      </label>
+      <p class="muted small">Anyone with the file can be you, so keep it somewhere safe. If you forget the password, the backup can't be opened.</p>
+      <div id="backup-done" class="backup-done" hidden>
+        <div>Saved <b id="backup-file"></b></div>
+        <button type="button" class="link-btn" id="backup-reveal">Show in folder</button>
+      </div>
+      <div class="row">
+        <button type="submit" class="btn primary" id="backup-go">Save backup</button>
+        <button type="button" class="btn ghost" data-close>Close</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="restore-dialog" class="settings">
+    <form method="dialog" id="restore-form">
+      <h2>Restore your identity</h2>
+      <p class="muted small">Makes this PC the identity in a backup, and rejoins its servers. Servers already on this PC stay. Beacon restarts afterwards.</p>
+      <div class="photo-actions">
+        <button type="button" id="restore-pick" class="btn sm">Choose backup file</button>
+        <span id="restore-file" class="muted small restore-file"></span>
+      </div>
+      <input type="file" id="restore-input" accept=".txt,text/plain" hidden />
+      <label class="field" id="restore-pass-field" hidden>Backup password
+        <input type="password" id="restore-pass" autocomplete="current-password" />
+      </label>
+      <p class="warn small">The identity on this PC now is replaced. Back it up first if you want to keep it. Only use one identity on one PC at a time: two copies online together will keep knocking each other offline.</p>
+      <div class="row">
+        <button type="submit" class="btn danger" id="restore-go" disabled>Restore and restart</button>
+        <button type="button" class="btn ghost" data-close>Cancel</button>
       </div>
     </form>
   </dialog>
@@ -281,6 +458,10 @@
           <option value="12000000">12 Mbps</option>
         </select>
       </label>
+      <label class="check" id="share-audio-row" hidden>
+        <input type="checkbox" id="share-audio" checked />
+        <span>Share computer audio<span class="muted"> · your game, videos and music, never the call itself. About 80 kbps per watcher</span></span>
+      </label>
       <p class="muted small" id="share-note"></p>
       <div class="row">
         <button type="submit" class="btn primary" id="share-go">Choose what to share</button>
@@ -301,6 +482,11 @@
     </div>
     <div class="settings-section">Members — <span id="ss-count"></span></div>
     <ul id="ss-members" class="ss-members"></ul>
+    <div id="ss-banned-wrap" hidden>
+      <div class="settings-section">Banned — <span id="ss-banned-count"></span></div>
+      <p class="muted small ss-hint">Banned people can't rejoin, even with an invite, and what they wrote is hidden.</p>
+      <ul id="ss-banned" class="ss-members"></ul>
+    </div>
     <div class="settings-section">Leave or delete</div>
     <div class="ss-action">
       <div>
@@ -322,6 +508,15 @@
     </div>
   </dialog>
 
+  <dialog id="confirm-dialog">
+    <h2 id="confirm-title"></h2>
+    <p class="muted" id="confirm-text"></p>
+    <div class="row">
+      <button id="confirm-ok" class="btn danger"></button>
+      <button class="btn ghost" data-close>Cancel</button>
+    </div>
+  </dialog>
+
   <dialog id="leave-dialog">
     <h2>Leave <span id="leave-name"></span>?</h2>
     <p class="muted">Its history is deleted from this device, and friends see that you left. They keep their copies, and you can rejoin with an invite.</p>
@@ -336,6 +531,35 @@
     <p class="muted">This deletes the server and its chat history for everyone in it, not just you. Friends who are offline right now lose it the next time they connect. This can't be undone.</p>
     <div class="row">
       <button id="confirm-delete" class="btn danger">Delete for everyone</button>
+      <button class="btn ghost" data-close>Cancel</button>
+    </div>
+  </dialog>
+
+  <dialog id="friends-dialog">
+    <h2>Add a friend</h2>
+    <p class="muted">Friends can message each other without sharing a server. Send them your code and paste theirs below. Messages go through once you've both added each other.</p>
+    <div class="field">Your friend code
+      <textarea id="my-friend-code" rows="3" readonly></textarea>
+    </div>
+    <div class="row">
+      <button id="copy-friend-code" class="btn sm">Copy</button>
+    </div>
+    <form method="dialog" id="add-friend-form">
+      <label class="field">Their friend code
+        <textarea id="friend-code-input" rows="3" placeholder="Paste a code (starts with beaconfriend…)" required></textarea>
+      </label>
+      <div class="row">
+        <button type="submit" class="btn primary">Add friend</button>
+        <button type="button" class="btn ghost" data-close>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="close-dm-dialog">
+    <h2>Delete your conversation with <span id="close-dm-name"></span>?</h2>
+    <p class="muted">It is deleted from this device only. They keep their copy, and if they message you again it comes back, history included.</p>
+    <div class="row">
+      <button id="confirm-close-dm" class="btn danger">Delete</button>
       <button class="btn ghost" data-close>Cancel</button>
     </div>
   </dialog>
@@ -358,6 +582,8 @@
 
   <script src="main.js"></script>
   <script src="media.js"></script>
+  <script src="chat.js"></script>
   <script src="call.js"></script>
+  <script src="identity.js"></script>
 </body>
 </html>

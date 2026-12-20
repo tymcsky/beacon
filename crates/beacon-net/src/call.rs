@@ -19,7 +19,8 @@
 //!   to receive, and keyframe requests;
 //! - **voice** as QUIC datagrams, one 20 ms Opus frame each: unreliable and
 //!   unordered, so a lost packet never holds up the next one, and QUIC sends
-//!   datagrams ahead of stream data;
+//!   datagrams ahead of stream data. A screenshare's sound goes the same way,
+//!   with its own datagram type, only to the people watching the screen;
 //! - **video** as one unidirectional stream per encoded frame. A frame that
 //!   isn't acknowledged within its deadline is reset rather than left to
 //!   clog the link, the frames that depended on it are cancelled, and the
@@ -86,6 +87,9 @@ const MAX_CODEC_CHARS: usize = 64;
 /// Largest video size accepted from a peer, per side.
 const MAX_VIDEO_SIDE: u32 = 8192;
 const DATAGRAM_AUDIO: u8 = 0;
+/// Screenshare audio (the sharer's computer sound), only to screen watchers.
+/// Older versions ignore datagram types they don't know.
+const DATAGRAM_SCREEN_AUDIO: u8 = 1;
 const FRAME_HEADER: usize = 15;
 
 /// A frame not acknowledged within this long is dropped.
@@ -225,6 +229,8 @@ pub struct VideoFrame {
 pub trait MediaSink: Send + Sync + 'static {
     fn audio(&self, from: PublicKey, seq: u32, packet: &[u8]);
     fn video(&self, from: PublicKey, frame: VideoFrame);
+    /// A packet of a peer's screenshare audio (Opus, like voice).
+    fn screen_audio(&self, _from: PublicKey, _seq: u32, _packet: &[u8]) {}
 }
 
 /// Someone in a call.
@@ -260,6 +266,12 @@ pub enum CallEvent {
         relayed: bool,
         rtt_ms: u32,
     },
+    /// How the link to a peer is doing: sent every few seconds for each
+    /// peer, for the connection badge and call stats.
+    PeerQuality {
+        peer: PublicKey,
+        quality: LinkQuality,
+    },
     /// The encoder for a track should send a keyframe now.
     KeyframeNeeded {
         track: Track,
@@ -279,6 +291,55 @@ pub enum CallEvent {
     Ended {
         server: ServerId,
     },
+}
+
+/// How good a link is overall, for a quick glance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Grade {
+    #[default]
+    Good,
+    Fair,
+    Poor,
+}
+
+/// How the link to one peer in the call is doing, measured over the last
+/// few seconds.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct LinkQuality {
+    /// Reached through a relay server rather than directly.
+    pub relayed: bool,
+    pub rtt_ms: u32,
+    /// Everything sent to and received from this peer, all media and
+    /// overhead, in kilobits per second.
+    pub send_kbps: u32,
+    pub recv_kbps: u32,
+    /// Share of the packets we sent this peer that were lost, in percent.
+    pub packet_loss: f32,
+    /// Voice packets lost on the way from this peer to us, and from us to
+    /// them as they report it, in percent.
+    pub voice_loss_in: u8,
+    pub voice_loss_out: u8,
+    /// Video frames shown from this peer per second, by track. Zero when
+    /// the track is off or not watched.
+    pub camera_fps: f32,
+    pub screen_fps: f32,
+    /// Video frames from this peer lost in transit in the last interval.
+    pub frames_lost: u32,
+    pub grade: Grade,
+}
+
+impl LinkQuality {
+    fn grade(&self) -> Grade {
+        let loss = self.packet_loss.max(self.voice_loss_in as f32);
+        if self.rtt_ms > 300 || loss >= 10.0 {
+            Grade::Poor
+        } else if self.rtt_ms > 150 || loss >= 3.0 || self.frames_lost > 2 {
+            Grade::Fair
+        } else {
+            Grade::Good
+        }
+    }
 }
 
 /// A signed "I'm in (or out of) this server's call" announcement.
@@ -506,6 +567,10 @@ impl Node {
         if p.server != server || p.peer == self.id() || !p.verify() {
             return;
         }
+        // Banned people don't show up in, or get dialed into, the call.
+        if self.is_banned(server, &p.peer) {
+            return;
+        }
         let now_ms = beacon_core::now_ms();
         if now_ms.abs_diff(p.at_ms) > PRESENCE_MAX_SKEW_MS {
             return;
@@ -658,6 +723,21 @@ impl Call {
         }
     }
 
+    /// Sends one encoded packet of screenshare audio to everyone watching our
+    /// screen. Never blocks, like [`Call::send_audio`].
+    pub fn send_screen_audio(&self, seq: u32, packet: &[u8]) {
+        let mut buf = Vec::with_capacity(5 + packet.len());
+        buf.push(DATAGRAM_SCREEN_AUDIO);
+        buf.extend_from_slice(&seq.to_le_bytes());
+        buf.extend_from_slice(packet);
+        let buf = Bytes::from(buf);
+        for link in self.0.links.lock().unwrap().values() {
+            if link.shared.watching[Track::Screen.idx()].load(Ordering::Relaxed) {
+                let _ = link.shared.conn.send_datagram(buf.clone());
+            }
+        }
+    }
+
     /// Sends one encoded video frame to every peer watching its track.
     pub fn send_video(&self, frame: VideoFrame) {
         let frame = Arc::new(frame);
@@ -733,6 +813,17 @@ impl Call {
                     s.relayed.load(Ordering::Relaxed),
                 )
             })
+            .collect()
+    }
+
+    /// The latest measure of each link, by peer.
+    pub fn quality(&self) -> Vec<(PublicKey, LinkQuality)> {
+        self.0
+            .links
+            .lock()
+            .unwrap()
+            .values()
+            .map(|l| (l.shared.id, l.shared.meter.lock().unwrap().last.clone()))
             .collect()
     }
 
@@ -910,6 +1001,8 @@ impl CallState {
             relayed: AtomicBool::new(true),
             rtt_ms: AtomicU32::new(0),
             stats: LinkStats::default(),
+            frames_shown: Default::default(),
+            meter: Mutex::new(QualityMeter::new(&conn)),
             audio_loss: Mutex::new(LossMeter::default()),
             remote_loss: AtomicU32::new(0),
         });
@@ -985,6 +1078,10 @@ struct LinkShared {
     relayed: AtomicBool,
     rtt_ms: AtomicU32,
     stats: LinkStats,
+    /// Video frames from this peer handed to the decoder, by track, since
+    /// the meter last looked.
+    frames_shown: [AtomicU32; 2],
+    meter: Mutex<QualityMeter>,
     /// Voice loss on the way to us from this peer.
     audio_loss: Mutex<LossMeter>,
     /// Voice loss this peer reports from us, in percent.
@@ -1054,6 +1151,32 @@ impl LossMeter {
     }
 }
 
+/// Turns running totals into the rates in a [`LinkQuality`].
+struct QualityMeter {
+    at: Instant,
+    udp_tx: u64,
+    udp_rx: u64,
+    sent_packets: u64,
+    lost_packets: u64,
+    frames_lost: u32,
+    last: LinkQuality,
+}
+
+impl QualityMeter {
+    fn new(conn: &Connection) -> Self {
+        let s = conn.stats();
+        Self {
+            at: Instant::now(),
+            udp_tx: s.udp_tx.bytes,
+            udp_rx: s.udp_rx.bytes,
+            sent_packets: s.sent_packets,
+            lost_packets: s.lost_packets,
+            frames_lost: 0,
+            last: LinkQuality::default(),
+        }
+    }
+}
+
 /// Counters for the log, reset each time they are written.
 #[derive(Default)]
 struct LinkStats {
@@ -1067,6 +1190,52 @@ struct LinkStats {
 }
 
 impl LinkShared {
+    /// Measures the link since the last call and returns the result.
+    fn measure(&self) -> LinkQuality {
+        let s = self.conn.stats();
+        let mut m = self.meter.lock().unwrap();
+        let secs = m.at.elapsed().as_secs_f64().max(0.001);
+        let kbps =
+            |now: u64, then: u64| (now.saturating_sub(then) as f64 * 8.0 / 1000.0 / secs) as u32;
+        let sent = s.sent_packets.saturating_sub(m.sent_packets);
+        let lost = s.lost_packets.saturating_sub(m.lost_packets);
+        let fps = |t: Track| {
+            let n = self.frames_shown[t.idx()].swap(0, Ordering::Relaxed);
+            ((n as f64 / secs) * 10.0).round() as f32 / 10.0
+        };
+        let mut q = LinkQuality {
+            relayed: self.relayed.load(Ordering::Relaxed),
+            rtt_ms: self.rtt_ms.load(Ordering::Relaxed),
+            send_kbps: kbps(s.udp_tx.bytes, m.udp_tx),
+            recv_kbps: kbps(s.udp_rx.bytes, m.udp_rx),
+            packet_loss: if sent == 0 {
+                0.0
+            } else {
+                ((lost as f64 * 1000.0 / sent as f64).round() / 10.0) as f32
+            },
+            voice_loss_in: self
+                .audio_loss
+                .lock()
+                .unwrap()
+                .percent
+                .round()
+                .clamp(0.0, 100.0) as u8,
+            voice_loss_out: self.remote_loss.load(Ordering::Relaxed).min(100) as u8,
+            camera_fps: fps(Track::Camera),
+            screen_fps: fps(Track::Screen),
+            frames_lost: std::mem::take(&mut m.frames_lost),
+            grade: Grade::Good,
+        };
+        q.grade = q.grade();
+        m.at = Instant::now();
+        m.udp_tx = s.udp_tx.bytes;
+        m.udp_rx = s.udp_rx.bytes;
+        m.sent_packets = s.sent_packets;
+        m.lost_packets = s.lost_packets;
+        m.last = q.clone();
+        q
+    }
+
     /// Every 10 s, one line on how media to and from this peer is doing.
     fn log_stats(&self) {
         {
@@ -1348,6 +1517,11 @@ async fn call_tick(call: Weak<CallState>) {
                     rtt_ms: now.1,
                 });
             }
+            let quality = link.measure();
+            call.emit(CallEvent::PeerQuality {
+                peer: link.id,
+                quality,
+            });
         }
         call.update_bitrates();
         // Anyone announced in the call that we have no link to.
@@ -1449,6 +1623,10 @@ impl ProtocolHandler for CallHandler {
             conn.close(CLOSE_REFUSED.into(), b"not in that call");
             return Ok(());
         };
+        if node.is_banned(server, &peer) {
+            conn.close(CLOSE_REFUSED.into(), b"banned");
+            return Ok(());
+        }
         let canonical = peer < call.me;
         if !canonical {
             let has_link = call
@@ -1596,11 +1774,21 @@ async fn datagram_reader(call: Weak<CallState>, link: Arc<LinkShared>) {
     };
     drop(call);
     while let Ok(d) = link.conn.read_datagram().await {
-        if d.len() > 5 && d[0] == DATAGRAM_AUDIO {
-            let seq = u32::from_le_bytes([d[1], d[2], d[3], d[4]]);
-            link.stats.audio_rx.fetch_add(1, Ordering::Relaxed);
-            link.audio_loss.lock().unwrap().packet(seq);
-            sink.audio(link.id, seq, &d[5..]);
+        if d.len() <= 5 {
+            continue;
+        }
+        let seq = u32::from_le_bytes([d[1], d[2], d[3], d[4]]);
+        match d[0] {
+            DATAGRAM_AUDIO => {
+                link.stats.audio_rx.fetch_add(1, Ordering::Relaxed);
+                link.audio_loss.lock().unwrap().packet(seq);
+                sink.audio(link.id, seq, &d[5..]);
+            }
+            // Only while the peer is sharing a screen.
+            DATAGRAM_SCREEN_AUDIO if link.remote.lock().unwrap().screen.is_some() => {
+                sink.screen_audio(link.id, seq, &d[5..]);
+            }
+            _ => {}
         }
     }
 }
@@ -1671,6 +1859,7 @@ async fn recv_frame(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: Recv
             }
             Err(_) => {
                 link.stats.frames_rx_lost.fetch_add(1, Ordering::Relaxed);
+                link.meter.lock().unwrap().frames_lost += 1;
                 // The sender gave up on this frame (deadline): the next one
                 // it sends will be a keyframe, so just wait for it.
                 rx.lost(id, &mut false);
@@ -1680,6 +1869,7 @@ async fn recv_frame(call: Weak<CallState>, link: Arc<LinkShared>, mut recv: Recv
     };
     let Some(call) = call.upgrade() else { return };
     for frame in ready {
+        link.frames_shown[frame.track.idx()].fetch_add(1, Ordering::Relaxed);
         call.sink.video(link.id, frame);
     }
     if want_key {

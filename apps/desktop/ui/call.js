@@ -16,10 +16,12 @@ const CallUI = (() => {
   const st = {
     server: null, // server id of the call we're in
     local: { muted: false, deafened: false, camera: null, screen: null },
-    peers: new Map(), // id -> { name, state, relayed, rtt, unwatched: Set }
+    peers: new Map(), // id -> { name, state, relayed, rtt, quality, unwatched: Set }
     presence: new Map(), // server id -> [{ id, name }]
     speaking: { me: false, peers: new Set() },
     joining: false,
+    // Connection details on each tile, toggled from the signal bars.
+    showStats: localStorage.getItem("beacon.callStats") === "1",
   };
 
   // ---- helpers ----
@@ -323,6 +325,7 @@ const CallUI = (() => {
     t.reader?.cancel().catch(() => {});
     t.stream.getTracks().forEach((x) => x.stop());
     if (t.encoder.state !== "closed") t.encoder.close();
+    if (kind === "screen" && st.server) call("set_screen_audio", { on: false }).catch(() => {});
     if (st.server) {
       try {
         st.local = await call("stop_video", { track: kind });
@@ -507,8 +510,10 @@ const CallUI = (() => {
     full.append(icon("expand"));
     full.addEventListener("click", () => toggleFullscreen(el));
     actions.append(full);
-    if (!screen && !mine) {
-      // How loud this person is, for us only.
+    if (!mine) {
+      // How loud this person (or the sound of their screen) is, for us only.
+      const kind = screen ? "screen" : "voice";
+      const what = screen ? `${name}'s screen sound` : name;
       const wrap = document.createElement("span");
       wrap.className = "vol-wrap";
       const vol = document.createElement("input");
@@ -517,15 +522,15 @@ const CallUI = (() => {
       vol.min = "0";
       vol.max = "200";
       vol.step = "5";
-      vol.title = "Volume (only for you)";
-      vol.setAttribute("aria-label", `Volume of ${name} (only for you)`);
-      vol.value = String(Math.round(peerVolume(id).volume * 100));
-      vol.addEventListener("input", () => setPeerVolume(id, { volume: Number(vol.value) / 100, muted: false }));
+      vol.title = screen ? "Screen sound volume (only for you)" : "Volume (only for you)";
+      vol.setAttribute("aria-label", `Volume of ${what} (only for you)`);
+      vol.value = String(Math.round(peerVolume(id, kind).volume * 100));
+      vol.addEventListener("input", () => setPeerVolume(id, { volume: Number(vol.value) / 100, muted: false }, kind));
       wrap.append(vol);
       const mute = document.createElement("button");
       mute.className = "local-mute";
       mute.append(icon("volume"));
-      mute.addEventListener("click", () => setPeerVolume(id, { muted: !peerVolume(id).muted }));
+      mute.addEventListener("click", () => setPeerVolume(id, { muted: !peerVolume(id, kind).muted }, kind));
       actions.append(wrap, mute);
     }
     if (screen && !mine) {
@@ -744,11 +749,12 @@ const CallUI = (() => {
 
   // ---- per-person volume, only for us ----
 
-  const volKey = (id) => `beacon.vol.${id}`;
+  // kind: "voice" for the person, "screen" for the sound of their screenshare.
+  const volKey = (id, kind = "voice") => (kind === "screen" ? `beacon.svol.${id}` : `beacon.vol.${id}`);
 
-  function peerVolume(id) {
+  function peerVolume(id, kind = "voice") {
     try {
-      const v = JSON.parse(localStorage.getItem(volKey(id)));
+      const v = JSON.parse(localStorage.getItem(volKey(id, kind)));
       if (v && typeof v.volume === "number") return { volume: v.volume, muted: !!v.muted };
     } catch {
       // unset or damaged: defaults
@@ -756,20 +762,77 @@ const CallUI = (() => {
     return { volume: 1, muted: false };
   }
 
-  function applyPeerVolume(id) {
-    const v = peerVolume(id);
-    call("set_peer_volume", { peerId: id, volume: v.muted ? 0 : v.volume }).catch(() => {});
+  function applyPeerVolume(id, kind = "voice") {
+    const v = peerVolume(id, kind);
+    const cmd = kind === "screen" ? "set_screen_volume" : "set_peer_volume";
+    call(cmd, { peerId: id, volume: v.muted ? 0 : v.volume }).catch(() => {});
   }
 
-  function setPeerVolume(id, change) {
-    const v = { ...peerVolume(id), ...change };
-    if (v.volume === 1 && !v.muted) localStorage.removeItem(volKey(id));
-    else localStorage.setItem(volKey(id), JSON.stringify(v));
-    applyPeerVolume(id);
+  function setPeerVolume(id, change, kind = "voice") {
+    const v = { ...peerVolume(id, kind), ...change };
+    if (v.volume === 1 && !v.muted) localStorage.removeItem(volKey(id, kind));
+    else localStorage.setItem(volKey(id, kind), JSON.stringify(v));
+    applyPeerVolume(id, kind);
     render();
   }
 
-  function fillLabel(el, { name, muted, localMuted, relayed, rtt }) {
+  const GRADE_TEXT = { good: "Good connection", fair: "Fair connection", poor: "Poor connection" };
+
+  function kbps(n) {
+    return n >= 1000 ? `${(n / 1000).toFixed(1)} Mbps` : `${n} kbps`;
+  }
+
+  // One line per fact, for the tooltip and the stats overlay.
+  function qualityLines(p) {
+    const q = p.quality;
+    const how = p.relayed ? "Through a relay" : "Direct";
+    if (!q) return [`${how} · ${p.rtt} ms`];
+    const lines = [
+      `${how} · ${q.rtt_ms} ms round trip`,
+      `Down ${kbps(q.recv_kbps)} · Up ${kbps(q.send_kbps)}`,
+      `Packet loss ${q.packet_loss}% · Voice loss in ${q.voice_loss_in}%, out ${q.voice_loss_out}%`,
+    ];
+    const video = [];
+    if (p.state.camera) video.push(`Camera ${q.camera_fps} fps`);
+    if (p.state.screen) video.push(`Screen ${q.screen_fps} fps`);
+    if (q.frames_lost) video.push(`${q.frames_lost} frames lost`);
+    if (video.length) lines.push(video.join(" · "));
+    return lines;
+  }
+
+  // Three bars, colored by how good the link is, plus Direct or Relay.
+  // Clicking them shows or hides the details on every tile.
+  function linkBadge(p) {
+    const grade = p.quality?.grade ?? (p.rtt > 300 ? "poor" : p.rtt > 150 ? "fair" : "good");
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `link-q ${grade}` + (p.relayed ? " relayed" : "");
+    const bars = document.createElement("span");
+    bars.className = "bars";
+    for (let i = 0; i < 3; i++) bars.append(document.createElement("i"));
+    b.append(bars, p.relayed ? "Relay" : "Direct");
+    const relayNote = p.relayed
+      ? "\nConnected through a relay server, so video is kept at lower quality. " +
+        "It improves on its own if a direct connection is found."
+      : "";
+    b.title = `${GRADE_TEXT[grade]}\n${qualityLines(p).join("\n")}${relayNote}\n\nClick to ${st.showStats ? "hide" : "show"} call stats`;
+    b.setAttribute("aria-label", `${GRADE_TEXT[grade]}, ${p.relayed ? "relayed" : "direct"}. Show or hide call stats`);
+    b.setAttribute("aria-pressed", String(st.showStats));
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      st.showStats = !st.showStats;
+      localStorage.setItem("beacon.callStats", st.showStats ? "1" : "0");
+      renderTiles();
+    });
+    return b;
+  }
+
+  function fillLabel(el, { name, muted, localMuted, peer }) {
+    // Tiles re-render on every speaking change: rebuild only when something
+    // shown changed, so the badge's tooltip stays up while hovered.
+    const key = JSON.stringify([name, muted, localMuted, st.showStats, peer && [peer.relayed, peer.rtt, peer.quality, peer.state]]);
+    if (el.dataset.label === key) return;
+    el.dataset.label = key;
     const label = el.querySelector(".tile-label");
     label.replaceChildren();
     if (muted) label.append(icon("mic-off", "muted"));
@@ -778,17 +841,16 @@ const CallUI = (() => {
       label.append(i);
     }
     label.append(name);
-    if (relayed) {
-      const r = document.createElement("span");
-      r.className = "relay";
-      r.title =
-        "Connected through a relay server, so video is kept at lower quality. " +
-        "It improves on its own if a direct connection is found.";
-      r.append(icon("relay"), "Relay");
-      label.append(r);
-    } else if (rtt > 150) {
-      label.title = `${rtt} ms round trip`;
-    }
+    if (peer) label.append(linkBadge(peer));
+    let stats = el.querySelector(".tile-stats");
+    if (peer && st.showStats) {
+      if (!stats) {
+        stats = document.createElement("div");
+        stats.className = "tile-stats";
+        el.append(stats);
+      }
+      stats.replaceChildren(...qualityLines(peer).map((t) => Object.assign(document.createElement("div"), { textContent: t })));
+    } else stats?.remove();
   }
 
   function wantedTiles() {
@@ -860,12 +922,13 @@ const CallUI = (() => {
         const on = !!p.state[track] && !p.unwatched.has(track);
         if (!on) el.classList.remove("has-video");
         el.classList.toggle("speaking", !w.screen && st.speaking.peers.has(w.id));
-        const vol = peerVolume(w.id);
+        const vol = peerVolume(w.id, w.screen ? "screen" : "voice");
         const mute = el.querySelector(".local-mute");
         if (mute) {
           mute.classList.toggle("on", vol.muted);
           setIcon(mute, vol.muted ? "volume-off" : "volume");
-          mute.title = vol.muted ? `Unmute ${p.name} for you` : `Mute ${p.name} for you (others still hear them)`;
+          if (w.screen) mute.title = vol.muted ? `Unmute ${p.name}'s screen sound` : `Mute ${p.name}'s screen sound for you`;
+          else mute.title = vol.muted ? `Unmute ${p.name} for you` : `Mute ${p.name} for you (others still hear them)`;
           mute.setAttribute("aria-label", mute.title);
           mute.setAttribute("aria-pressed", String(vol.muted));
         }
@@ -873,8 +936,7 @@ const CallUI = (() => {
           name: w.name,
           localMuted: !w.screen && vol.muted,
           muted: !w.screen && (p.state.muted || p.state.deafened),
-          relayed: p.relayed,
-          rtt: p.rtt,
+          peer: p,
         });
         let paused = el.querySelector(".tile-paused");
         if (w.screen && p.unwatched.has("screen")) {
@@ -982,6 +1044,7 @@ const CallUI = (() => {
     if (here) renderTiles();
     else renderLobby();
     renderControls();
+    pushOverlay();
   }
 
   // ---- actions ----
@@ -1016,6 +1079,7 @@ const CallUI = (() => {
     st.local = info.state;
     for (const p of info.peers) {
       applyPeerVolume(p.id);
+      applyPeerVolume(p.id, "screen");
       const known = st.peers.get(p.id);
       st.peers.set(p.id, {
         name: p.name,
@@ -1084,7 +1148,16 @@ const CallUI = (() => {
     $("share-note").textContent = note;
   }
 
+  let screenAudioSupported = false;
+  invoke("screen_audio_supported")
+    .then((ok) => {
+      screenAudioSupported = !!ok;
+    })
+    .catch(() => {});
+
   function openShareDialog() {
+    $("share-audio-row").hidden = !screenAudioSupported;
+    $("share-audio").checked = localStorage.getItem("beacon.share.audio") !== "0";
     const choice = shareChoice();
     $("share-quality").value = choice.quality;
     $("share-bitrate").value = choice.bitrate;
@@ -1099,12 +1172,22 @@ const CallUI = (() => {
     e.preventDefault();
     localStorage.setItem("beacon.share.quality", $("share-quality").value);
     localStorage.setItem("beacon.share.bitrate", $("share-bitrate").value);
+    localStorage.setItem("beacon.share.audio", $("share-audio").checked ? "1" : "0");
+    const withAudio = screenAudioSupported && $("share-audio").checked;
     $("share-dialog").close();
     // Still inside the click, so the screen picker is allowed to open.
-    startTrack("screen").catch((err) => {
-      if (err?.name === "NotAllowedError" || err?.name === "AbortError") return; // picker cancelled
-      showError(err?.message || String(err));
-    });
+    startTrack("screen")
+      .then(() => {
+        if (!withAudio || !local.screen) return;
+        call("set_screen_audio", { on: true }).catch((err) => {
+          uiLog("warn", `screen audio: ${err}`);
+          showError(`Sharing your screen without sound: ${err}`);
+        });
+      })
+      .catch((err) => {
+        if (err?.name === "NotAllowedError" || err?.name === "AbortError") return; // picker cancelled
+        showError(err?.message || String(err));
+      });
   });
 
   $("join-call").addEventListener("click", safe(join));
@@ -1206,6 +1289,218 @@ const CallUI = (() => {
     call("set_noise_suppression", { on: nsInput.checked }).catch(() => {});
   });
 
+  const aecInput = $("aec-input");
+  aecInput.checked = localStorage.getItem("beacon.aec") !== "0";
+  aecInput.addEventListener("change", () => {
+    localStorage.setItem("beacon.aec", aecInput.checked ? "1" : "0");
+    call("set_echo_cancellation", { on: aecInput.checked }).catch(() => {});
+  });
+
+  // ---- in-game overlay ----
+  //
+  // A transparent, click-through, always-on-top window (made in Rust) that
+  // lists who's in the call and lights up whoever is talking. We send it the
+  // call's state whenever that changes.
+
+  const CORNERS = ["top-left", "top-right", "bottom-left", "bottom-right"];
+  function loadOverlay() {
+    let saved = {};
+    try {
+      saved = JSON.parse(localStorage.getItem("beacon.overlay") || "{}");
+    } catch {
+      // defaults
+    }
+    return {
+      on: saved.on === true,
+      corner: CORNERS.includes(saved.corner) ? saved.corner : "top-left",
+      only_speaking: saved.only_speaking === true,
+    };
+  }
+  const overlay = loadOverlay();
+
+  function applyOverlay() {
+    localStorage.setItem("beacon.overlay", JSON.stringify(overlay));
+    $("overlay-options").hidden = !overlay.on;
+    lastOverlay = "";
+    pushOverlay();
+    call("set_overlay", { on: overlay.on, corner: overlay.corner }).catch((e) => uiLog("warn", `overlay: ${e}`));
+  }
+
+  let lastOverlay = "";
+  function pushOverlay() {
+    const members = [];
+    if (st.server) {
+      const person = (id, name, speaking, muted) => {
+        const hash = state.avatars.get(id);
+        members.push({ id, name, hue: hue(id), initials: initials(name), photo: hash ? photoUrl(hash) : null, speaking, muted });
+      };
+      if (state.me) {
+        const muted = st.local.muted || st.local.deafened;
+        person(state.me.id, state.me.name, st.speaking.me && !muted, muted);
+      }
+      for (const [id, p] of st.peers) {
+        person(id, p.name, st.speaking.peers.has(id), !!(p.state.muted || p.state.deafened));
+      }
+    }
+    const view = { corner: overlay.corner, only_speaking: overlay.only_speaking, members };
+    const json = JSON.stringify(view);
+    if (json === lastOverlay) return;
+    lastOverlay = json;
+    invoke("overlay_update", { state: view }).catch(() => {});
+  }
+
+  // Speaking dots on the sidebar's list of who's in the call.
+  function renderSidebarSpeaking() {
+    for (const el of document.querySelectorAll(".channel-person[data-person]")) {
+      el.classList.toggle("speaking", isSpeaking(el.dataset.server, el.dataset.person));
+    }
+  }
+
+  function isSpeaking(server, id) {
+    if (!st.server || server !== st.server) return false;
+    if (id === state.me?.id) return st.speaking.me && !st.local.muted && !st.local.deafened;
+    return st.speaking.peers.has(id);
+  }
+
+  {
+    const on = $("overlay-input");
+    const corner = $("overlay-corner");
+    const only = $("overlay-only-speaking");
+    on.checked = overlay.on;
+    corner.value = overlay.corner;
+    only.checked = overlay.only_speaking;
+    $("overlay-options").hidden = !overlay.on;
+    on.addEventListener("change", () => {
+      overlay.on = on.checked;
+      applyOverlay();
+    });
+    corner.addEventListener("change", () => {
+      overlay.corner = corner.value;
+      applyOverlay();
+    });
+    only.addEventListener("change", () => {
+      overlay.only_speaking = only.checked;
+      applyOverlay();
+    });
+  }
+
+  // ---- push-to-talk and key clicks ----
+
+  function loadPtt() {
+    let saved = {};
+    try {
+      saved = JSON.parse(localStorage.getItem("beacon.ptt") || "{}");
+    } catch {
+      // defaults
+    }
+    return {
+      enabled: saved.enabled === true,
+      key: typeof saved.key === "string" ? saved.key : null,
+      release_ms: Number.isFinite(saved.release_ms) ? saved.release_ms : 200,
+      suppress_typing: saved.suppress_typing !== false,
+    };
+  }
+  let ptt = loadPtt();
+
+  function keyName(code) {
+    if (!code) return "Set key";
+    const mouse = { Mouse3: "Middle mouse", Mouse4: "Mouse 4", Mouse5: "Mouse 5" }[code];
+    if (mouse) return mouse;
+    return code
+      .replace(/^Key/, "")
+      .replace(/^Digit/, "")
+      .replace(/^Numpad/, "Num ")
+      .replace(/(Left|Right)$/, " ($1)")
+      .replace("Backquote", "`")
+      .replace("Control", "Ctrl");
+  }
+
+  function renderPtt() {
+    for (const r of document.querySelectorAll('input[name="input-mode"]')) r.checked = (r.value === "ptt") === ptt.enabled;
+    $("ptt-options").hidden = !ptt.enabled;
+    $("ptt-key").textContent = keyName(ptt.key);
+    $("ptt-delay").value = ptt.release_ms;
+    $("ptt-delay-value").textContent = `· ${ptt.release_ms} ms`;
+    $("typing-input").checked = ptt.suppress_typing;
+  }
+
+  function savePtt() {
+    localStorage.setItem("beacon.ptt", JSON.stringify(ptt));
+    renderPtt();
+    return call("set_push_to_talk", { config: ptt }).catch(() => {});
+  }
+
+  for (const r of document.querySelectorAll('input[name="input-mode"]')) {
+    r.addEventListener("change", () => {
+      ptt.enabled = r.value === "ptt" && r.checked;
+      savePtt();
+      if (ptt.enabled && !ptt.key) listenForKey();
+    });
+  }
+  $("ptt-delay").addEventListener("input", () => {
+    ptt.release_ms = Number($("ptt-delay").value);
+    $("ptt-delay-value").textContent = `· ${ptt.release_ms} ms`;
+  });
+  $("ptt-delay").addEventListener("change", () => savePtt());
+  $("typing-input").addEventListener("change", () => {
+    ptt.suppress_typing = $("typing-input").checked;
+    savePtt();
+  });
+
+  // Rebinding: the next key or mouse button (not the left or right one)
+  // becomes the push-to-talk key. Escape cancels.
+  let keyListener = null;
+  function listenForKey() {
+    if (keyListener) return;
+    const btn = $("ptt-key");
+    btn.classList.add("listening");
+    btn.textContent = "Press a key…";
+    const done = (code) => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("mousedown", onMouse, true);
+      keyListener = null;
+      btn.classList.remove("listening");
+      if (code) ptt.key = code;
+      savePtt();
+    };
+    const onKey = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      done(e.code === "Escape" ? null : e.code);
+    };
+    const onMouse = (e) => {
+      const code = { 1: "Mouse3", 3: "Mouse4", 4: "Mouse5" }[e.button];
+      if (!code) return;
+      e.preventDefault();
+      e.stopPropagation();
+      done(code);
+    };
+    keyListener = { onKey, onMouse };
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("mousedown", onMouse, true);
+  }
+  $("ptt-key").addEventListener("click", (e) => {
+    // A click on the button is the left mouse button: not a binding.
+    e.preventDefault();
+    listenForKey();
+  });
+
+  // Keys pressed inside Beacon's window. On Windows Rust watches the
+  // keyboard globally and ignores these; elsewhere this is the only way.
+  const mouseCodes = { 1: "Mouse3", 3: "Mouse4", 4: "Mouse5" };
+  const sendKey = (code, down) => {
+    if (keyListener || !st.server) return;
+    window.__TAURI__.core.invoke("ptt_local_key", { code, down }).catch(() => {});
+  };
+  window.addEventListener("keydown", (e) => !e.repeat && sendKey(e.code, true));
+  window.addEventListener("keyup", (e) => sendKey(e.code, false));
+  window.addEventListener("mousedown", (e) => mouseCodes[e.button] && sendKey(mouseCodes[e.button], true));
+  window.addEventListener("mouseup", (e) => mouseCodes[e.button] && sendKey(mouseCodes[e.button], false));
+  // Losing focus while holding the key must not leave the mic open.
+  window.addEventListener("blur", () => ptt.enabled && ptt.key && sendKey(ptt.key, false));
+
+  renderPtt();
+
   // ---- events from Rust ----
 
   const { listen } = window.__TAURI__.event;
@@ -1218,6 +1513,7 @@ const CallUI = (() => {
   listen("call:peer-joined", ({ payload }) => {
     if (!st.server) return;
     applyPeerVolume(payload.peer_id);
+    applyPeerVolume(payload.peer_id, "screen");
     if (!st.peers.has(payload.peer_id)) {
       st.peers.set(payload.peer_id, {
         name: payload.name,
@@ -1247,6 +1543,15 @@ const CallUI = (() => {
     p.rtt = payload.rtt_ms;
     render();
   });
+  listen("call:peer-quality", ({ payload }) => {
+    const p = st.peers.get(payload.peer_id);
+    if (!p) return;
+    const { peer_id, ...quality } = payload;
+    p.quality = quality;
+    p.relayed = quality.relayed;
+    p.rtt = quality.rtt_ms;
+    if (st.server === state.current) renderTiles();
+  });
   listen("call:keyframe", ({ payload }) => {
     if (local[payload.track]) local[payload.track].forceKey = true;
   });
@@ -1254,6 +1559,8 @@ const CallUI = (() => {
   listen("call:speaking", ({ payload }) => {
     st.speaking = { me: payload.me, peers: new Set(payload.peers) };
     if (st.server === state.current) renderTiles();
+    renderSidebarSpeaking();
+    pushOverlay();
   });
   listen("call:ended", () => leave());
 
@@ -1291,6 +1598,9 @@ const CallUI = (() => {
     // Saved device choices and noise suppression, before any call starts.
     await applyAudioDevices().catch(() => {});
     if (!nsInput.checked) await call("set_noise_suppression", { on: false }).catch(() => {});
+    if (!aecInput.checked) await call("set_echo_cancellation", { on: false }).catch(() => {});
+    await call("set_push_to_talk", { config: ptt }).catch(() => {});
+    if (overlay.on) applyOverlay();
     // After a reload while in a call, pick it up again. Our encoders are
     // gone, so turn our video off.
     const info = await invoke("current_call").catch(() => null);
@@ -1307,6 +1617,7 @@ const CallUI = (() => {
     onServer,
     render,
     presence: (id) => st.presence.get(id) ?? [],
+    isSpeaking,
     serverId: () => st.server,
   };
 })();

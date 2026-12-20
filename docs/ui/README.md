@@ -20,7 +20,9 @@ call. Only the selected one is shown.
 - **Top bar**: server avatar and name. The name, or right-clicking a server in the
   sidebar, opens the server menu (invite, settings, leave, and delete for
   the server's creator). The gear on the right opens **Server settings**: who
-  made it, members (with who left), invite, leave and delete. Invite, and in text chat the members toggle, sit on the
+  made it, members (with who left), invite, leave and delete. Its creator
+  also gets Remove and Ban on each member, and a Banned list with Unban.
+  The invite dialog picks when the invite stops working (default 7 days). Invite, and in text chat the members toggle, sit on the
   right.
 - **Text chat** (`.app.view-chat`): the feed (avatars, grouping within
   5 minutes, a "New messages" divider, the composer) and the members panel.
@@ -59,6 +61,31 @@ files and link previews wait in `.composer-tray` above it, each with a
 remove button. Dropping files over the feed shows `.drop-zone`.
 
 ![Composer with files and a GIF link](composer-media.png)
+
+### Replies, mentions, reactions, pins and search
+
+`chat.js` adds these to each message after `main.js` draws it.
+
+![Replies, mentions and reactions](chat-replies.png)
+
+- **Hover toolbar** (top right of a message): three quick reactions, the
+  reaction picker, reply, edit (your own messages only) and pin. Double-click
+  your own message, or press Up in an empty composer, to edit it inline
+  (Enter saves, Esc cancels). Edited messages show a small "(edited)".
+- **Replies** show a one-line quote of the original above the name, with a
+  thread line curving into the avatar. Clicking it jumps to the original.
+  While writing a reply, a "Replying to name" strip sits on the composer.
+- **Mentions**: typing `@` opens a list of people in the server plus
+  `@everyone` and `@here`. Mentions are tinted accent; mentions of you,
+  `@everyone` and `@here` are amber, and a message that mentions or replies
+  to you gets an amber edge and wash.
+- **Reactions** are pills under the message (emoji and count); yours are
+  accent-tinted. Click to toggle.
+- **Search and pins** open in a panel in place of the members list, from
+  the search (Ctrl+F) and pin buttons in the top bar. Search covers this
+  server or all servers, and understands `from:`, `has:` and `is:pinned`.
+
+![Search](chat-search.png)
 
 ### Call tiles
 
@@ -106,6 +133,23 @@ Fill `#tiles` with one `.tile` per person, and show `#call` instead of
 The call logic lives in `call.js`, loaded after `main.js`.
 
 ![Call tiles with profile photos](call-photos.png)
+
+### Presence, unread and mentions
+
+- **Status dots** sit on the bottom-right of an avatar: green online, amber
+  idle, red with a bar for do not disturb, a hollow ring for offline or
+  invisible. Offline members are dimmed and listed after online ones.
+- **"Playing X · 42 min"** replaces the member's sub-line in green while a
+  game is detected and shared.
+- **Mentions** show as a red count pill on the server row and its "Text
+  chat" entry (instead of the orange unread dot), and the message itself
+  gets an amber tint with a bar on the left.
+- **Your status** is set from your profile card at the bottom of the
+  sidebar, which opens a menu above it.
+
+![Presence and mentions](presence.png)
+
+![Status menu](status-menu.png)
 
 ### Settings
 

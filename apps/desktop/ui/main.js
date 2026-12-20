@@ -9,9 +9,14 @@ const safe = (fn) => (...args) => fn(...args).catch(() => {});
 const state = {
   me: null,
   servers: [], // [{ id, name, online }]
-  current: null, // server id
+  friends: [], // [{ id, name, added_at_ms }]
+  dms: [], // direct message conversations: [{ id, peer_id, name, delivered_ms, last_ms }]
+  current: null, // server id, or a conversation's id
   seen: new Set(), // message ids shown in the current feed
-  unread: new Set(), // server ids with messages not yet seen
+  unread: new Map(), // server or conversation id -> { count, mentions } not yet seen
+  status: new Map(), // person id -> { availability, game, game_since_ms } in the current server
+  me_status: null, // our own status: { mode, shown, game, game_since_ms, detected }
+  prefs: null, // status and notification settings (see activity.rs)
   members: new Map(), // author id -> { name, last } for the current server
   roster: null, // the current server's settings info, with join and leave records
   avatars: new Map(), // person id -> hash of their profile photo in the media store
@@ -129,7 +134,9 @@ function renderServers() {
   for (const s of state.servers) {
     const active = s.id === state.current;
     const open = state.expanded.has(s.id);
-    const unread = state.unread.has(s.id);
+    const counts = state.unread.get(s.id);
+    const unread = !!counts?.count;
+    const mentions = counts?.mentions ?? 0;
     const group = document.createElement("div");
     group.className = "server-group" + (open ? " open" : "");
 
@@ -144,7 +151,9 @@ function renderServers() {
     name.textContent = s.name;
     const chevron = svgIcon("chevron");
     chevron.classList.add("sm", "chevron");
-    b.append(newAvatar(s.id, s.name), name, chevron);
+    b.append(newAvatar(s.id, s.name), name);
+    if (mentions) b.append(mentionBadge(mentions));
+    b.append(chevron);
     b.addEventListener("click", () => {
       if (active || !open) toggleExpanded(s.id, !open);
       if (!active) selectServer(s.id);
@@ -176,7 +185,8 @@ function renderServers() {
         return c;
       };
       const chat = entry("chat", "hash", "Text chat");
-      if (unread) chat.classList.add("unread");
+      if (mentions) chat.append(mentionBadge(mentions));
+      else if (unread) chat.classList.add("unread");
       const voice = entry("call", "volume", "Voice & video");
       if (callServer === s.id) voice.classList.add("live");
       if (people.length) {
@@ -191,6 +201,9 @@ function renderServers() {
         for (const p of people.slice(0, 6)) {
           const row = document.createElement("div");
           row.className = "channel-person";
+          row.dataset.server = s.id;
+          row.dataset.person = p.id;
+          if (CallUI.isSpeaking(s.id, p.id)) row.classList.add("speaking");
           const n = document.createElement("span");
           n.textContent = p.id === state.me?.id ? `${p.name} (you)` : p.name;
           row.append(newAvatar(p.id, p.name, "xs"), n);
@@ -208,6 +221,168 @@ function renderServers() {
     }
     list.append(group);
   }
+  renderDms(list);
+}
+
+// Direct messages, below the servers: one entry per person, newest first.
+function renderDms(list) {
+  const label = document.createElement("div");
+  label.className = "section-label dm-label";
+  const text = document.createElement("span");
+  text.textContent = "Direct messages";
+  const add = document.createElement("button");
+  add.className = "icon-btn xs";
+  add.title = "Add a friend";
+  add.setAttribute("aria-label", "Add a friend");
+  add.append(svgIcon("user-plus"));
+  add.addEventListener("click", openFriends);
+  label.append(text, add);
+  list.append(label);
+  // Friends we haven't talked to yet show after the conversations.
+  const talking = new Set(state.dms.map((d) => d.peer_id));
+  const quiet = state.friends.filter((f) => !talking.has(f.id) && f.id !== state.me?.id);
+  if (!state.dms.length && !quiet.length) {
+    const hint = document.createElement("p");
+    hint.className = "dm-hint";
+    hint.textContent = "Add a friend, or message someone from a server's member list.";
+    list.append(hint);
+    return;
+  }
+  const quietEls = [];
+  for (const f of quiet) {
+    const b = document.createElement("button");
+    b.className = "server dm quiet";
+    b.title = `Message ${f.name}`;
+    const name = document.createElement("span");
+    name.className = "server-name";
+    name.textContent = f.name;
+    b.append(newAvatar(f.id, f.name), name);
+    b.addEventListener("click", () => openDm(f.id));
+    quietEls.push(b);
+  }
+  for (const d of state.dms) {
+    const active = d.id === state.current;
+    const b = document.createElement("button");
+    b.className = "server dm" + (active ? " active" : "") + (state.unread.has(d.id) && !active ? " unread" : "");
+    b.title = `${d.name} · ${d.peer_id}`;
+    if (active) b.setAttribute("aria-current", "page");
+    const name = document.createElement("span");
+    name.className = "server-name";
+    name.textContent = d.name;
+    b.append(newAvatar(d.peer_id, d.name), name);
+    b.addEventListener("click", () => selectServer(d.id, "chat"));
+    list.append(b);
+  }
+  list.append(...quietEls);
+}
+
+const isFriend = (id) => state.friends.some((f) => f.id === id);
+
+async function loadFriends() {
+  state.friends = await invoke("list_friends").catch(() => state.friends);
+  renderServers();
+  renderHeader();
+  renderMembers();
+}
+
+// The add-a-friend dialog: our code to send, and a box for theirs.
+const openFriends = safe(async () => {
+  const mine = $("my-friend-code");
+  mine.value = "Getting an address friends can reach…";
+  $("friend-code-input").value = "";
+  $("friends-dialog").showModal();
+  $("friend-code-input").focus();
+  mine.value = await call("friend_code");
+});
+
+$("copy-friend-code").addEventListener("click", safe(async () => {
+  const ta = $("my-friend-code");
+  ta.select();
+  try {
+    await navigator.clipboard.writeText(ta.value);
+  } catch {
+    document.execCommand("copy");
+  }
+  $("copy-friend-code").textContent = "Copied";
+  setTimeout(() => ($("copy-friend-code").textContent = "Copy"), 1500);
+}));
+
+$("add-friend-form").addEventListener("submit", safe(async (e) => {
+  e.preventDefault();
+  const id = await call("add_friend_code", { code: $("friend-code-input").value.trim() });
+  $("friends-dialog").close();
+  await loadFriends();
+  await openDm(id);
+}));
+
+const toggleFriend = safe(async (id) => {
+  if (isFriend(id)) await call("remove_friend", { peerId: id });
+  else await call("add_friend", { peerId: id });
+  await loadFriends();
+});
+
+function currentDm() {
+  return state.dms.find((d) => d.id === state.current) || null;
+}
+
+async function loadDms() {
+  state.dms = await call("list_dms");
+  renderServers();
+}
+
+// Keeps a conversation's entry up to date and the list newest first.
+function upsertDm(d) {
+  state.dms = [d, ...state.dms.filter((x) => x.id !== d.id)].sort((a, b) => b.last_ms - a.last_ms);
+}
+
+// Opens (or goes to) the conversation with someone in one of our servers.
+const openDm = safe(async (peerId) => {
+  const d = await call("open_dm", { peerId });
+  if (!state.dms.some((x) => x.id === d.id)) upsertDm(d);
+  await selectServer(d.id, "chat");
+});
+
+// Our messages the other person doesn't have yet are dimmed, with a note
+// above the composer saying what they wait for.
+function renderDelivery() {
+  const d = currentDm();
+  const note = $("dm-note");
+  if (!d) {
+    note.hidden = true;
+    return;
+  }
+  let waiting = 0;
+  let oldest = Infinity;
+  for (const li of $("messages").querySelectorAll(".message.mine")) {
+    const t = Number(li.dataset.time);
+    const pending = t > d.delivered_ms;
+    li.classList.toggle("pending", pending);
+    if (pending) {
+      waiting++;
+      oldest = Math.min(oldest, t);
+    }
+  }
+  note.hidden = !waiting;
+  if (!waiting) return;
+  // A send normally lands in well under a second; past that, they're
+  // probably offline.
+  const age = Date.now() - oldest;
+  note.textContent =
+    age < 4000
+      ? "Sending…"
+      : `${waiting === 1 ? "1 message is" : `${waiting} messages are`} waiting for ${d.name}. ` +
+        `They'll get ${waiting === 1 ? "it" : "them"} the next time you're both online.`;
+  clearTimeout(renderDelivery.timer);
+  if (age < 4000) renderDelivery.timer = setTimeout(renderDelivery, 4000 - age + 50);
+}
+
+// A red pill with how many messages mention you.
+function mentionBadge(n) {
+  const b = document.createElement("span");
+  b.className = "mention-badge";
+  b.textContent = n > 99 ? "99+" : String(n);
+  b.title = `${n} mention${n === 1 ? "" : "s"}`;
+  return b;
 }
 
 function toggleExpanded(id, open) {
@@ -219,6 +394,11 @@ function toggleExpanded(id, open) {
 
 function renderView() {
   const s = currentServer();
+  if (currentDm()) {
+    $("app").classList.remove("view-call");
+    $("app").classList.add("view-chat");
+    return;
+  }
   $("app").classList.toggle("view-call", !!s && state.view === "call");
   $("app").classList.toggle("view-chat", !s || state.view === "chat");
 }
@@ -232,6 +412,40 @@ function currentServer() {
 }
 
 function renderHeader() {
+  const d = currentDm();
+  $("app").classList.toggle("in-dm", !!d);
+  $("server-avatar").classList.toggle("square", !d);
+  $("close-dm").hidden = !d;
+  $("dm-friend").hidden = !d;
+  if (d) {
+    const friend = isFriend(d.peer_id);
+    $("dm-friend").title = friend ? `Remove ${d.name} from friends` : `Add ${d.name} as a friend`;
+    $("dm-friend").setAttribute("aria-pressed", String(friend));
+  }
+  if (d) {
+    $("server-name").textContent = d.name;
+    $("server-name").title = d.peer_id;
+    avatar($("server-avatar"), d.peer_id, d.name);
+    $("server-avatar").hidden = false;
+    $("online").replaceChildren(
+      isFriend(d.peer_id)
+        ? `Friend · only you and ${d.name} can see this`
+        : `Direct message · only you and ${d.name} can see this`,
+    );
+    $("online").classList.remove("live");
+    for (const id of ["invite", "server-options", "server-menu-btn"]) $(id).disabled = true;
+    for (const id of ["message-input", "send", "attach"]) $(id).disabled = false;
+    $("message-input").placeholder = `Message ${d.name}`;
+    $("stage").hidden = true;
+    $("empty").hidden = true;
+    $("messages").hidden = false;
+    $("composer").hidden = false;
+    $("app").classList.remove("no-server");
+    $("members").hidden = true;
+    return;
+  }
+  $("server-name").removeAttribute("title");
+  $("dm-note").hidden = true;
   const s = currentServer();
   $("server-name").textContent = s ? s.name : "Welcome to Beacon";
   avatar($("server-avatar"), s?.id ?? "", s?.name ?? "");
@@ -245,7 +459,7 @@ function renderHeader() {
     online.append(dot, n === 0 ? "Only you right now" : `${n} friend${n === 1 ? "" : "s"} online`);
   }
   online.classList.toggle("live", !!s && s.online > 0);
-  for (const id of ["invite", "server-options", "server-menu-btn", "message-input", "send", "attach"]) $(id).disabled = !s;
+  for (const id of ["invite", "server-options", "server-menu-btn", "message-input", "send", "attach", "open-search", "open-pins"]) $(id).disabled = !s;
   $("message-input").placeholder = s ? `Message ${s.name}` : "Message";
   $("stage").hidden = !s;
   $("empty").hidden = !!s;
@@ -256,7 +470,7 @@ function renderHeader() {
 
 async function loadServers() {
   state.servers = await call("list_servers");
-  if (!currentServer()) state.current = state.servers[0]?.id ?? null;
+  if (!currentServer() && !currentDm()) state.current = state.servers[0]?.id ?? null;
   renderServers();
   await selectServer(state.current);
 }
@@ -270,10 +484,13 @@ async function selectServer(id, view) {
     state.view = view;
     localStorage.setItem("beacon.view", view);
   }
-  if (id) {
+  if (id && !currentDm()) {
     state.expanded.add(id);
     saveExpanded();
   }
+  // Tells the app what's on screen, so messages there don't count as
+  // unread or notify while you're looking.
+  invoke("set_viewing", { id, view: state.view }).catch(() => {});
   if (id && state.view === "chat") {
     state.unread.delete(id);
     // A new server's feed marks itself read once it has placed the divider.
@@ -283,9 +500,11 @@ async function selectServer(id, view) {
   renderServers();
   renderHeader();
   renderView();
-  if (typeof CallUI !== "undefined") CallUI.onServer(id);
+  // Conversations have no call.
+  if (typeof CallUI !== "undefined") CallUI.onServer(currentDm() ? null : id);
   if (typeof MediaUI !== "undefined") MediaUI.onServer(id);
-  if (changed || !view) await loadMessages();
+  if (changed && typeof ChatUI !== "undefined") ChatUI.onServer(id);
+  if (changed || !view) await Promise.all([loadMessages(), loadStatuses()]);
   if (id && state.view === "chat") $("message-input").focus();
 }
 
@@ -317,13 +536,16 @@ function appendMessage(m) {
   }
 
   const li = document.createElement("li");
-  li.className = "message" + (m.mine ? " mine" : "");
+  li.className = "message" + (m.mine ? " mine" : "") + (m.mentions_me ? " mention" : "");
   li.dataset.time = m.sent_at_ms;
   li.dataset.author = m.author_id;
+  li.dataset.id = m.id;
   noteMember(m);
 
   const prev = before ? before.previousElementSibling : list.lastElementChild;
+  // A reply always shows who sent it, under the quote.
   const grouped =
+    !m.reply_to &&
     prev &&
     prev.dataset.author === m.author_id &&
     m.sent_at_ms - Number(prev.dataset.time) < 5 * 60 * 1000;
@@ -359,15 +581,23 @@ function appendMessage(m) {
     content.append(body);
   }
   li.append(content);
+  // Replies, mentions, edits, reactions and pins.
+  if (typeof ChatUI !== "undefined") ChatUI.decorate(li, m);
 
   list.insertBefore(li, before);
   if (stick) list.scrollTop = list.scrollHeight;
+  if (m.mine && currentDm()?.id === m.server_id) {
+    clearTimeout(appendMessage.delivery);
+    appendMessage.delivery = setTimeout(renderDelivery, 0);
+  }
 }
 
 // When this device last showed each server's feed, for the "New" divider.
 const readKey = (id) => `beacon.read.${id}`;
 function markRead(id) {
-  if (id) localStorage.setItem(readKey(id), String(Date.now()));
+  if (!id) return;
+  localStorage.setItem(readKey(id), String(Date.now()));
+  if (state.unread.has(id)) invoke("mark_read", { id }).catch(() => {});
 }
 
 async function loadMessages() {
@@ -395,13 +625,60 @@ async function loadMessages() {
     appendMessage(m);
   }
   if (state.view === "chat") markRead(id);
-  loadRoster();
+  if (currentDm()) renderDelivery();
+  else loadRoster();
   (firstNew ?? list.lastElementChild)?.scrollIntoView({ block: firstNew ? "center" : "end" });
 }
 
 // ---- members ----
-// Per-peer presence isn't reported yet, so the list is everyone who has
-// posted, most recent first, and only you get a presence dot.
+// Everyone in the server: online friends first (with what they're playing),
+// then the rest, most recent poster first.
+
+// Who's online in the current server, from their signed status updates.
+async function loadStatuses() {
+  const id = state.current;
+  state.status.clear();
+  if (!id) return;
+  try {
+    const all = await invoke("statuses", { serverId: id });
+    if (state.current !== id) return;
+    state.status = new Map(all.map((s) => [s.id, s]));
+  } catch {
+    // The server may have just been left or deleted.
+  }
+  renderMembers();
+}
+
+// Our own status, shaped like a friend's.
+function myStatus() {
+  const me = state.me_status;
+  if (!me) return { availability: "online" };
+  return { availability: me.shown === "offline" ? "invisible" : me.shown, game: me.game, game_since_ms: me.game_since_ms };
+}
+
+const AVAILABILITY = { online: "Online", idle: "Idle", dnd: "Do not disturb", invisible: "Invisible", offline: "Offline" };
+// Online first, then busy, then idle, then offline.
+const RANK = { online: 0, dnd: 1, idle: 2, invisible: 3 };
+
+function forHow(sinceMs) {
+  const mins = Math.floor((Date.now() - sinceMs) / 60000);
+  if (!sinceMs || mins < 1) return "";
+  return mins < 60 ? ` · ${mins} min` : ` · ${Math.floor(mins / 60)} h ${mins % 60} min`;
+}
+
+// The line under a name: the game they're in, else how available they are.
+function statusLine(st) {
+  if (!st) return "";
+  if (st.game) return `Playing ${st.game}${forHow(st.game_since_ms)}`;
+  return st.availability === "online" ? "" : AVAILABILITY[st.availability] ?? "";
+}
+
+function presenceDot(st) {
+  const dot = document.createElement("span");
+  dot.className = "presence " + (st ? st.availability : "offline");
+  dot.title = st ? AVAILABILITY[st.availability] ?? "" : "Offline";
+  return dot;
+}
 
 function noteMember(m) {
   const prev = state.members.get(m.author_id);
@@ -460,20 +737,19 @@ function renderMembers() {
     if (!m.joined) all.delete(m.id);
     else if (!all.has(m.id)) all.set(m.id, { name: m.name, last: 0, joinedAt: m.at_ms });
   }
-  const people = [...all.entries()].sort((a, b) => b[1].last - a[1].last);
-  $("members-online").textContent = `Members — ${people.length}`;
+  const statusOf = (id) => (id === state.me?.id ? myStatus() : state.status.get(id));
+  const rank = (id) => RANK[statusOf(id)?.availability] ?? 9;
+  const people = [...all.entries()].sort((a, b) => rank(a[0]) - rank(b[0]) || b[1].last - a[1].last);
+  const online = people.filter(([id]) => id !== state.me?.id && state.status.has(id)).length;
+  $("members-online").textContent = `Members — ${people.length}` + (online ? ` · ${online} online` : "");
   for (const [id, p] of people) {
     const me = id === state.me?.id;
+    const st = statusOf(id);
     const li = document.createElement("li");
-    li.className = "member" + (me ? " me" : "");
+    li.className = "member" + (me ? " me" : "") + (st && st.availability !== "invisible" ? "" : " offline");
     const wrap = document.createElement("span");
     wrap.className = "avatar-wrap";
-    wrap.append(newAvatar(id, p.name, "sm"));
-    if (me) {
-      const dot = document.createElement("span");
-      dot.className = "presence online";
-      wrap.append(dot);
-    }
+    wrap.append(newAvatar(id, p.name, "sm"), presenceDot(st));
     const text = document.createElement("div");
     text.className = "member-text";
     const name = document.createElement("div");
@@ -483,7 +759,11 @@ function renderMembers() {
     if (twins.has(id)) name.append(" ", idTag(id));
     const sub = document.createElement("div");
     sub.className = "member-sub";
-    sub.textContent = me
+    const line = statusLine(st);
+    if (st?.game) sub.classList.add("playing");
+    sub.textContent = line
+      ? (me ? `You · ${line}` : line)
+      : me
       ? "You"
       : p.last
         ? `Last posted ${fmtTime(p.last)}`
@@ -492,8 +772,45 @@ function renderMembers() {
           : "";
     text.append(name, sub);
     li.append(wrap, text);
+    if (!me) {
+      const actions = document.createElement("span");
+      actions.className = "member-actions";
+      actions.append(friendButton(id, p.name), messageButton(id, p.name));
+      li.append(actions);
+    }
     list.append(li);
   }
+}
+
+// Adds or removes someone as a friend.
+function friendButton(id, name) {
+  const b = document.createElement("button");
+  const friend = isFriend(id);
+  b.className = "icon-btn sm dm-btn" + (friend ? " on" : "");
+  b.title = friend ? `Remove ${name} from friends` : `Add ${name} as a friend`;
+  b.setAttribute("aria-label", b.title);
+  b.setAttribute("aria-pressed", String(friend));
+  b.append(svgIcon("user-plus"));
+  b.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleFriend(id);
+  });
+  return b;
+}
+
+// A button that opens a direct message conversation with someone.
+function messageButton(id, name) {
+  const b = document.createElement("button");
+  b.className = "icon-btn sm dm-btn";
+  b.title = `Message ${name}`;
+  b.setAttribute("aria-label", `Message ${name}`);
+  b.append(svgIcon("chat"));
+  b.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if ($("server-settings").open) $("server-settings").close();
+    openDm(id);
+  });
+  return b;
 }
 
 $("toggle-members").addEventListener("click", () => {
@@ -513,18 +830,23 @@ $("composer").addEventListener("submit", safe(async (e) => {
   const media = typeof MediaUI !== "undefined" ? await MediaUI.takeOutgoing() : null;
   if (!body && !media?.attachments.length) return;
   input.value = "";
+  // What it replies to and who it mentions.
+  const extra = typeof ChatUI !== "undefined" ? ChatUI.takeCompose(body) : null;
   try {
     const m = await call("send_message", {
       serverId: server,
       body,
       attachments: media?.attachments ?? [],
       previews: media?.previews ?? [],
+      replyTo: extra?.replyTo ?? null,
+      mentions: extra?.mentions ?? [],
     });
     media?.sent();
     if (m.server_id === state.current) appendMessage(m);
   } catch {
     input.value = body; // keep the text and media so it can be retried
     media?.restore();
+    extra?.restore();
   }
 }));
 
@@ -559,13 +881,30 @@ $("join-form").addEventListener("submit", safe(async (e) => {
   await selectServer(s.id);
 }));
 
-const openInvite = safe(async () => {
+// Makes an invite that stops working after the chosen time.
+async function makeInvite() {
   const ta = $("invite-ticket");
   ta.value = "Getting an address friends can reach…";
-  $("invite-dialog").showModal();
-  ta.value = await call("invite", { serverId: state.current });
+  const secs = $("invite-expiry").value;
+  const id = state.current;
+  const ticket = await call("invite", {
+    serverId: id,
+    expiresInSecs: secs ? Number(secs) : null,
+  });
+  if (state.current !== id) return;
+  ta.value = ticket;
   ta.select();
+}
+
+const openInvite = safe(async () => {
+  $("invite-expiry").value = localStorage.getItem("beacon.inviteExpiry") ?? "604800";
+  $("invite-dialog").showModal();
+  await makeInvite();
 });
+$("invite-expiry").addEventListener("change", safe(async () => {
+  localStorage.setItem("beacon.inviteExpiry", $("invite-expiry").value);
+  await makeInvite();
+}));
 $("invite").addEventListener("click", openInvite);
 
 $("copy-invite").addEventListener("click", safe(async () => {
@@ -648,19 +987,20 @@ function renderSettings(info) {
     : info.creator_id === state.me?.id
       ? "You made this server"
       : `Made by ${creator?.name ?? `#${info.creator_id.slice(0, 6)}`}`;
-  const joined = info.members.filter((m) => m.joined);
-  const left = info.members.filter((m) => !m.joined);
+  const joined = info.members.filter((m) => m.standing === "joined");
+  const gone = info.members.filter((m) => m.standing === "left" || m.standing === "kicked");
+  const banned = info.members.filter((m) => m.standing === "banned");
   $("ss-count").textContent = String(joined.length);
-  const list = $("ss-members");
-  list.replaceChildren();
-  for (const m of [...joined, ...left]) {
+  const mod = info.can_delete;
+  const row = (m) => {
+    const me = m.id === state.me?.id;
     const li = document.createElement("li");
-    li.className = "member" + (m.id === state.me?.id ? " me" : "") + (m.joined ? "" : " left");
+    li.className = "member" + (me ? " me" : "") + (m.standing === "joined" ? "" : " left");
     const text = document.createElement("div");
     text.className = "member-text";
     const name = document.createElement("div");
     name.className = "member-name";
-    name.textContent = m.name;
+    name.textContent = m.name || `#${m.id.slice(0, 6)}`;
     name.title = m.id;
     if (m.id === info.creator_id) {
       const badge = document.createElement("span");
@@ -670,12 +1010,44 @@ function renderSettings(info) {
     }
     const sub = document.createElement("div");
     sub.className = "member-sub";
-    sub.textContent = m.joined
-      ? (m.id === state.me?.id ? "You · " : "") + `joined ${fmtTime(m.at_ms)}`
-      : `Left ${fmtTime(m.at_ms)}`;
+    sub.textContent = {
+      joined: (me ? "You · " : "") + `joined ${fmtTime(m.at_ms)}`,
+      left: `Left ${fmtTime(m.at_ms)}`,
+      kicked: `Removed ${fmtTime(m.at_ms)}`,
+      banned: `Banned ${fmtTime(m.at_ms)}`,
+    }[m.standing];
     text.append(name, sub);
     li.append(newAvatar(m.id, m.name, "sm"), text);
-    list.append(li);
+    const actions = document.createElement("div");
+    actions.className = "member-actions";
+    if (m.standing === "joined" && !me) {
+      actions.append(friendButton(m.id, m.name), messageButton(m.id, m.name));
+    }
+    // The creator can remove anyone but themselves.
+    if (mod && !me) {
+      const button = (label, action, cls) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn sm " + cls;
+        b.textContent = label;
+        b.addEventListener("click", () => confirmModerate(info, m, action));
+        actions.append(b);
+      };
+      if (m.standing === "joined") button("Remove", "kick", "ghost");
+      if (m.standing === "banned") button("Unban", "unban", "ghost");
+      else button("Ban", "ban", "danger-outline");
+    }
+    if (actions.childElementCount) li.append(actions);
+    return li;
+  };
+  $("ss-members").replaceChildren(...[...joined, ...gone].map(row));
+  $("ss-banned").replaceChildren(...banned.map(row));
+  $("ss-banned-count").textContent = String(banned.length);
+  $("ss-banned-wrap").hidden = banned.length === 0;
+  // What banned people wrote disappears from the feed too.
+  const hidden = new Set(banned.map((m) => m.id));
+  for (const el of $("messages").querySelectorAll(".message")) {
+    if (hidden.has(el.dataset.author)) el.remove();
   }
   $("ss-delete-row").hidden = !info.can_delete;
   $("ss-delete-why").textContent = info.legacy
@@ -700,6 +1072,45 @@ async function loadRoster() {
     // The server may have just been left or deleted.
   }
 }
+
+// Asks before kicking, banning or unbanning someone.
+function confirmModerate(info, m, action) {
+  const who = m.name || "them";
+  const text = {
+    kick: [
+      `Remove ${who}?`,
+      `${who} is removed from ${info.name} for everyone. They can come back if someone sends them an invite.`,
+      "Remove",
+    ],
+    ban: [
+      `Ban ${who}?`,
+      `${who} is removed from ${info.name} and can't rejoin, even with an invite. What they wrote is hidden. Friends who are offline catch up when they connect.`,
+      "Ban",
+    ],
+    unban: [
+      `Unban ${who}?`,
+      `${who} can rejoin ${info.name} if someone sends them an invite. What they wrote shows again.`,
+      "Unban",
+    ],
+  }[action];
+  $("confirm-title").textContent = text[0];
+  $("confirm-text").textContent = text[1];
+  $("confirm-ok").textContent = text[2];
+  $("confirm-ok").className = "btn " + (action === "unban" ? "primary" : "danger");
+  confirmModerate.pending = async () => {
+    await call("moderate", { serverId: info.id, memberId: m.id, action });
+    await loadRoster();
+    if (action === "unban") await loadMessages();
+  };
+  $("confirm-dialog").showModal();
+}
+
+$("confirm-ok").addEventListener("click", safe(async () => {
+  $("confirm-dialog").close();
+  const run = confirmModerate.pending;
+  confirmModerate.pending = null;
+  if (run) await run();
+}));
 
 $("ss-invite").addEventListener("click", () => {
   $("server-settings").close();
@@ -760,6 +1171,13 @@ $("confirm-delete").addEventListener("click", safe(async () => {
 
 function renderMe() {
   $("me-name").textContent = state.me?.name ?? "";
+  const st = myStatus();
+  $("me-dot").className = "presence " + st.availability;
+  $("me-status").textContent = st.game ? `Playing ${st.game}` : AVAILABILITY[st.availability] ?? "Online";
+  $("me-status").title = st.game ? AVAILABILITY[st.availability] : "";
+  for (const b of $("status-menu").querySelectorAll("[data-status]")) {
+    b.setAttribute("aria-checked", String(b.dataset.status === (state.prefs?.status ?? "online")));
+  }
   avatar($("me-avatar"), state.me?.id ?? "", state.me?.name ?? "");
   if (state.me && state.members.has(state.me.id)) {
     state.members.get(state.me.id).name = state.me.name;
@@ -818,6 +1236,80 @@ $("photo-remove").addEventListener("click", safe(async () => {
   renderPhotoField();
 }));
 
+// ---- status and notifications ----
+
+async function savePrefs(change) {
+  const before = state.prefs;
+  state.prefs = { ...state.prefs, ...change };
+  renderMe();
+  renderActivityPrefs();
+  try {
+    await call("set_prefs", { prefs: state.prefs });
+  } catch {
+    state.prefs = before;
+    renderMe();
+    renderActivityPrefs();
+  }
+}
+
+// The checkboxes in Settings, which apply as soon as they're changed.
+const PREF_BOXES = {
+  "pref-share-game": "share_game",
+  "pref-mentions": "notify_mentions",
+  "pref-messages": "notify_messages",
+  "pref-calls": "notify_calls",
+  "pref-dms": "notify_dms",
+};
+
+function renderActivityPrefs() {
+  if (!state.prefs) return;
+  for (const [id, key] of Object.entries(PREF_BOXES)) $(id).checked = !!state.prefs[key];
+  const detected = state.me_status?.detected;
+  $("game-detected").textContent = detected
+    ? `Playing now: ${detected}`
+    : "Shows the game you're playing next to your name. Nothing is shared until a game is running.";
+  $("pref-dnd-note").hidden = state.prefs.status !== "dnd";
+}
+
+for (const [id, key] of Object.entries(PREF_BOXES)) {
+  $(id).addEventListener("change", (e) => savePrefs({ [key]: e.target.checked }));
+}
+
+function closeStatusMenu() {
+  $("status-menu").hidden = true;
+  $("me-status-btn").setAttribute("aria-expanded", "false");
+}
+
+$("me-status-btn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const open = $("status-menu").hidden;
+  $("status-menu").hidden = !open;
+  $("me-status-btn").setAttribute("aria-expanded", String(open));
+  if (open) $("status-menu").querySelector('[aria-checked="true"]')?.focus();
+});
+
+$("status-menu").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-status]");
+  if (!b) return;
+  closeStatusMenu();
+  savePrefs({ status: b.dataset.status });
+});
+
+document.addEventListener("click", (e) => {
+  if (!e.target.closest("#status-menu")) closeStatusMenu();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("status-menu").hidden) {
+    closeStatusMenu();
+    $("me-status-btn").focus();
+  }
+});
+
+// "Playing X · 12 min" moves on by itself.
+setInterval(() => {
+  if (state.me_status?.game || [...state.status.values()].some((s) => s.game)) renderMembers();
+}, 60000);
+
 // ---- events from the node ----
 
 listen("profile:photo", ({ payload }) => {
@@ -825,20 +1317,46 @@ listen("profile:photo", ({ payload }) => {
   if (payload.id === state.me?.id) renderPhotoField();
 });
 
-listen("chat:message", ({ payload: m }) => {
+listen("chat:message", async ({ payload: m }) => {
+  if (!state.servers.some((s) => s.id === m.server_id)) {
+    // A direct message: maybe from someone starting a new conversation.
+    const d = state.dms.find((x) => x.id === m.server_id);
+    if (d) {
+      d.last_ms = Math.max(d.last_ms, m.sent_at_ms);
+      upsertDm(d);
+    } else {
+      state.dms = await invoke("list_dms").catch(() => state.dms);
+    }
+    if (!state.dms.some((x) => x.id === m.server_id)) return;
+  }
   if (m.server_id === state.current && state.view === "chat") {
     appendMessage(m);
     if (document.hasFocus()) markRead(m.server_id);
   } else if (m.server_id === state.current) {
     appendMessage(m);
-    if (!m.mine && !state.unread.has(m.server_id)) {
-      state.unread.add(m.server_id);
-      renderServers();
-    }
-  } else if (!m.mine && !state.unread.has(m.server_id)) {
-    state.unread.add(m.server_id);
-    renderServers();
   }
+  // Unread counts come from the app, in unread:changed.
+});
+
+listen("unread:changed", ({ payload: u }) => {
+  if (u.count || u.mentions) state.unread.set(u.id, { count: u.count, mentions: u.mentions });
+  else state.unread.delete(u.id);
+  renderServers();
+});
+
+listen("presence:changed", ({ payload: p }) => {
+  if (p.server_id !== state.current) return;
+  if (p.status) state.status.set(p.id, p.status);
+  else state.status.delete(p.id);
+  clearTimeout(renderMembers.timer);
+  renderMembers.timer = setTimeout(renderMembers, 50);
+});
+
+listen("presence:me", ({ payload }) => {
+  state.me_status = payload;
+  renderMe();
+  renderMembers();
+  renderActivityPrefs();
 });
 
 listen("chat:peers", ({ payload }) => {
@@ -855,8 +1373,49 @@ window.addEventListener("focus", () => {
 
 listen("chat:reload", () => loadMessages());
 
+listen("dm:delivered", ({ payload }) => {
+  upsertDm(payload);
+  if (payload.id === state.current) renderDelivery();
+});
+
+$("dm-friend").addEventListener("click", () => {
+  const d = currentDm();
+  if (d) toggleFriend(d.peer_id);
+});
+
+listen("friends:changed", () => loadFriends());
+
+$("close-dm").addEventListener("click", () => {
+  const d = currentDm();
+  if (!d) return;
+  $("close-dm-name").textContent = d.name;
+  $("close-dm-dialog").showModal();
+});
+
+$("confirm-close-dm").addEventListener("click", safe(async () => {
+  const d = currentDm();
+  $("close-dm-dialog").close();
+  if (!d) return;
+  await call("close_dm", { dmId: d.id });
+  state.dms = state.dms.filter((x) => x.id !== d.id);
+  state.unread.delete(d.id);
+  state.current = state.servers[0]?.id ?? null;
+  await selectServer(state.current);
+}));
+
 listen("server:members", ({ payload }) => {
   if (payload.server_id === state.current) loadRoster();
+});
+
+listen("server:removed", async ({ payload }) => {
+  if (!state.servers.some((s) => s.id === payload.server_id)) return;
+  await removeServer(payload.server_id);
+  const name = payload.name || "a server";
+  showError(
+    payload.banned
+      ? `You were banned from ${name}.`
+      : `You were removed from ${name}. You can come back if someone sends you an invite.`,
+  );
 });
 
 listen("server:deleted", async ({ payload }) => {
@@ -925,9 +1484,16 @@ window.addEventListener("DOMContentLoaded", async () => {
     $("toggle-members").setAttribute("aria-pressed", "false");
   }
   state.me = await call("whoami");
+  const activity = await call("activity");
+  state.prefs = activity.prefs;
+  state.me_status = activity.me;
+  for (const u of activity.unread) state.unread.set(u.id, { count: u.count, mentions: u.mentions });
+  renderActivityPrefs();
   for (const a of await call("avatars")) state.avatars.set(a.id, a.hash);
   if (state.me.avatar) state.avatars.set(state.me.id, state.me.avatar);
   renderMe();
   state.current = localStorage.getItem("beacon.server") || null;
+  state.dms = await call("list_dms");
+  state.friends = await call("list_friends");
   await loadServers();
 });

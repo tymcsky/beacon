@@ -384,6 +384,145 @@ impl Membership {
     }
 }
 
+/// What a moderator did to a member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModKind {
+    /// Removed from the server. They can come back with an invite.
+    Kick,
+    /// Removed, and refused from then on until unbanned.
+    Ban,
+    /// Lifts a ban. They still need an invite to come back.
+    Unban,
+}
+
+/// A moderator kicking, banning or unbanning someone, signed by the
+/// moderator. Records live in the server's shared feed, so they sync like
+/// messages and reach friends who were offline. Each peer accepts one only
+/// if its signer may moderate the server (its creator); a person's newest
+/// record decides their standing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModAction {
+    pub server: ServerId,
+    pub target: PublicKey,
+    /// The target's name, to show them in the ban list.
+    pub target_name: String,
+    pub by: PublicKey,
+    pub kind: ModKind,
+    pub at_ms: u64,
+    signature: Signature,
+}
+
+impl ModAction {
+    pub fn new(
+        key: &SecretKey,
+        server: ServerId,
+        target: PublicKey,
+        target_name: &str,
+        kind: ModKind,
+        at_ms: u64,
+    ) -> Result<Self, Error> {
+        if target_name.chars().count() > MAX_NAME_CHARS {
+            return Err(Error::NameTooLong);
+        }
+        let mut a = Self {
+            server,
+            target,
+            target_name: target_name.to_string(),
+            by: key.public(),
+            kind,
+            at_ms,
+            signature: Signature::from_bytes(&[0; Signature::LENGTH]),
+        };
+        a.signature = key.sign(&a.signed_bytes());
+        Ok(a)
+    }
+
+    /// The key this record is stored under in the feed: one per target and
+    /// time, so records are only ever added.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.target, self.at_ms)
+    }
+
+    pub fn verify(&self) -> Result<(), Error> {
+        if self.target_name.chars().count() > MAX_NAME_CHARS {
+            return Err(Error::NameTooLong);
+        }
+        self.by
+            .verify(&self.signed_bytes(), &self.signature)
+            .map_err(|_| Error::BadSignature)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("postcard encoding to a Vec cannot fail")
+    }
+
+    /// Decodes a record and checks its signature (not whether its signer
+    /// may moderate: that depends on the server).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let a: Self = postcard::from_bytes(bytes)?;
+        a.verify()?;
+        Ok(a)
+    }
+
+    /// True when this record replaces `other` as its target's standing:
+    /// newer, or as new and harsher (ban over kick over unban).
+    pub fn supersedes(&self, other: &ModAction) -> bool {
+        let rank = |k: ModKind| match k {
+            ModKind::Unban => 0,
+            ModKind::Kick => 1,
+            ModKind::Ban => 2,
+        };
+        (self.at_ms, rank(self.kind)) > (other.at_ms, rank(other.kind))
+    }
+
+    fn signed_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(&(
+            "beacon-mod-action-v1",
+            self.server,
+            self.target.as_bytes(),
+            &self.target_name,
+            self.by.as_bytes(),
+            self.kind,
+            self.at_ms,
+        ))
+        .expect("postcard encoding to a Vec cannot fail")
+    }
+}
+
+/// When an invite stops working, signed by whoever made it so the time
+/// can't be changed without breaking the invite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteExpiry {
+    pub server: ServerId,
+    pub expires_at_ms: u64,
+    pub by: PublicKey,
+    signature: Signature,
+}
+
+impl InviteExpiry {
+    pub fn new(key: &SecretKey, server: ServerId, expires_at_ms: u64) -> Self {
+        let mut e = Self {
+            server,
+            expires_at_ms,
+            by: key.public(),
+            signature: Signature::from_bytes(&[0; Signature::LENGTH]),
+        };
+        e.signature = key.sign(&e.signed_bytes());
+        e
+    }
+
+    pub fn verify(&self) -> Result<(), Error> {
+        self.by
+            .verify(&self.signed_bytes(), &self.signature)
+            .map_err(|_| Error::BadSignature)
+    }
+
+    fn signed_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(&("beacon-invite-expiry-v1", self.server, self.expires_at_ms))
+            .expect("postcard encoding to a Vec cannot fail")
+    }
+}
+
 /// Deletion of a server made before servers recorded their creator. There
 /// is no proof of who made such a server, so peers accept it from whoever
 /// wrote the server's first message, which is almost always its creator.
@@ -746,6 +885,312 @@ impl Profile {
     }
 }
 
+/// The id of the direct message conversation between `a` and `b`: the same
+/// whichever of the two asks. It names the conversation's feed, the way a
+/// server id names a server's, and its messages are signed for it, so a
+/// direct message can't be passed off as a post in a server or in another
+/// conversation. Anyone can work it out from the two keys, so it is never
+/// used as a gossip topic or served to anyone but `a` and `b`.
+pub fn dm_id(a: &PublicKey, b: &PublicKey) -> ServerId {
+    let (lo, hi) = if a.as_bytes() <= b.as_bytes() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let mut h = blake3::Hasher::new_derive_key("beacon direct messages v1");
+    h.update(lo.as_bytes());
+    h.update(hi.as_bytes());
+    ServerId(*h.finalize().as_bytes())
+}
+
+/// Longest reaction, in bytes. Room for any single emoji, including flags
+/// and skin-tone or family sequences.
+pub const MAX_REACTION_BYTES: usize = 32;
+/// Most people one message or edit can mention.
+pub const MAX_MENTIONS: usize = 50;
+
+hex_id!(
+    /// Unique id of one [`MessageAction`].
+    ActionId,
+    16
+);
+
+/// What a [`MessageAction`] does to its message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionKind {
+    /// Parts of a new message that the message formats older versions read
+    /// can't carry: what it replies to and who it mentions. Written by the
+    /// message's author together with it, so older versions still show the
+    /// message itself.
+    Extras {
+        reply_to: Option<MessageId>,
+        mentions: Vec<PublicKey>,
+    },
+    /// The author changed the message's text. The newest edit wins.
+    Edit {
+        body: String,
+        mentions: Vec<PublicKey>,
+    },
+    /// Someone added (`on`) or took back a reaction. Each person's newest
+    /// record for an emoji wins.
+    React { emoji: String, on: bool },
+    /// Someone pinned or unpinned the message. The newest record wins.
+    Pin { pinned: bool },
+}
+
+/// Something a member did to a message after sending it, or to someone
+/// else's message: an edit, a reaction, a pin. Signed by whoever did it.
+///
+/// Actions are only ever added to a feed, never changed, each under its own
+/// id, so peers that were offline merge them without conflicts. What a
+/// message looks like is worked out from all of its actions the same way on
+/// every peer: the newest record wins, with ties broken by id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageAction {
+    pub id: ActionId,
+    pub server: ServerId,
+    /// The message it acts on.
+    pub target: MessageId,
+    pub by: PublicKey,
+    pub at_ms: u64,
+    pub kind: ActionKind,
+    signature: Signature,
+}
+
+impl MessageAction {
+    pub fn new(
+        key: &SecretKey,
+        server: ServerId,
+        target: MessageId,
+        kind: ActionKind,
+        at_ms: u64,
+    ) -> Result<Self, Error> {
+        let kind = match kind {
+            ActionKind::Edit { body, mentions } => ActionKind::Edit {
+                body: body.trim().to_string(),
+                mentions,
+            },
+            other => other,
+        };
+        let mut a = Self {
+            id: ActionId::random(),
+            server,
+            target,
+            by: key.public(),
+            at_ms,
+            kind,
+            signature: Signature::from_bytes(&[0; Signature::LENGTH]),
+        };
+        a.check()?;
+        a.signature = key.sign(&a.signed_bytes());
+        Ok(a)
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        match &self.kind {
+            ActionKind::Extras { mentions, .. } if mentions.len() > MAX_MENTIONS => {
+                Err(Error::BadMedia("too many mentions"))
+            }
+            ActionKind::Edit { body, mentions } => {
+                if mentions.len() > MAX_MENTIONS {
+                    return Err(Error::BadMedia("too many mentions"));
+                }
+                // May be empty: a photo's caption can be removed.
+                if body.chars().count() > MAX_BODY_CHARS {
+                    return Err(Error::BodyTooLong);
+                }
+                Ok(())
+            }
+            ActionKind::React { emoji, .. } => {
+                if emoji.is_empty()
+                    || emoji.len() > MAX_REACTION_BYTES
+                    || emoji.chars().any(|c| c.is_control() || c.is_whitespace())
+                    || emoji.chars().any(is_hidden_format)
+                {
+                    return Err(Error::BadMedia("not a reaction"));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The key this action is stored under in the feed.
+    pub fn key(&self) -> String {
+        self.id.to_string()
+    }
+
+    /// Checks the signature and the limits.
+    pub fn verify(&self) -> Result<(), Error> {
+        self.check()?;
+        self.by
+            .verify(&self.signed_bytes(), &self.signature)
+            .map_err(|_| Error::BadSignature)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("postcard encoding to a Vec cannot fail")
+    }
+
+    /// Decodes an action and checks its signature.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let a: Self = postcard::from_bytes(bytes)?;
+        a.verify()?;
+        Ok(a)
+    }
+
+    /// Orders actions of the same kind: the greater one wins.
+    pub fn order(&self) -> (u64, ActionId) {
+        (self.at_ms, self.id)
+    }
+
+    fn signed_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(&(
+            "beacon-message-action-v1",
+            self.id,
+            self.server,
+            self.target,
+            self.by.as_bytes(),
+            self.at_ms,
+            &self.kind,
+        ))
+        .expect("postcard encoding to a Vec cannot fail")
+    }
+}
+
+/// Longest game name in a [`Status`], in characters.
+pub const MAX_GAME_CHARS: usize = 64;
+
+/// How available someone says they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Availability {
+    Online,
+    /// Away from the keyboard for a while, or set by hand.
+    Idle,
+    /// Around, but asked not to be disturbed.
+    DoNotDisturb,
+    /// Gone: they quit, or went invisible. Peers forget them at once
+    /// instead of waiting for their status to time out.
+    Offline,
+}
+
+/// The game someone is playing, as their device detected it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Game {
+    pub name: String,
+    /// When they started playing, for "for 2 h".
+    pub since_ms: u64,
+}
+
+/// Someone's online status in one server, signed by them. Sent over the
+/// server's gossip topic when it changes and repeated every minute or so;
+/// peers forget it if it stops coming. It names the server so it can't be
+/// replayed into another one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub server: ServerId,
+    pub peer: PublicKey,
+    pub availability: Availability,
+    pub game: Option<Game>,
+    pub at_ms: u64,
+    signature: Signature,
+}
+
+impl Status {
+    pub fn new(
+        key: &SecretKey,
+        server: ServerId,
+        availability: Availability,
+        game: Option<Game>,
+        at_ms: u64,
+    ) -> Result<Self, Error> {
+        let mut s = Self {
+            server,
+            peer: key.public(),
+            availability,
+            game,
+            at_ms,
+            signature: Signature::from_bytes(&[0; Signature::LENGTH]),
+        };
+        s.check()?;
+        s.signature = key.sign(&s.signed_bytes());
+        Ok(s)
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        match &self.game {
+            Some(g) if g.name.trim().is_empty() || g.name.chars().count() > MAX_GAME_CHARS => {
+                Err(Error::BadMedia("game name is empty or too long"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Checks the signature and the game name's length.
+    pub fn verify(&self) -> Result<(), Error> {
+        self.check()?;
+        self.peer
+            .verify(&self.signed_bytes(), &self.signature)
+            .map_err(|_| Error::BadSignature)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("postcard encoding to a Vec cannot fail")
+    }
+
+    /// Decodes a status and checks its signature.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let s: Self = postcard::from_bytes(bytes)?;
+        s.verify()?;
+        Ok(s)
+    }
+
+    fn signed_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(&(
+            "beacon-status-v1",
+            self.server,
+            self.peer.as_bytes(),
+            self.availability,
+            &self.game,
+            self.at_ms,
+        ))
+        .expect("postcard encoding to a Vec cannot fail")
+    }
+}
+
+/// True when `body` mentions someone called `name`: "@name" (any case) not
+/// followed by more of a name, or "@everyone" / "@here". An "@" right after
+/// a letter or digit, as in an email address, doesn't count.
+pub fn mentions(body: &str, name: &str) -> bool {
+    let body = body.to_lowercase();
+    let name = name.trim().to_lowercase();
+    let mut targets = vec!["everyone", "here"];
+    if !name.is_empty() {
+        targets.push(&name);
+    }
+    for (at, _) in body.match_indices('@') {
+        if body[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+        {
+            continue;
+        }
+        let rest = &body[at + 1..];
+        for t in &targets {
+            if let Some(after) = rest.strip_prefix(t)
+                && !after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Milliseconds since the Unix epoch, for message timestamps.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -757,6 +1202,15 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dm_id_is_the_same_from_both_sides() {
+        let a = SecretKey::generate().public();
+        let b = SecretKey::generate().public();
+        let c = SecretKey::generate().public();
+        assert_eq!(dm_id(&a, &b), dm_id(&b, &a));
+        assert_ne!(dm_id(&a, &b), dm_id(&a, &c));
+    }
 
     #[test]
     fn sign_and_verify_roundtrip() {
@@ -999,6 +1453,40 @@ mod tests {
     }
 
     #[test]
+    fn mod_actions_are_signed_and_newest_wins() {
+        let (owner, target) = (SecretKey::generate(), SecretKey::generate());
+        let s = ServerId::random();
+        let t = target.public();
+        let kick = ModAction::new(&owner, s, t, "sam", ModKind::Kick, 5).unwrap();
+        assert_eq!(ModAction::from_bytes(&kick.to_bytes()).unwrap(), kick);
+        let mut forged = kick.clone();
+        forged.kind = ModKind::Ban;
+        assert!(forged.verify().is_err());
+        let mut retargeted = kick.clone();
+        retargeted.target = owner.public();
+        assert!(retargeted.verify().is_err());
+        let ban = ModAction::new(&owner, s, t, "sam", ModKind::Ban, 6).unwrap();
+        assert!(ban.supersedes(&kick));
+        let unban = ModAction::new(&owner, s, t, "sam", ModKind::Unban, 7).unwrap();
+        assert!(unban.supersedes(&ban));
+        // At the same time, the harsher one wins.
+        let tie = ModAction::new(&owner, s, t, "sam", ModKind::Ban, 7).unwrap();
+        assert!(tie.supersedes(&unban));
+        assert!(!unban.supersedes(&tie));
+    }
+
+    #[test]
+    fn invite_expiry_is_signed() {
+        let key = SecretKey::generate();
+        let s = ServerId::random();
+        let e = InviteExpiry::new(&key, s, 100);
+        assert!(e.verify().is_ok());
+        let mut longer = e.clone();
+        longer.expires_at_ms = u64::MAX;
+        assert!(longer.verify().is_err());
+    }
+
+    #[test]
     fn legacy_deletion_is_signed() {
         let key = SecretKey::generate();
         let d = LegacyServerDeletion::new(&key, ServerId::random(), 3);
@@ -1017,5 +1505,89 @@ mod tests {
         let id = ServerId::random();
         assert_eq!(id.to_string().parse::<ServerId>().unwrap(), id);
         assert!("abc".parse::<ServerId>().is_err());
+    }
+
+    #[test]
+    fn actions_are_signed_and_checked() {
+        let key = SecretKey::generate();
+        let (server, target) = (ServerId::random(), MessageId::random());
+        let edit = ActionKind::Edit {
+            body: "  fixed  ".into(),
+            mentions: vec![SecretKey::generate().public()],
+        };
+        let a = MessageAction::new(&key, server, target, edit, 5).unwrap();
+        assert!(matches!(&a.kind, ActionKind::Edit { body, .. } if body == "fixed"));
+        assert_eq!(MessageAction::from_bytes(&a.to_bytes()).unwrap(), a);
+        // Nobody can change what it says or claim someone else did it.
+        let mut forged = a.clone();
+        forged.kind = ActionKind::Pin { pinned: true };
+        assert!(forged.verify().is_err());
+        let mut forged = a.clone();
+        forged.by = SecretKey::generate().public();
+        assert!(forged.verify().is_err());
+        let mut forged = a;
+        forged.target = MessageId::random();
+        assert!(forged.verify().is_err());
+        // Reactions are one short emoji-like token.
+        let react = |e: &str| {
+            MessageAction::new(
+                &key,
+                server,
+                target,
+                ActionKind::React {
+                    emoji: e.into(),
+                    on: true,
+                },
+                1,
+            )
+        };
+        assert!(react("🔥").is_ok());
+        assert!(react("👨‍👩‍👧‍👦").is_ok());
+        assert!(react("").is_err());
+        assert!(react("a b").is_err());
+        assert!(react("\u{202E}x").is_err());
+        assert!(react(&"x".repeat(MAX_REACTION_BYTES + 1)).is_err());
+        let long = ActionKind::Edit {
+            body: "x".repeat(MAX_BODY_CHARS + 1),
+            mentions: vec![],
+        };
+        assert!(MessageAction::new(&key, server, target, long, 1).is_err());
+    }
+
+    #[test]
+    fn status_roundtrip_and_tamper() {
+        let key = SecretKey::generate();
+        let server = ServerId::random();
+        let game = Game {
+            name: "Deep Rock Galactic".into(),
+            since_ms: 5,
+        };
+        let s = Status::new(&key, server, Availability::Online, Some(game), 10).unwrap();
+        assert_eq!(Status::from_bytes(&s.to_bytes()).unwrap(), s);
+        let mut t = s.clone();
+        t.server = ServerId::random();
+        assert!(Status::from_bytes(&t.to_bytes()).is_err());
+        let mut t = s.clone();
+        t.availability = Availability::DoNotDisturb;
+        assert!(t.verify().is_err());
+        let long = Game {
+            name: "x".repeat(MAX_GAME_CHARS + 1),
+            since_ms: 0,
+        };
+        assert!(Status::new(&key, server, Availability::Online, Some(long), 1).is_err());
+    }
+
+    #[test]
+    fn finds_mentions() {
+        assert!(mentions("hey @Tyler you up?", "tyler"));
+        assert!(mentions("@tyler", "Tyler"));
+        assert!(mentions("gg @big tyler!", "Big Tyler"));
+        assert!(mentions("@everyone raid at 9", "sam"));
+        assert!(mentions("ok @here", ""));
+        assert!(!mentions("hey @tylerx", "tyler"));
+        assert!(!mentions("mail tyler@tyler.dev", "tyler"));
+        assert!(!mentions("tyler, gg", "tyler"));
+        assert!(!mentions("@everyones", "sam"));
+        assert!(!mentions("@", ""));
     }
 }
