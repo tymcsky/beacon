@@ -1333,3 +1333,89 @@ async fn replies_mentions_edits_reactions_and_pins() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+
+async fn wait_status(
+    rx: &mut broadcast::Receiver<Event>,
+    server: ServerId,
+    who: PublicKey,
+    want: Option<&PeerStatus>,
+) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::Status {
+                server: s,
+                peer,
+                status,
+            } = rx.recv().await.unwrap()
+                && s == server
+                && peer == who
+                && status.as_ref() == want
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for status {want:?}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn online_status_and_games_reach_friends() {
+    use beacon_core::{Availability, Game, Status};
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let server = a.create_server("squad").await.unwrap();
+    let b = node(&dir, "bob").await;
+    let mut b_rx = b.subscribe();
+    a.set_status(Some(Availability::Online), None).await;
+    b.set_status(Some(Availability::Online), None).await;
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    // Alice's status reaches Bob when they become neighbors.
+    let online = PeerStatus {
+        availability: Availability::Online,
+        game: None,
+    };
+    wait_status(&mut b_rx, server.id, a.id(), Some(&online)).await;
+
+    // Starting a game is sent right away, with a display-safe name.
+    let game = Game {
+        name: "Deep\u{202E}Rock  Galactic".into(),
+        since_ms: 7,
+    };
+    a.set_status(Some(Availability::Online), Some(game)).await;
+    let playing = PeerStatus {
+        availability: Availability::Online,
+        game: Some(Game {
+            name: "DeepRock Galactic".into(),
+            since_ms: 7,
+        }),
+    };
+    wait_status(&mut b_rx, server.id, a.id(), Some(&playing)).await;
+    assert_eq!(b.statuses(server.id), vec![(a.id(), playing.clone())]);
+
+    // Going invisible shows as offline at once.
+    a.set_status(None, None).await;
+    wait_status(&mut b_rx, server.id, a.id(), None).await;
+    assert!(b.statuses(server.id).is_empty());
+
+    // Someone else's status, a status for another server, and an old one
+    // are all refused.
+    let key = beacon_core::SecretKey::generate();
+    let now = beacon_core::now_ms();
+    let other = Status::new(&key, ServerId::random(), Availability::Online, None, now).unwrap();
+    b.on_status(server.id, &other.to_bytes());
+    let old = Status::new(&key, server.id, Availability::Online, None, now - 3_600_000).unwrap();
+    b.on_status(server.id, &old.to_bytes());
+    let mut forged = Status::new(&key, server.id, Availability::Online, None, now)
+        .unwrap()
+        .to_bytes();
+    let last = forged.len() - 1;
+    forged[last] ^= 1;
+    b.on_status(server.id, &forged);
+    assert!(b.statuses(server.id).is_empty());
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}

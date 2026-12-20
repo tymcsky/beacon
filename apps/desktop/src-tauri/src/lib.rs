@@ -12,13 +12,17 @@
 //! Automatic updates are in [`updater`], with an `update:ready` event.
 //! Replies, mentions, edits, reactions, pins and search are in [`chat`],
 //! with `chat:update` (a message's new state) and `chat:mention` events.
+//! Online status is in [`presence`] (`presence:me`, `presence:changed`),
+//! and unread counts and notifications in [`activity`] (`unread:changed`).
 
+mod activity;
 mod call;
 mod chat;
 mod logs;
 mod media;
 mod overlay;
 mod ptt;
+mod presence;
 mod updater;
 
 use beacon_core::{ChatMessage, Server, ServerId};
@@ -371,8 +375,16 @@ async fn moderate(
 }
 
 #[tauri::command]
-async fn leave_server(node: State<'_, Node>, server_id: String) -> CmdResult<()> {
-    node.leave(self::server_id(&server_id)?).await.map_err(err)
+async fn leave_server(
+    app: tauri::AppHandle,
+    node: State<'_, Node>,
+    server_id: String,
+) -> CmdResult<()> {
+    node.leave(self::server_id(&server_id)?)
+        .await
+        .map_err(err)?;
+    app.state::<activity::Activity>().forget(&app, &server_id);
+    Ok(())
 }
 
 #[derive(Serialize, Clone)]
@@ -454,10 +466,16 @@ fn can_delete_server(node: State<'_, Node>, server_id: String) -> CmdResult<bool
 }
 
 #[tauri::command]
-async fn delete_server(node: State<'_, Node>, server_id: String) -> CmdResult<()> {
+async fn delete_server(
+    app: tauri::AppHandle,
+    node: State<'_, Node>,
+    server_id: String,
+) -> CmdResult<()> {
     node.delete_server(self::server_id(&server_id)?)
         .await
-        .map_err(err)
+        .map_err(err)?;
+    app.state::<activity::Activity>().forget(&app, &server_id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -497,6 +515,45 @@ async fn send_message(
     Ok(MessageDto::new(&node, msg))
 }
 
+/// Someone's online status, for the members list.
+#[derive(Serialize, Clone)]
+struct StatusDto {
+    id: String,
+    /// "online", "idle" or "dnd".
+    availability: &'static str,
+    game: Option<String>,
+    game_since_ms: u64,
+}
+
+impl StatusDto {
+    fn new(peer: beacon_core::PublicKey, s: beacon_net::PeerStatus) -> Self {
+        Self {
+            id: peer.to_string(),
+            availability: presence::availability_name(s.availability),
+            game_since_ms: s.game.as_ref().map_or(0, |g| g.since_ms),
+            game: s.game.map(|g| g.name),
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+struct StatusChangeDto {
+    server_id: String,
+    id: String,
+    /// `None` once they went offline.
+    status: Option<StatusDto>,
+}
+
+/// Everyone in a server whose status we know (so who is online).
+#[tauri::command]
+fn statuses(node: State<'_, Node>, server_id: String) -> CmdResult<Vec<StatusDto>> {
+    Ok(node
+        .statuses(self::server_id(&server_id)?)
+        .into_iter()
+        .map(|(peer, s)| StatusDto::new(peer, s))
+        .collect())
+}
+
 /// Forwards node events to the UI.
 fn forward_events(app: tauri::AppHandle, node: Node) {
     use tauri::Manager as _;
@@ -513,7 +570,18 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
                 Err(_) => return,
             };
             let sent = match event {
-                Event::Message(m) => app.emit("chat:message", MessageDto::new(&node, m)),
+                Event::Message(m) => {
+                    app.state::<activity::Activity>()
+                        .on_message(&app, &node, &m);
+                    app.emit("chat:message", MessageDto::new(&node, m))
+                }
+                Event::Call(e) => {
+                    if let beacon_net::CallEvent::Presence { server, peers } = &e {
+                        app.state::<activity::Activity>()
+                            .on_call_presence(&app, &node, *server, peers);
+                    }
+                    call::emit_event(&app, &app.state::<call::CallApp>(), e)
+                }
                 Event::Friends => app.emit("friends:changed", ()),
                 Event::DmDelivered { dm } => match node.dm(dm) {
                     Ok(Some(d)) => app.emit("dm:delivered", DmDto::new(&node, d)),
@@ -529,7 +597,18 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
                         reason: chat::reason(reason),
                     },
                 ),
-                Event::Call(e) => call::emit_event(&app, &app.state::<call::CallApp>(), e),
+                Event::Status {
+                    server,
+                    peer,
+                    status,
+                } => app.emit(
+                    "presence:changed",
+                    StatusChangeDto {
+                        server_id: server.to_string(),
+                        id: peer.to_string(),
+                        status: status.map(|s| StatusDto::new(peer, s)),
+                    },
+                ),
                 Event::MediaProgress(p) => app.emit("media:progress", media::ProgressDto::from(p)),
                 Event::Members { server } => app.emit(
                     "server:members",
@@ -542,21 +621,35 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
                     server,
                     name,
                     banned,
-                } => app.emit(
-                    "server:removed",
-                    RemovedDto {
-                        server_id: server.to_string(),
-                        name: beacon_core::display_safe(&name, beacon_net::MAX_SERVER_NAME_CHARS),
-                        banned,
-                    },
-                ),
-                Event::ServerDeleted { server, name } => app.emit(
-                    "server:deleted",
-                    DeletedDto {
-                        server_id: server.to_string(),
-                        name: beacon_core::display_safe(&name, beacon_net::MAX_SERVER_NAME_CHARS),
-                    },
-                ),
+                } => {
+                    app.state::<activity::Activity>()
+                        .forget(&app, &server.to_string());
+                    app.emit(
+                        "server:removed",
+                        RemovedDto {
+                            server_id: server.to_string(),
+                            name: beacon_core::display_safe(
+                                &name,
+                                beacon_net::MAX_SERVER_NAME_CHARS,
+                            ),
+                            banned,
+                        },
+                    )
+                }
+                Event::ServerDeleted { server, name } => {
+                    app.state::<activity::Activity>()
+                        .forget(&app, &server.to_string());
+                    app.emit(
+                        "server:deleted",
+                        DeletedDto {
+                            server_id: server.to_string(),
+                            name: beacon_core::display_safe(
+                                &name,
+                                beacon_net::MAX_SERVER_NAME_CHARS,
+                            ),
+                        },
+                    )
+                }
                 Event::Avatar { peer, photo } => app.emit(
                     "profile:photo",
                     AvatarDto {
@@ -613,6 +706,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_notification::init())
         .register_asynchronous_uri_scheme_protocol(media::SCHEME, media::protocol)
         .setup(move |app| {
             // The window is made here rather than from the config alone, to
@@ -663,7 +757,10 @@ pub fn run() {
             let node = tauri::async_runtime::block_on(Node::spawn(db, mode))?;
             app.manage(call::CallApp::default());
             app.manage(overlay::Overlay::default());
+            app.manage(activity::Activity::load(&node));
+            app.manage(presence::Presence::default());
             forward_events(app.handle().clone(), node.clone());
+            presence::spawn(app.handle().clone(), node.clone());
             app.manage(node);
             updater::spawn(app.handle().clone());
             ptt::spawn(app.handle().clone());
@@ -703,6 +800,11 @@ pub fn run() {
             chat::set_pinned,
             chat::pinned_messages,
             chat::search_messages,
+            statuses,
+            activity::activity,
+            activity::set_prefs,
+            activity::set_viewing,
+            activity::mark_read,
             media::add_media,
             media::fetch_media,
             media::has_media,
@@ -752,6 +854,7 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 app.state::<call::CallApp>().inner().leave();
                 let node = app.state::<Node>().inner().clone();
+                app.state::<activity::Activity>().save(&node);
                 tauri::async_runtime::block_on(async move {
                     let _ = node.shutdown().await;
                 });
