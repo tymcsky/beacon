@@ -40,6 +40,8 @@ struct Active {
     /// Swapped when the user picks other devices mid-call.
     engine: EngineSlot,
     _speaking: tauri::async_runtime::JoinHandle<()>,
+    /// Our computer's sound, going out with our screenshare.
+    screen_audio: Option<beacon_media::GameAudio>,
 }
 
 type EngineSlot = Arc<Mutex<Option<Arc<AudioEngine>>>>;
@@ -81,6 +83,8 @@ pub struct CallApp {
     audio_loss: AtomicU8,
     /// Per-person volume, heard only by us (0 mutes them for us).
     volumes: Mutex<HashMap<PublicKey, f32>>,
+    /// Volume of each person's screenshare sound, heard only by us.
+    screen_volumes: Mutex<HashMap<PublicKey, f32>>,
     /// Where received video goes: the webview's decoders.
     video_out: Arc<Mutex<Option<Channel<InvokeResponseBody>>>>,
 }
@@ -109,6 +113,12 @@ impl MediaSink for Sink {
         buf.extend_from_slice(&frame.timestamp_us.to_le_bytes());
         buf.extend_from_slice(&frame.data);
         let _ = channel.send(InvokeResponseBody::Raw(buf));
+    }
+
+    fn screen_audio(&self, from: PublicKey, seq: u32, packet: &[u8]) {
+        if let Some(engine) = self.engine.lock().unwrap().as_ref() {
+            engine.push_screen(from, seq, packet);
+        }
     }
 }
 
@@ -225,6 +235,7 @@ pub async fn join_call(
         call,
         engine: slot,
         _speaking: speaking,
+        screen_audio: None,
     };
     let dto = call_dto(&active, input, output, audio_error);
     *app.active.lock().unwrap() = Some(active);
@@ -265,6 +276,9 @@ async fn start_engine(
             crate::ptt::apply(&engine, &app.ptt.config());
             for (peer, volume) in app.volumes.lock().unwrap().iter() {
                 engine.set_volume(*peer, *volume);
+            }
+            for (peer, volume) in app.screen_volumes.lock().unwrap().iter() {
+                engine.set_screen_volume(*peer, *volume);
             }
             *slot.lock().unwrap() = Some(Arc::new(engine));
             Ok((devices.input, devices.output, None))
@@ -449,6 +463,62 @@ pub fn set_peer_volume(app: State<'_, CallApp>, peer_id: String, volume: f32) ->
     app.volumes.lock().unwrap().insert(peer, volume);
     if let Some(e) = app.active.lock().unwrap().as_ref().and_then(Active::engine) {
         e.set_volume(peer, volume);
+    }
+    Ok(())
+}
+
+/// Sets how loud a person's screenshare sound is, for us only.
+#[tauri::command]
+pub fn set_screen_volume(app: State<'_, CallApp>, peer_id: String, volume: f32) -> CmdResult<()> {
+    let peer = self::peer_id(&peer_id)?;
+    let volume = volume.clamp(0.0, 2.0);
+    app.screen_volumes.lock().unwrap().insert(peer, volume);
+    if let Some(e) = app.engine() {
+        e.set_screen_volume(peer, volume);
+    }
+    Ok(())
+}
+
+/// Whether this system can share its sound with a screenshare.
+#[tauri::command]
+pub fn screen_audio_supported() -> bool {
+    beacon_media::GameAudio::supported()
+}
+
+/// Starts or stops sending our computer's sound (minus Beacon's own) to the
+/// people watching our screen.
+#[tauri::command]
+pub async fn set_screen_audio(app: State<'_, CallApp>, on: bool) -> CmdResult<()> {
+    let call = {
+        let mut active = app.active.lock().unwrap();
+        let Some(active) = active.as_mut() else {
+            return if on {
+                Err("not in a call".into())
+            } else {
+                Ok(())
+            };
+        };
+        // Stopping (or restarting): drop any capture first.
+        active.screen_audio.take();
+        if !on {
+            return Ok(());
+        }
+        active.call.clone()
+    };
+    let server = call.server();
+    let capture = tauri::async_runtime::spawn_blocking(move || {
+        beacon_media::GameAudio::start(Box::new(move |seq, packet| {
+            call.send_screen_audio(seq, packet)
+        }))
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)?;
+    let mut active = app.active.lock().unwrap();
+    match active.as_mut() {
+        // Still in the same call: keep it. Otherwise it's dropped here.
+        Some(a) if a.call.server() == server => a.screen_audio = Some(capture),
+        _ => {}
     }
     Ok(())
 }
