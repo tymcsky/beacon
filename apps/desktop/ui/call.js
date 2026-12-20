@@ -84,10 +84,10 @@ const CallUI = (() => {
 
   // The ceiling for a preset at the size actually captured: a 4:3 or smaller
   // screen has fewer pixels than the preset, so it gets fewer bits.
-  function shareBitrate(preset, choice, width, height) {
+  function autoBitrate(preset, choice, width, height) {
     if (choice !== "auto") return Number(choice);
     const share = Math.min(1, (width * height) / (preset.width * preset.height));
-    return Math.max(500_000, Math.round(preset.bps * share));
+    return Math.max(Math.min(500_000, preset.bps), Math.round(preset.bps * share));
   }
 
   // H.264 level by pixel rate: 4.0 to 1080p30, 4.2 to 1080p60, 5.1 above.
@@ -143,12 +143,35 @@ const CallUI = (() => {
     return [Math.max(2, Math.round((w * scale) / 2) * 2), Math.max(2, Math.round((h * scale) / 2) * 2)];
   }
 
-  // Cameras: 720p30 when the links allow (1.5 Mbps is clean 720p H.264),
-  // stepping down in resolution as the bitrate drops (see setBitrate).
-  const CAMERA = { width: 1280, height: 720, bps: 1_500_000 };
+  // Webcam presets, picked in Settings. Like the screen's, the bitrates are
+  // "auto" ceilings, and a camera steps down in resolution as the bitrate
+  // drops (see setBitrate). A camera that can't do the preset gives its
+  // closest mode.
+  const CAMERA_PRESETS = {
+    "360p30": { width: 640, height: 360, fps: 30, bps: 500_000 },
+    "480p30": { width: 854, height: 480, fps: 30, bps: 800_000 },
+    "720p30": { width: 1280, height: 720, fps: 30, bps: 1_500_000 },
+    "720p60": { width: 1280, height: 720, fps: 60, bps: 2_500_000 },
+    "1080p30": { width: 1920, height: 1080, fps: 30, bps: 3_000_000 },
+    "1080p60": { width: 1920, height: 1080, fps: 60, bps: 4_500_000 },
+  };
+  const DEFAULT_CAMERA = "720p30";
 
-  async function openCamera() {
-    const video = { width: { ideal: CAMERA.width }, height: { ideal: CAMERA.height }, frameRate: { ideal: 30, max: 30 } };
+  function cameraChoice() {
+    const q = localStorage.getItem("beacon.camera.quality");
+    const b = localStorage.getItem("beacon.camera.bitrate");
+    return {
+      quality: CAMERA_PRESETS[q] ? q : DEFAULT_CAMERA,
+      bitrate: b && (b === "auto" || Number(b) > 0) ? b : "auto",
+    };
+  }
+
+  async function openCamera(preset) {
+    const video = {
+      width: { ideal: preset.width },
+      height: { ideal: preset.height },
+      frameRate: { ideal: preset.fps, max: preset.fps },
+    };
     const id = localStorage.getItem("beacon.camera");
     if (id) {
       try {
@@ -164,10 +187,10 @@ const CallUI = (() => {
   async function startTrack(kind) {
     if (!videoSupported) throw new Error("Video isn't supported in this webview.");
     const camera = kind === "camera";
-    const choice = shareChoice();
-    const preset = SHARE_PRESETS[choice.quality];
+    const choice = camera ? cameraChoice() : shareChoice();
+    const preset = (camera ? CAMERA_PRESETS : SHARE_PRESETS)[choice.quality];
     const stream = camera
-      ? await openCamera()
+      ? await openCamera(preset)
       : await navigator.mediaDevices.getDisplayMedia({
           audio: false,
           // Ask the capturer for the preset size and rate so it does the
@@ -184,16 +207,14 @@ const CallUI = (() => {
     if (!camera) track.contentHint = preset.hint;
     const s = track.getSettings();
     // Never upscale: a 1080p screen shared at "1440p" stays 1080p.
-    const [width, height] = camera
-      ? fit(s.width || CAMERA.width, s.height || CAMERA.height, CAMERA.width, CAMERA.height)
-      : fit(s.width || preset.width, s.height || preset.height, preset.width, preset.height);
-    const fps = camera ? 30 : Math.max(1, Math.min(preset.fps, Math.round(s.frameRate || preset.fps)));
-    const maxBitrate = camera ? CAMERA.bps : shareBitrate(preset, choice.bitrate, width, height);
+    const [width, height] = fit(s.width || preset.width, s.height || preset.height, preset.width, preset.height);
+    const fps = Math.max(1, Math.min(preset.fps, Math.round(s.frameRate || preset.fps)));
+    const maxBitrate = autoBitrate(preset, choice.bitrate, width, height);
     let config;
     try {
       // Temporal layers let a weak link get half the frames instead of a
       // stalled stream, at no cost to the others.
-      config = await pickEncoderConfig(width, height, fps, maxBitrate, !camera && fps > 30, camera ? undefined : preset.hint);
+      config = await pickEncoderConfig(width, height, fps, maxBitrate, fps > 30, camera ? undefined : preset.hint);
     } catch (e) {
       stream.getTracks().forEach((t) => t.stop());
       throw e;
@@ -1281,18 +1302,58 @@ const CallUI = (() => {
       }),
     );
   }
+  // Reopens a camera that's on, with the settings as they are now. One at a
+  // time, so quick changes can't leave two captures running.
+  let cameraRestart = Promise.resolve();
+  function restartCamera() {
+    cameraRestart = cameraRestart
+      .catch(() => {})
+      .then(async () => {
+        if (!local.camera) return;
+        await stopTrack("camera");
+        await toggleTrack("camera");
+      });
+    return cameraRestart;
+  }
+
   $("camera-select").addEventListener(
     "change",
     safe(async () => {
       const v = $("camera-select").value;
       if (v) localStorage.setItem("beacon.camera", v);
       else localStorage.removeItem("beacon.camera");
-      if (local.camera) {
-        await stopTrack("camera");
-        await toggleTrack("camera");
-      }
+      await restartCamera();
     }),
   );
+
+  function updateCameraNote() {
+    const { quality, bitrate } = cameraChoice();
+    const preset = CAMERA_PRESETS[quality];
+    const bps = bitrate === "auto" ? preset.bps : Number(bitrate);
+    let note = `Up to ${mbps(bps)} of upload per friend watching. Beacon lowers it when a connection can't keep up.`;
+    if (bps < preset.bps * 0.5) note += " That's tight for this quality: expect blur when you move.";
+    note += " If your camera can't do this quality, it uses the closest it can.";
+    $("camera-note").textContent = note;
+  }
+
+  for (const [id, part] of [
+    ["camera-quality", "quality"],
+    ["camera-bitrate", "bitrate"],
+  ]) {
+    const select = $(id);
+    select.value = cameraChoice()[part];
+    if (!select.value) select.value = "auto"; // a saved limit we no longer offer
+    select.addEventListener(
+      "change",
+      safe(async () => {
+        localStorage.setItem(`beacon.camera.${part}`, select.value);
+        updateCameraNote();
+        await restartCamera();
+      }),
+    );
+  }
+  updateCameraNote();
+
   $("me").addEventListener("click", () => loadDeviceSettings());
 
   const nsInput = $("ns-input");

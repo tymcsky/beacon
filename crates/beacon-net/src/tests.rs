@@ -907,6 +907,47 @@ async fn call_audio_video_and_presence() {
     b.shutdown().await.unwrap();
 }
 
+/// A friend whose app crashed and restarted gets back into the call, though
+/// our connection to the crashed app still looks alive.
+#[tokio::test(flavor = "multi_thread")]
+async fn restarted_caller_gets_back_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let (x, y) = (node(&dir, "x").await, node(&dir, "y").await);
+    // The one with the higher id isn't the one that normally dials.
+    let (stays, crashes) = if x.id() < y.id() { (x, y) } else { (y, x) };
+    let server = stays.create_server("squad").await.unwrap();
+    let mut rx = stays.subscribe();
+    crashes
+        .join(&stays.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut rx, server.id).await;
+    let sink = Arc::new(Collect::default());
+    let call = stays.join_call(server.id, sink.clone()).await.unwrap();
+    let crashed = crashes
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    wait_until("the link", || {
+        call.peers().len() == 1 && crashed.peers().len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+
+    // Forgets its link without closing it, like a crash.
+    crashed.forget_links();
+    assert_eq!(call.peers().len(), 1, "nobody told the other side");
+    wait_until("the new link", || crashed.peers().len() == 1).await;
+    wait_until("voice over the new link", || {
+        crashed.send_audio(7, b"back!");
+        !sink.audio.lock().unwrap().is_empty()
+    })
+    .await;
+
+    stays.shutdown().await.unwrap();
+    crashes.shutdown().await.unwrap();
+}
+
 /// Waits for the next message in `server` from `author`.
 async fn recv_from(
     rx: &mut broadcast::Receiver<Event>,
