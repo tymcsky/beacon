@@ -358,6 +358,51 @@ async fn live_messages_and_catch_up() {
     b.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn identity_backup_restores_on_a_new_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mut a_rx = a.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut a_rx, server.id).await;
+    a.send(server.id, "before the reinstall").await.unwrap();
+    let backup = a.backup_identity("correct horse").unwrap();
+    let alice = a.id();
+    a.shutdown().await.unwrap();
+    drop(a);
+
+    // A fresh install: a new identity until the backup is restored.
+    let fresh = node(&dir, "alice-new-pc").await;
+    assert_ne!(fresh.id(), alice);
+    assert!(fresh.restore_identity(&backup, "wrong").is_err());
+    let restored = fresh.restore_identity(&backup, "correct horse").unwrap();
+    assert_eq!(restored.id(), alice);
+    fresh.shutdown().await.unwrap();
+    drop(fresh);
+
+    // After a restart it is Alice again, in her server, and her history
+    // comes back from Bob.
+    let a = Node::spawn(dir.path().join("alice-new-pc.db"), NetMode::LocalOnly)
+        .await
+        .unwrap();
+    assert_eq!(a.id(), alice);
+    assert_eq!(a.display_name().unwrap(), "alice");
+    assert_eq!(a.servers().unwrap(), vec![server.clone()]);
+    let mut a_rx = a.subscribe();
+    // Local-only mode has no address lookup: point Alice at Bob.
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    recv_body(&mut a_rx, server.id, "before the reinstall").await;
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
 /// Collects received media for call tests.
 #[derive(Default)]
 struct Collect {
@@ -498,6 +543,18 @@ async fn call_audio_video_and_presence() {
     let stamps: Vec<_> = frames.iter().map(|(_, f)| f.timestamp_us).collect();
     assert_eq!(stamps, (2..10).collect::<Vec<_>>());
     assert_eq!(frames[0].1.data.len(), 30_000);
+
+    // Bob's link to Alice is measured: direct on localhost, with the video
+    // he just got counted.
+    let alice = a.id();
+    wait_call_event(&mut b_rx, "link quality", |e| {
+        matches!(e, CallEvent::PeerQuality { peer, quality }
+            if *peer == alice && !quality.relayed && quality.recv_kbps > 0 && quality.camera_fps > 0.0)
+    })
+    .await;
+    let (peer, quality) = b_call.quality().remove(0);
+    assert_eq!(peer, alice);
+    assert_eq!(quality.grade, Grade::Good);
 
     // Bob stops watching: Alice's encoder is told to pause.
     b_call.set_watch(a.id(), Track::Camera, false);
