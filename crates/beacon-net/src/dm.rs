@@ -64,6 +64,9 @@ struct Hello {
     /// The caller's [`beacon_core::DeviceCert`], when it calls from a PC
     /// whose endpoint isn't its account. Older versions don't send it.
     cert: Option<Vec<u8>>,
+    /// Set when the caller is another PC of the same account: the other
+    /// person in the conversation being synced.
+    with: Option<PublicKey>,
 }
 
 /// A hello from a version from before multi-device.
@@ -80,6 +83,7 @@ fn decode_hello(bytes: &[u8]) -> Result<Hello> {
             Hello {
                 version: old.version,
                 cert: None,
+                with: None,
             }
         }
     })
@@ -197,6 +201,14 @@ impl Node {
     /// Called when `peer` shows up online, or was just added as a friend, e.g. as a gossip neighbor: if we
     /// have a conversation with them, catch up both ways.
     pub(crate) fn on_peer_online(&self, peer: PublicKey) {
+        if peer == self.id() {
+            // Another PC of ours: bring each other up to date on every
+            // conversation.
+            for dm in self.dms().unwrap_or_default() {
+                self.spawn_dm_sync(dm.id);
+            }
+            return;
+        }
         let id = beacon_core::dm_id(&self.id(), &peer);
         if self.is_dm(id) {
             self.spawn_dm_sync(id);
@@ -210,9 +222,21 @@ impl Node {
         let Some(dm) = self.dm(id)? else {
             return Ok(());
         };
+        // Our own other PCs get a copy too, so a conversation shows up on
+        // every PC we use. They don't count towards "delivered".
+        let mine = self.endpoints_of(&self.id());
+        let own = n0_future::join_all(
+            mine.iter()
+                .map(|e| self.dm_sync_with(id, *e, Some(dm.peer))),
+        );
         let endpoints = self.endpoints_of(&dm.peer);
-        let results =
-            n0_future::join_all(endpoints.iter().map(|e| self.dm_sync_with(id, *e))).await;
+        let theirs = n0_future::join_all(endpoints.iter().map(|e| self.dm_sync_with(id, *e, None)));
+        let (results, own) = tokio::join!(theirs, own);
+        for r in own {
+            if let Err(err) = r {
+                debug!(dm = %id, "sync with our other PC failed: {err:#}");
+            }
+        }
         let mut sent_upto = None;
         let mut last_err = None;
         for r in results {
@@ -233,7 +257,13 @@ impl Node {
 
     /// One sync with one of the other person's PCs. Returns the time of our
     /// newest message it now has.
-    async fn dm_sync_with(&self, id: ServerId, endpoint: iroh::EndpointId) -> Result<u64> {
+    /// `with` is set when `endpoint` is another PC of ours.
+    async fn dm_sync_with(
+        &self,
+        id: ServerId,
+        endpoint: iroh::EndpointId,
+        with: Option<PublicKey>,
+    ) -> Result<u64> {
         let me = self.id();
         let conn = tokio::time::timeout(
             CONNECT_TIMEOUT,
@@ -246,6 +276,7 @@ impl Node {
             let hello = Hello {
                 version: self.store(|s| s.version(id))?,
                 cert: self.my_cert(),
+                with,
             };
             write_frame(&mut send, &postcard::to_stdvec(&hello)?).await?;
             let reply: Reply = postcard::from_bytes(&read_frame(&mut recv, MAX_HISTORY).await?)?;
@@ -286,11 +317,19 @@ impl Node {
         let (mut send, mut recv) = conn.accept_bi().await?;
         let hello = decode_hello(&read_frame(&mut recv, MAX_HELLO).await?)?;
         // Who it is: their endpoint, or the account its certificate names.
-        let peer = self.account_of_conn(conn, hello.cert.as_deref());
+        let caller = self.account_of_conn(conn, hello.cert.as_deref());
         let me = self.id();
+        // Another PC of ours syncs our conversation with `with`; anyone else
+        // syncs their conversation with us.
+        let peer = match hello.with {
+            Some(with) if caller == me && with != me => with,
+            Some(_) if caller == me => bail!("not a conversation"),
+            _ => caller,
+        };
+        let own_pc = caller == me;
         let id = beacon_core::dm_id(&me, &peer);
         let existed = self.is_dm(id);
-        if !existed && !self.may_message_us(&peer)? {
+        if !existed && !own_pc && !self.may_message_us(&peer)? {
             bail!("not a friend or in a server with us");
         }
         let reply = if existed {
