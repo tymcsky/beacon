@@ -258,14 +258,28 @@ Built for low latency and low bandwidth:
   long frames take to be acknowledged; a rise over the fastest time seen
   means a queue is building, and it backs off before packets are lost. Only
   a delay that every frame in a 300 ms window shares counts, so Wi-Fi jitter
-  doesn't starve the picture, and the estimate recovers within seconds. The
-  encoder's bitrate follows the slowest watcher. Peers whose link is backed
-  up skip enhancement-layer frames (half frame rate, no keyframe needed).
+  doesn't starve the picture, and the estimate recovers within seconds. Peers
+  whose link is backed up skip enhancement-layer frames (half frame rate, no
+  keyframe needed).
+- **Two sizes of each video.** Beside the full picture the sender encodes a
+  small one (camera 360p at up to 400 kbps, screen 540p at up to 900 kbps;
+  not for "sharp text"), only while someone needs it. Each watcher's app
+  says how large it shows the video: a small tile gets the small picture,
+  and so does a weak link, so one slow friend no longer lowers the quality
+  for everyone. A video that isn't on screen (Beacon minimized, or showing
+  text chat) isn't sent at all; screenshare sound goes on. Older versions
+  can watch either size, and keep getting the full one unless their link is
+  weak.
+- **An upload limit** for all video together can be set in Settings, under
+  Video, to leave room for the game.
 - **Nothing is sent that nobody watches.** Receivers subscribe per track;
   when nobody watches a camera or screen, its encoder pauses. You can stop
   watching a screenshare from its tile.
 - **BBR** congestion control on all iroh connections keeps network queues
-  short (Cubic would fill buffers until packets drop).
+  short (Cubic would fill buffers until packets drop). It runs with a floor
+  under its sending rate (`beacon-net/src/congestion.rs`), because BBR can
+  take a link that carried only voice for a very slow one, and then hold
+  back a camera that is turned on. The floor gives way on loss or delay.
 
 ### Devices and per-person volume
 
