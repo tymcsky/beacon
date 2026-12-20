@@ -137,6 +137,47 @@ pub struct Dm {
     pub last_ms: u64,
 }
 
+/// Where a friend request between us and someone stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestState {
+    /// We asked them, and haven't heard back.
+    Outgoing,
+    /// They asked us, and we haven't answered.
+    Incoming,
+    /// They asked us and we said no. Kept so asking again stays quiet.
+    Declined,
+}
+
+impl RequestState {
+    fn to_i64(self) -> i64 {
+        match self {
+            Self::Outgoing => 0,
+            Self::Incoming => 1,
+            Self::Declined => 2,
+        }
+    }
+    fn from_i64(v: i64) -> Option<Self> {
+        Some(match v {
+            0 => Self::Outgoing,
+            1 => Self::Incoming,
+            2 => Self::Declined,
+            _ => return None,
+        })
+    }
+}
+
+/// A friend request we sent or got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FriendRequest {
+    pub peer: PublicKey,
+    /// The name they asked with (or we know them by).
+    pub name: String,
+    /// Where to reach them, as they said (encoded by the caller).
+    pub addr: Option<Vec<u8>>,
+    pub state: RequestState,
+    pub at_ms: u64,
+}
+
 /// Someone this device added as a friend. Friends can message us whether
 /// or not we share a server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -716,6 +757,13 @@ impl Store {
                  addr      BLOB,
                  added_at  INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS friend_requests (
+                 peer_id   BLOB PRIMARY KEY,
+                 name      TEXT NOT NULL,
+                 addr      BLOB,
+                 state     INTEGER NOT NULL,
+                 at        INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS mod_actions (
                  server_id  BLOB NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
                  key        TEXT NOT NULL,
@@ -1294,6 +1342,82 @@ impl Store {
                     name,
                     addr,
                     added_at_ms: at.max(0) as u64,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Records where a friend request with `peer` stands, replacing any
+    /// earlier one. Returns true if it wasn't already in that state.
+    pub fn set_friend_request(
+        &self,
+        peer: PublicKey,
+        name: &str,
+        addr: Option<&[u8]>,
+        state: RequestState,
+    ) -> Result<bool> {
+        let name: String = name.chars().take(beacon_core::MAX_NAME_CHARS).collect();
+        let before = self.friend_request(&peer)?.map(|r| r.state);
+        self.conn.execute(
+            "INSERT INTO friend_requests (peer_id, name, addr, state, at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(peer_id) DO UPDATE SET name = ?2, addr = COALESCE(?3, addr), state = ?4,
+               at = CASE WHEN state = ?4 THEN at ELSE ?5 END",
+            params![
+                &peer.as_bytes()[..],
+                name,
+                addr,
+                state.to_i64(),
+                beacon_core::now_ms() as i64
+            ],
+        )?;
+        Ok(before != Some(state))
+    }
+
+    /// Forgets any friend request with `peer`.
+    pub fn clear_friend_request(&self, peer: &PublicKey) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM friend_requests WHERE peer_id = ?1",
+            [&peer.as_bytes()[..]],
+        )?;
+        Ok(())
+    }
+
+    /// The friend request with `peer`, if there is one.
+    pub fn friend_request(&self, peer: &PublicKey) -> Result<Option<FriendRequest>> {
+        Ok(self
+            .friend_requests()?
+            .into_iter()
+            .find(|r| r.peer == *peer))
+    }
+
+    /// Every friend request, oldest first, declined ones included.
+    pub fn friend_requests(&self) -> Result<Vec<FriendRequest>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT peer_id, name, addr, state, at FROM friend_requests ORDER BY at, rowid",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (peer, name, addr, state, at) = row?;
+            if let Ok(arr) = <[u8; 32]>::try_from(peer.as_slice())
+                && let Ok(peer) = PublicKey::from_bytes(&arr)
+                && let Some(state) = RequestState::from_i64(state)
+            {
+                out.push(FriendRequest {
+                    peer,
+                    name,
+                    addr,
+                    state,
+                    at_ms: at.max(0) as u64,
                 });
             }
         }

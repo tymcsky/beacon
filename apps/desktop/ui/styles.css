@@ -120,10 +120,10 @@ button:disabled { cursor: default; }
 .app.view-call { grid-template-areas: "side top top" "side stage stage"; }
 .app.view-call .feed, .app.view-call .members, .app.view-call #toggle-members { display: none; }
 
+/* Narrower windows (two side by side, say) keep the members list, just slimmer.
+   The toggle in the top bar still hides it. */
 @media (max-width: 1080px) {
-  .app, .app.no-members { grid-template-columns: var(--sidebar-w) minmax(0, 1fr) 0; }
-  .app .members { display: none; }
-  #toggle-members { display: none; }
+  :root { --members-w: 200px; }
 }
 @media (max-width: 900px) {
   :root { --sidebar-w: 200px; }
@@ -1045,3 +1045,44 @@ input[type="range"]#ptt-delay { width: 100%; accent-color: var(--accent); paddin
 .warn { color: var(--amber); margin: 4px 0 0; }
 #link-copy { flex-shrink: 0; white-space: nowrap; }
 .link-note { align-self: center; min-width: 0; }
+
+/* Clicking a member opens what you can do with them. */
+.member-list .member:not(.me) { cursor: pointer; }
+.member.menu-open { background: var(--bg-2); }
+.member-menu { position: fixed; top: 0; left: 0; z-index: 20; min-width: 200px; }
+.member-menu-head {
+  padding: 6px 10px 8px; font-weight: 600; font-size: 13px; color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.member-menu button.on { color: var(--accent); }
+
+/* A neutral note, e.g. "Friend request sent". */
+.toast.info {
+  background: var(--bg-2); border-color: var(--bg-3); color: var(--text);
+}
+
+/* ---- friend requests ---- */
+.friend-request {
+  display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 10px; border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+.friend-request .server-name { font-size: 14px; color: var(--text); }
+.friend-request small { display: block; font-size: 11.5px; color: var(--text-3); font-weight: 400; }
+.friend-request .icon-btn.accept { color: var(--green); }
+.friend-request .icon-btn.decline { color: var(--text-3); }
+.request-count {
+  margin-left: 6px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 11px; font-weight: 700; letter-spacing: 0; background: var(--accent); color: var(--bg-0);
+}
+.server.dm.pending .server-name small { color: var(--text-3); font-size: 11.5px; margin-left: 6px; }
+.friend-toast {
+  position: fixed; right: 20px; bottom: 20px; z-index: 30; display: flex; align-items: center; gap: 10px;
+  max-width: min(460px, 92vw); padding: 12px 14px; border-radius: var(--r-lg);
+  background: var(--bg-2); border: 1px solid var(--bg-3); box-shadow: var(--shadow);
+}
+.friend-toast[hidden] { display: none; }
+.friend-toast-text { flex: 1; min-width: 0; font-size: 13.5px; }
+.friend-toast-text strong { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.friend-toast-text span { color: var(--text-2); font-size: 12.5px; }
+.member-menu button.accept { color: var(--green); }
