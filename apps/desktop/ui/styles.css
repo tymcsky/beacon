@@ -1043,3 +1043,5 @@ input[type="range"]#ptt-delay { width: 100%; accent-color: var(--accent); paddin
 .backup-done b { font-weight: 600; word-break: break-all; }
 .restore-file { align-self: center; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .warn { color: var(--amber); margin: 4px 0 0; }
+#link-copy { flex-shrink: 0; white-space: nowrap; }
+.link-note { align-self: center; min-width: 0; }

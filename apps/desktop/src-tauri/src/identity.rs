@@ -3,6 +3,10 @@
 //! A backup is a small text file with your key, name and servers, written
 //! to the Downloads folder. Restoring one replaces this device's identity
 //! and restarts the app, since networking runs under the key.
+//!
+//! Linking does the same over the network: one PC makes a one-time code,
+//! the other enters it and becomes the same account (see
+//! [`beacon_net::devices`]).
 
 use std::path::PathBuf;
 
@@ -89,6 +93,27 @@ pub async fn restore_identity(
         id = %identity.id().fmt_short(),
         servers = identity.servers.len(),
         "identity restored, restarting"
+    );
+    app.state::<call::CallApp>().inner().leave();
+    let _ = node.shutdown().await;
+    app.restart();
+}
+
+/// A one-time code that lets another PC join this account.
+#[tauri::command]
+pub async fn link_code(node: State<'_, Node>) -> CmdResult<String> {
+    Ok(node.link_code().await.map_err(err)?.to_string())
+}
+
+/// Joins the account of the PC that made `code`, then restarts.
+#[tauri::command]
+pub async fn link_device(app: AppHandle, node: State<'_, Node>, code: String) -> CmdResult<()> {
+    let node = node.inner().clone();
+    let identity = node.link_with(&code).await.map_err(err)?;
+    tracing::info!(
+        id = %identity.id().fmt_short(),
+        servers = identity.servers.len(),
+        "linked to an account, restarting"
     );
     app.state::<call::CallApp>().inner().leave();
     let _ = node.shutdown().await;

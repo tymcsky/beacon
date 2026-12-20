@@ -30,8 +30,8 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use beacon_core::{
-    Attachment, ChatMessage, InviteExpiry, LegacyServerDeletion, Membership, ModAction, ModKind,
-    PublicKey, Server, ServerDeletion, ServerId, ServerOwner,
+    Attachment, ChatMessage, DeviceCert, InviteExpiry, LegacyServerDeletion, Membership, ModAction,
+    ModKind, PublicKey, SecretKey, Server, ServerDeletion, ServerId, ServerOwner,
 };
 use beacon_store::Store;
 use bytes::Bytes;
@@ -50,6 +50,7 @@ use tracing::{debug, warn};
 pub mod avatar;
 pub mod call;
 pub mod chat;
+pub mod devices;
 pub mod dm;
 pub mod friends;
 pub mod media;
@@ -179,6 +180,10 @@ enum Wire {
     /// Someone's online status (an encoded [`beacon_core::Status`]).
     /// Versions from before statuses ignore it.
     Status(Vec<u8>),
+    /// A PC that speaks for an account (an encoded
+    /// [`beacon_core::DeviceCert`]). Versions from before multi-device
+    /// ignore it.
+    Device(Vec<u8>),
 }
 
 /// A sync request. Older peers send only the server and version and ignore
@@ -333,6 +338,15 @@ pub struct Node {
 
 struct Inner {
     endpoint: Endpoint,
+    /// The account key: signs everything we write. The endpoint's key is
+    /// this PC's own, and the same unless this PC was linked to an account
+    /// made elsewhere.
+    account: SecretKey,
+    /// Proof that this PC's endpoint speaks for the account, when the two
+    /// keys differ.
+    cert: Option<DeviceCert>,
+    /// Pending "link a PC" codes: secret, and when each expires.
+    links: Mutex<Vec<([u8; 16], std::time::Instant)>>,
     gossip: Gossip,
     router: Mutex<Option<Router>>,
     lookup: MemoryLookup,
@@ -396,7 +410,10 @@ impl Node {
         mode: NetMode,
         media_dir: Option<PathBuf>,
     ) -> Result<Self> {
-        let secret_key = store.secret_key()?;
+        let secret_key = store.device_key()?;
+        let account = store.secret_key()?;
+        let cert = (account.public() != secret_key.public())
+            .then(|| DeviceCert::new(&account, &secret_key, beacon_core::now_ms()));
         let lookup = MemoryLookup::new();
         let builder = match &mode {
             NetMode::Internet => Endpoint::builder(presets::N0),
@@ -428,6 +445,9 @@ impl Node {
         let node = Node {
             inner: Arc::new(Inner {
                 endpoint: endpoint.clone(),
+                account,
+                cert,
+                links: Mutex::new(Vec::new()),
                 gossip: gossip.clone(),
                 router: Mutex::new(None),
                 lookup,
@@ -452,8 +472,16 @@ impl Node {
             .accept(iroh_gossip::ALPN, gossip)
             .accept(SYNC_ALPN, SyncHandler(Arc::downgrade(&node.inner)))
             .accept(CALL_ALPN, call::CallHandler(Arc::downgrade(&node.inner)))
+            .accept(
+                call::CALL_ALPN_V1,
+                call::CallHandler(Arc::downgrade(&node.inner)),
+            )
             .accept(MEDIA_ALPN, node.inner.media.protocol())
             .accept(DM_ALPN, dm::DmHandler(Arc::downgrade(&node.inner)))
+            .accept(
+                devices::LINK_ALPN,
+                devices::LinkHandler(Arc::downgrade(&node.inner)),
+            )
             .spawn();
         *node.inner.router.lock().unwrap() = Some(router);
         let presence = tokio::spawn(call::presence_loop(Arc::downgrade(&node.inner)));
@@ -484,8 +512,16 @@ impl Node {
         Ok(node)
     }
 
-    /// This peer's endpoint id.
-    pub fn id(&self) -> EndpointId {
+    /// Who we are: the account id, the same on each of our PCs. It signs
+    /// what we write and is how friends know us.
+    pub fn id(&self) -> PublicKey {
+        self.inner.account.public()
+    }
+
+    /// This PC's endpoint id: where iroh connects to reach this PC. The
+    /// same as [`Node::id`] unless this PC was linked to an account made
+    /// elsewhere.
+    pub fn endpoint_id(&self) -> EndpointId {
         self.inner.endpoint.id()
     }
 
@@ -635,7 +671,7 @@ impl Node {
         let mut ticket = self.ticket(server)?;
         ticket.expiry = valid_for.map(|d| {
             InviteExpiry::new(
-                self.inner.endpoint.secret_key(),
+                &self.inner.account,
                 server,
                 beacon_core::now_ms().saturating_add(d.as_millis() as u64),
             )
@@ -675,7 +711,7 @@ impl Node {
         // Newer than our last record even if the clock went backwards.
         let at = beacon_core::now_ms().max(mine.map_or(0, |m| m.at_ms + 1));
         let name = beacon_core::display_safe(&self.display_name()?, beacon_core::MAX_NAME_CHARS);
-        let record = Membership::new(self.inner.endpoint.secret_key(), server, &name, joined, at)?;
+        let record = Membership::new(&self.inner.account, server, &name, joined, at)?;
         let update = self.store(|s| s.record_membership(&record))?;
         let _ = self.inner.events.send(Event::Members { server });
         let sender = self
@@ -713,7 +749,7 @@ impl Node {
         if !self.can_delete(&info) {
             bail!("only the person who made {} can delete it", info.name);
         }
-        let key = self.inner.endpoint.secret_key();
+        let key = &self.inner.account;
         let now = beacon_core::now_ms();
         let (wire, deletion) = match info.owner {
             Some(owner) => {
@@ -855,9 +891,12 @@ impl Node {
         self.store(|s| s.roster(server))
     }
 
-    /// True when `peer` is banned from `server`.
+    /// True when `peer` (an account, or an endpoint of one) is banned from
+    /// `server`.
     pub fn is_banned(&self, server: ServerId, peer: &PublicKey) -> bool {
-        self.store(|s| s.is_banned(server, peer)).unwrap_or(false)
+        let account = self.account_of(peer);
+        self.store(|s| s.is_banned(server, &account))
+            .unwrap_or(false)
     }
 
     /// Kicks, bans or unbans someone. Only the server's creator can.
@@ -889,14 +928,7 @@ impl Node {
             .max()
             .unwrap_or(0);
         let at = beacon_core::now_ms().max(last);
-        let action = ModAction::new(
-            self.inner.endpoint.secret_key(),
-            server,
-            target,
-            &name,
-            kind,
-            at,
-        )?;
+        let action = ModAction::new(&self.inner.account, server, target, &name, kind, at)?;
         let update = self.store(|s| s.record_mod_action(&action))?;
         let _ = self.inner.events.send(Event::Members { server });
         self.broadcast_update(server, update).await;
@@ -998,7 +1030,7 @@ impl Node {
             bail!("unknown server {server}");
         }
         let name = self.display_name()?;
-        let key = self.inner.endpoint.secret_key().clone();
+        let key = self.inner.account.clone();
         self.keep_attachments(server, &attachments).await?;
         let mut previews = Vec::new();
         for url in preview_urls.iter().take(beacon_core::MAX_PREVIEWS) {
@@ -1088,6 +1120,7 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
                     spawn_sync(node.clone(), server, peer);
                 }
                 node.announce_profile(server).await;
+                node.announce_device(server).await;
                 continue;
             }
         };
@@ -1117,8 +1150,10 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
                     spawn_sync(node.clone(), server, peer);
                 }
                 node.on_neighbor_up(server);
-                node.on_peer_online(peer);
+                node.on_peer_online(node.account_of(&peer));
                 node.on_status_neighbor_up(server);
+                let n = node.clone();
+                tokio::spawn(async move { n.announce_device(server).await });
             }
             GossipEvent::NeighborDown(peer) => {
                 debug!(%server, peer = %peer.fmt_short(), "neighbor down");
@@ -1135,6 +1170,9 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
                 Ok(Wire::DeleteLegacy(bytes)) => node.on_legacy_deletion(server, &bytes),
                 Ok(Wire::Profile(bytes)) => node.on_profile(server, &bytes),
                 Ok(Wire::Status(bytes)) => node.on_status(server, &bytes),
+                Ok(Wire::Device(bytes)) => {
+                    node.on_device(&bytes);
+                }
                 Err(_) => debug!(%server, "ignoring undecodable gossip message"),
             },
             GossipEvent::Lagged => {
@@ -1270,7 +1308,10 @@ impl Node {
             SyncResponse::Deleted(deletion.to_bytes())
         } else if v2 && let Some(deletion) = self.store(|s| s.legacy_deletion(server))? {
             SyncResponse::DeletedLegacy(deletion.to_bytes())
-        } else if let Some(ban) = self.store(|s| s.ban_of(server, requester))? {
+        } else if let Some(ban) = {
+            let requester = self.account_of(requester);
+            self.store(|s| s.ban_of(server, &requester))?
+        } {
             // Banned people get no history, whatever invite they used. Newer
             // versions are told why.
             if !v2 {

@@ -22,8 +22,8 @@ use std::{
 };
 
 use beacon_core::{
-    ActionKind, BlobHash, ChatMessage, LegacyServerDeletion, Membership, MessageAction, MessageId,
-    ModAction, ModKind, Profile, PublicKey, SecretKey, Server, ServerDeletion, ServerId,
+    ActionKind, BlobHash, ChatMessage, DeviceCert, LegacyServerDeletion, Membership, MessageAction,
+    MessageId, ModAction, ModKind, Profile, PublicKey, SecretKey, Server, ServerDeletion, ServerId,
     ServerOwner,
 };
 pub mod backup;
@@ -727,7 +727,14 @@ impl Store {
                  profile    BLOB NOT NULL,
                  photo      BLOB,
                  bad        INTEGER NOT NULL DEFAULT 0
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS devices (
+                 device     BLOB PRIMARY KEY,
+                 account    BLOB NOT NULL,
+                 cert       BLOB NOT NULL,
+                 seen_at    INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS devices_account ON devices(account);",
         )?;
         // Added after the first release: who created each server.
         let has_owner: bool = conn
@@ -752,7 +759,21 @@ impl Store {
 
     // ---- identity ----
 
-    /// This device's endpoint key, created on first use.
+    /// This PC's endpoint key: what iroh connects to. The same as the
+    /// account key unless this PC was linked to, or restored, an account
+    /// made elsewhere.
+    pub fn device_key(&self) -> Result<SecretKey> {
+        if let Some(bytes) = self.kv_get("device_key")?
+            && let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice())
+        {
+            return Ok(SecretKey::from_bytes(&arr));
+        }
+        self.secret_key()
+    }
+
+    /// The account key: who you are to everyone, and what signs everything
+    /// you write. Created on first use, and then also this PC's endpoint
+    /// key (see [`Store::device_key`]).
     pub fn secret_key(&self) -> Result<SecretKey> {
         if let Some(bytes) = self.kv_get("secret_key")?
             && let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice())
@@ -802,6 +823,65 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    // ---- other people's devices ----
+
+    /// Keeps a checked device certificate. A device belongs to one account:
+    /// the newest certificate for it wins.
+    pub fn save_device(&self, cert: &DeviceCert) -> Result<bool> {
+        cert.verify()?;
+        if cert.device == cert.account {
+            return Ok(false);
+        }
+        let changed = self.conn.execute(
+            "INSERT INTO devices (device, account, cert, seen_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(device) DO UPDATE SET account = excluded.account,
+                 cert = excluded.cert, seen_at = excluded.seen_at
+             WHERE excluded.account != devices.account OR excluded.seen_at > devices.seen_at + 3600000",
+            params![
+                &cert.device.as_bytes()[..],
+                &cert.account.as_bytes()[..],
+                cert.to_bytes(),
+                beacon_core::now_ms() as i64
+            ],
+        )? > 0;
+        Ok(changed)
+    }
+
+    /// The account an endpoint speaks for: from its certificate, or the
+    /// endpoint itself when it has none.
+    pub fn account_of(&self, device: &PublicKey) -> Result<PublicKey> {
+        let cert: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT cert FROM devices WHERE device = ?1",
+                [&device.as_bytes()[..]],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(cert
+            .and_then(|c| DeviceCert::from_bytes(&c).ok())
+            .filter(|c| c.device == *device)
+            .map_or(*device, |c| c.account))
+    }
+
+    /// Every endpoint known to speak for `account`, the account's own key
+    /// first, then its other PCs, most recently seen first.
+    pub fn devices_of(&self, account: &PublicKey) -> Result<Vec<PublicKey>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT cert FROM devices WHERE account = ?1 ORDER BY seen_at DESC LIMIT 16",
+        )?;
+        let rows = stmt.query_map([&account.as_bytes()[..]], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = vec![*account];
+        for row in rows {
+            if let Ok(c) = DeviceCert::from_bytes(&row?)
+                && c.account == *account
+            {
+                out.push(c.device);
+            }
+        }
+        Ok(out)
     }
 
     // ---- profiles ----

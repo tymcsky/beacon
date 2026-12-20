@@ -136,7 +136,7 @@ impl Node {
             .get(&server)
             .map(|t| t.sender.clone());
         let Some(sender) = sender else { return };
-        let key = self.inner.endpoint.secret_key();
+        let key = &self.inner.account;
         let Ok(status) = Status::new(key, server, availability, game, beacon_core::now_ms()) else {
             return;
         };
