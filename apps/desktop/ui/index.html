@@ -389,6 +389,29 @@
       <label class="field">Camera
         <select id="camera-select"></select>
       </label>
+      <label class="field">Camera quality
+        <select id="camera-quality">
+          <option value="360p30">360p, 30 fps · lightest</option>
+          <option value="480p30">480p, 30 fps · light</option>
+          <option value="720p30">720p, 30 fps · recommended</option>
+          <option value="720p60">720p, 60 fps · smooth</option>
+          <option value="1080p30">1080p, 30 fps · sharpest</option>
+          <option value="1080p60">1080p, 60 fps · needs fast upload</option>
+        </select>
+      </label>
+      <label class="field">Camera bitrate limit
+        <select id="camera-bitrate">
+          <option value="auto">Auto (recommended for this quality)</option>
+          <option value="300000">0.3 Mbps</option>
+          <option value="500000">0.5 Mbps</option>
+          <option value="1000000">1 Mbps</option>
+          <option value="1500000">1.5 Mbps</option>
+          <option value="2500000">2.5 Mbps</option>
+          <option value="4000000">4 Mbps</option>
+          <option value="6000000">6 Mbps</option>
+        </select>
+      </label>
+      <p class="muted small" id="camera-note"></p>
       <p class="muted small">Theme and device changes apply right away, also during a call.</p>
       <div class="settings-section">Identity</div>
       <p class="muted small id-note">Your account is a key stored on this PC. Back it up so a reinstall can be you again, and link your other PCs so you can use Beacon on all of them, even at the same time.</p>

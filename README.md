@@ -224,10 +224,13 @@ Built for low latency and low bandwidth:
 - **Video and screenshare** are captured and encoded in the webview with
   WebCodecs, preferring the GPU's H.264 encoder (`latencyMode: realtime`),
   so encoding a 1080p screen barely touches the CPU the game is using.
-  Cameras are sent at up to 1280x720 30 fps (1.5 Mbps). When a link can't
-  take the full bitrate, the encoder steps down to 540p and 360p instead of
-  smearing blocks at full size, and back up with some margin; screens do
-  the same except "sharp text", which keeps its size.
+  When a link can't take the full bitrate, the encoder steps down to 75% and
+  then 50% of the size instead of smearing blocks at full size, and back up
+  with some margin; only "sharp text" screenshares keep their size.
+- **You pick the webcam quality** in Settings, under Video: 360p30 (0.5 Mbps
+  ceiling), 480p30 (0.8), 720p30 (1.5, the default), 720p60 (2.5), 1080p30
+  (3) or 1080p60 (4.5), and a bitrate limit. It applies right away, also
+  during a call.
 - **You pick the screenshare quality.** The share button asks for a preset
   and a bitrate limit (remembered for next time). Auto ceilings are tuned
   for realtime H.264: 720p30 1.5 Mbps, 720p60 2.5, 1080p30 3, 1080p60 4.5
@@ -253,7 +256,9 @@ Built for low latency and low bandwidth:
   when they can't go on.
 - **Bitrate follows the link.** Per peer and track, the sender watches how
   long frames take to be acknowledged; a rise over the fastest time seen
-  means a queue is building, and it backs off before packets are lost. The
+  means a queue is building, and it backs off before packets are lost. Only
+  a delay that every frame in a 300 ms window shares counts, so Wi-Fi jitter
+  doesn't starve the picture, and the estimate recovers within seconds. The
   encoder's bitrate follows the slowest watcher. Peers whose link is backed
   up skip enhancement-layer frames (half frame rate, no keyframe needed).
 - **Nothing is sent that nobody watches.** Receivers subscribe per track;
