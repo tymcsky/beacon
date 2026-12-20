@@ -15,11 +15,12 @@
         "height": 780,
         "minWidth": 800,
         "minHeight": 500,
-        "dragDropEnabled": false
+        "dragDropEnabled": false,
+        "create": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' beacon-media: http://beacon-media.localhost blob: data:; media-src 'self' beacon-media: http://beacon-media.localhost blob:"
+      "csp": "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' beacon-media: http://beacon-media.localhost blob: data:; media-src 'self' beacon-media: http://beacon-media.localhost blob:"
     }
   },
   "bundle": {

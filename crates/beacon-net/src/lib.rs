@@ -61,6 +61,8 @@ const MAX_GOSSIP_MESSAGE: usize = 64 * 1024;
 const MAX_SYNC_REQUEST: usize = 64 * 1024;
 /// Largest sync response (history) we accept.
 const MAX_SYNC_RESPONSE: usize = 64 * 1024 * 1024;
+/// How long a sync answer waits for the requester to hang up.
+const SYNC_LINGER: Duration = Duration::from_secs(60);
 /// How often a topic re-syncs with its neighbors, to heal anything gossip
 /// dropped.
 const RESYNC_EVERY: Duration = Duration::from_secs(120);
@@ -72,6 +74,8 @@ const DELETE_LINGER: Duration = Duration::from_secs(5);
 /// Starts a sync response from a peer that knows about deleted servers.
 /// Older peers send bare history, which never starts with these bytes.
 const SYNC_RESPONSE_MAGIC: &[u8] = b"beacon-sync-v2\0";
+/// Longest server name, in characters. Longer names in invites are cut.
+pub const MAX_SERVER_NAME_CHARS: usize = 100;
 /// How many messages [`Node::messages`] returns by default.
 pub const DEFAULT_HISTORY: usize = 500;
 
@@ -219,6 +223,7 @@ impl FromStr for Ticket {
             }
         };
         let (id, name) = wire.server;
+        let name = beacon_core::display_safe(&name, MAX_SERVER_NAME_CHARS);
         Ok(Ticket {
             server: Server {
                 id,
@@ -414,10 +419,11 @@ impl Node {
 
     /// Creates a new server with this peer as its only member.
     pub async fn create_server(&self, name: &str) -> Result<Server> {
-        let name = name.trim();
+        let name = beacon_core::display_safe(name, MAX_SERVER_NAME_CHARS);
         if name.is_empty() {
             bail!("server name can't be empty");
         }
+        let name = name.as_str();
         let server = Server::create(self.id(), name);
         self.store(|s| s.add_server(&server))?;
         self.open_topic(server.id, vec![]).await?;
@@ -776,6 +782,25 @@ impl Node {
         for msg in imported.new_messages {
             let _ = self.inner.events.send(Event::Message(msg));
         }
+        if let Some(repair) = imported.repair {
+            // Someone overwrote or removed messages we have: put them back
+            // for everyone.
+            warn!(%server, "a peer tampered with chat history; repairing it");
+            let sender = self
+                .inner
+                .topics
+                .lock()
+                .unwrap()
+                .get(&server)
+                .map(|t| t.sender.clone());
+            if let Some(sender) = sender
+                && let Ok(wire) = postcard::to_stdvec(&Wire::Update(repair))
+            {
+                self.inner.rt.spawn(async move {
+                    let _ = sender.broadcast(Bytes::from(wire)).await;
+                });
+            }
+        }
         Ok(imported.pending)
     }
 
@@ -870,7 +895,9 @@ impl ProtocolHandler for SyncHandler {
                     .await
                     .map_err(AcceptError::from_err)?;
                 send.finish()?;
-                conn.closed().await;
+                // Give the peer time to read it, but don't wait forever on
+                // one that never hangs up.
+                let _ = tokio::time::timeout(SYNC_LINGER, conn.closed()).await;
             }
             Err(err) => {
                 debug!("refusing sync: {err:#}");
