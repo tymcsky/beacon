@@ -14,6 +14,10 @@
     <symbol id="i-logo" viewBox="0 0 32 32"><g fill="none" stroke="currentColor" stroke-width="2.6"><circle cx="16" cy="16" r="13.2"/><circle cx="16" cy="16" r="8.2"/></g><circle cx="16" cy="16" r="3.8" fill="currentColor"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
     <symbol id="i-gear" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></g></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M5 21a7 7 0 0 1 14 0"/></g></symbol>
+    <symbol id="i-palette" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.8-.8 1.8-1.7 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-1 .8-1.7 1.8-1.7H16a5 5 0 0 0 5-5c0-4-4-7.2-9-7.2Z"/><circle cx="7.5" cy="11.5" r="1" fill="currentColor"/><circle cx="10.5" cy="7.5" r="1" fill="currentColor"/><circle cx="15" cy="7.8" r="1" fill="currentColor"/></g></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/></g></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 8 3 8H3s3-1 3-8"/><path d="M10.3 21a2 2 0 0 0 3.4 0"/></g></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-user-plus" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M19 8v6M16 11h6"/></g></symbol>
     <symbol id="i-users" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M16 4a4 4 0 0 1 0 8M22 21a7 7 0 0 0-4-6.3"/></g></symbol>
@@ -49,15 +53,15 @@
   </svg>
 
   <div class="app" id="app">
-    <aside class="sidebar" aria-label="Servers">
+    <aside class="sidebar" aria-label="Beacons">
       <div class="brand">
         <svg class="brand-mark"><use href="#i-logo"/></svg>
         <span class="brand-name">BEACON</span>
       </div>
       <button id="add-server" class="btn primary wide">
-        <svg class="icon"><use href="#i-plus"/></svg> New server
+        <svg class="icon"><use href="#i-plus"/></svg> New beacon
       </button>
-      <div class="section-label">Servers</div>
+      <div class="section-label">Beacons</div>
       <nav id="server-list" class="server-list"></nav>
       <div class="call-bar" id="call-bar" hidden>
         <button class="call-bar-info" id="call-bar-go" title="Go to the call">
@@ -120,7 +124,7 @@
         <button id="open-pins" class="icon-btn" title="Pinned messages" aria-label="Pinned messages" aria-pressed="false" disabled>
           <svg class="icon"><use href="#i-pin"/></svg>
         </button>
-        <button id="server-options" class="icon-btn" title="Server settings" aria-label="Server settings" aria-haspopup="dialog" disabled>
+        <button id="server-options" class="icon-btn" title="Beacon settings" aria-label="Beacon settings" aria-haspopup="dialog" disabled>
           <svg class="icon"><use href="#i-gear"/></svg>
         </button>
         <button id="invite" class="icon-btn" title="Invite friends" aria-label="Invite friends" disabled>
@@ -165,9 +169,9 @@
     <section class="feed" aria-label="Text feed">
       <div id="empty" class="empty">
         <svg class="empty-mark" aria-hidden="true"><use href="#i-logo"/></svg>
-        <h2>Light up a server</h2>
+        <h2>Light up a beacon</h2>
         <p>Create one for your group, or paste an invite from a friend.</p>
-        <button id="empty-add" class="btn primary">Create or join a server</button>
+        <button id="empty-add" class="btn primary">Create or join a beacon</button>
       </div>
       <ol class="messages" id="messages" aria-live="polite"></ol>
       <div id="dm-note" class="dm-note" role="status" hidden></div>
@@ -203,7 +207,7 @@
     <aside class="members" id="members" aria-label="Members">
       <div class="section-label" id="members-online"></div>
       <ul id="member-list" class="member-list"></ul>
-      <p class="members-note">Everyone in this server, online first.</p>
+      <p class="members-note">Everyone in this beacon, online first.</p>
     </aside>
     <!-- What you can do with a member, opened by clicking them. -->
     <div id="member-menu" class="menu member-menu" role="menu" hidden>
@@ -222,8 +226,8 @@
         <input id="search-input" type="search" placeholder="Search messages" aria-label="Search messages" autocomplete="off" maxlength="200" />
       </form>
       <div id="search-scope" class="search-scope" role="radiogroup" aria-label="Where to search">
-        <button type="button" role="radio" data-scope="server" aria-checked="true">This server</button>
-        <button type="button" role="radio" data-scope="all" aria-checked="false">All servers</button>
+        <button type="button" role="radio" data-scope="server" aria-checked="true">This beacon</button>
+        <button type="button" role="radio" data-scope="all" aria-checked="false">All beacons</button>
       </div>
       <p id="search-help" class="side-help">Try <code>from:name</code>, <code>has:image</code>, <code>has:link</code> or <code>is:pinned</code>.</p>
       <ol id="side-results" class="side-results"></ol>
@@ -244,9 +248,9 @@
 
   <dialog id="add-dialog">
     <form method="dialog" id="create-form">
-      <h2>Create a server</h2>
+      <h2>Create a beacon</h2>
       <p class="muted">One text feed and one call for your group.</p>
-      <input id="create-name" placeholder="Server name" maxlength="64" required />
+      <input id="create-name" placeholder="Beacon name" maxlength="64" required />
       <button type="submit" class="btn primary">Create</button>
     </form>
     <div class="or"><span>or</span></div>
@@ -276,162 +280,211 @@
     </div>
   </dialog>
 
-  <dialog id="name-dialog" class="settings">
-    <form method="dialog" id="name-form">
-      <h2>Settings</h2>
-      <div class="photo-field">
-        <span id="photo-preview" class="avatar xl" aria-hidden="true"></span>
-        <div class="photo-text">
-          <div class="photo-title">Profile photo</div>
-          <p class="muted small">Shows on your call tile when your camera is off, and next to your messages.</p>
+  <dialog id="name-dialog" class="settings prefs" aria-label="Settings">
+    <form method="dialog" id="name-form" class="prefs-form">
+      <nav class="prefs-nav" role="tablist" aria-label="Settings sections" aria-orientation="vertical">
+        <h2>Settings</h2>
+        <button type="button" role="tab" data-pane="profile" aria-selected="true"><svg class="icon"><use href="#i-user"/></svg> Profile</button>
+        <button type="button" role="tab" data-pane="appearance" aria-selected="false"><svg class="icon"><use href="#i-palette"/></svg> Appearance</button>
+        <button type="button" role="tab" data-pane="voice" aria-selected="false"><svg class="icon"><use href="#i-mic"/></svg> Voice</button>
+        <button type="button" role="tab" data-pane="video" aria-selected="false"><svg class="icon"><use href="#i-cam"/></svg> Video</button>
+        <button type="button" role="tab" data-pane="overlay" aria-selected="false"><svg class="icon"><use href="#i-layers"/></svg> Overlay</button>
+        <button type="button" role="tab" data-pane="notifications" aria-selected="false"><svg class="icon"><use href="#i-bell"/></svg> Notifications</button>
+        <button type="button" role="tab" data-pane="app" aria-selected="false"><svg class="icon"><use href="#i-gear"/></svg> App &amp; updates<span class="prefs-dot" id="prefs-update-dot" hidden></span></button>
+      </nav>
+
+      <div class="prefs-body">
+        <section class="prefs-pane" data-pane="profile" role="tabpanel">
+          <h3>Profile</h3>
+          <div class="prefs-card">
+            <div class="photo-field">
+              <span id="photo-preview" class="avatar xl" aria-hidden="true"></span>
+              <div class="photo-text">
+                <div class="photo-title">Profile photo</div>
+                <p class="muted small">Shows on your call tile when your camera is off, and next to your messages.</p>
+                <div class="photo-actions">
+                  <button type="button" id="photo-pick" class="btn sm">Upload photo</button>
+                  <button type="button" id="photo-remove" class="btn ghost sm" hidden>Remove</button>
+                </div>
+              </div>
+              <input type="file" id="photo-input" accept="image/jpeg,image/png,image/webp,image/gif" hidden />
+            </div>
+            <label class="field">Display name
+              <input id="name-input" maxlength="64" autocomplete="off" />
+            </label>
+          </div>
+          <div class="settings-section">Activity</div>
+          <label class="check">
+            <input type="checkbox" id="pref-share-game" />
+            <span>Share the game I'm playing<span class="muted"> · <span id="game-detected"></span></span></span>
+          </label>
+        </section>
+
+        <section class="prefs-pane" data-pane="appearance" role="tabpanel" hidden>
+          <h3>Appearance</h3>
+          <div class="settings-section">Theme</div>
+          <div class="theme-picker" id="theme-picker" role="radiogroup" aria-label="Theme"></div>
+        </section>
+
+        <section class="prefs-pane" data-pane="voice" role="tabpanel" hidden>
+          <h3>Voice</h3>
+          <div class="settings-section">Devices</div>
+          <label class="field">Microphone
+            <select id="mic-select"></select>
+          </label>
+          <label class="field">Speakers or headphones
+            <select id="speaker-select"></select>
+          </label>
+          <div class="settings-section">Input mode</div>
+          <div class="seg" role="radiogroup" aria-label="Input mode">
+            <label><input type="radio" name="input-mode" value="vad" checked /> Voice activity</label>
+            <label><input type="radio" name="input-mode" value="ptt" /> Push to talk</label>
+          </div>
+          <div id="ptt-options" hidden>
+            <div class="field">Push-to-talk key
+              <div class="ptt-key-row">
+                <button type="button" class="btn sm" id="ptt-key">Set key</button>
+                <span class="muted small" id="ptt-key-hint">Works while a game is focused. Mouse side buttons work too.</span>
+              </div>
+            </div>
+            <label class="field"><span>Release delay <span class="muted" id="ptt-delay-value"></span></span>
+              <input type="range" id="ptt-delay" min="0" max="1000" step="20" value="200" />
+            </label>
+          </div>
+          <div class="settings-section">Processing</div>
+          <label class="check">
+            <input type="checkbox" id="ns-input" checked />
+            <span>Noise suppression<span class="muted"> · filters keyboard, fans and background noise from your mic</span></span>
+          </label>
+          <label class="check">
+            <input type="checkbox" id="aec-input" checked />
+            <span>Echo cancellation<span class="muted"> · stops others hearing themselves when you use speakers</span></span>
+          </label>
+          <label class="check">
+            <input type="checkbox" id="typing-input" checked />
+            <span>Suppress keyboard clicks<span class="muted"> · keeps typing and key presses off the call when you're not talking</span></span>
+          </label>
+        </section>
+
+        <section class="prefs-pane" data-pane="video" role="tabpanel" hidden>
+          <h3>Video</h3>
+          <div class="settings-section">Camera</div>
+          <label class="field">Camera
+            <select id="camera-select"></select>
+          </label>
+          <div class="prefs-pair">
+            <label class="field">Quality
+              <select id="camera-quality">
+                <option value="360p30">360p, 30 fps · lightest</option>
+                <option value="480p30">480p, 30 fps · light</option>
+                <option value="720p30">720p, 30 fps · recommended</option>
+                <option value="720p60">720p, 60 fps · smooth</option>
+                <option value="1080p30">1080p, 30 fps · sharpest</option>
+                <option value="1080p60">1080p, 60 fps · needs fast upload</option>
+              </select>
+            </label>
+            <label class="field">Bitrate limit
+              <select id="camera-bitrate">
+                <option value="auto">Auto (recommended)</option>
+                <option value="300000">0.3 Mbps</option>
+                <option value="500000">0.5 Mbps</option>
+                <option value="1000000">1 Mbps</option>
+                <option value="1500000">1.5 Mbps</option>
+                <option value="2500000">2.5 Mbps</option>
+                <option value="4000000">4 Mbps</option>
+                <option value="6000000">6 Mbps</option>
+              </select>
+            </label>
+          </div>
+          <p class="muted small" id="camera-note"></p>
+          <div class="settings-section">Upload</div>
+          <label class="field">Upload limit for all video
+            <select id="upload-limit">
+              <option value="0">No limit (recommended)</option>
+              <option value="3000000">3 Mbps</option>
+              <option value="5000000">5 Mbps</option>
+              <option value="10000000">10 Mbps</option>
+              <option value="20000000">20 Mbps</option>
+              <option value="40000000">40 Mbps</option>
+            </select>
+          </label>
+          <p class="muted small">Covers your camera and screen together, over everyone watching. Set it a bit under your upload speed if games lag while you share.</p>
+        </section>
+
+        <section class="prefs-pane" data-pane="overlay" role="tabpanel" hidden>
+          <h3>In-game overlay</h3>
+          <label class="check">
+            <input type="checkbox" id="overlay-input" />
+            <span>Show overlay<span class="muted"> · who's in the call and who's talking, on top of your game</span></span>
+          </label>
+          <div id="overlay-options" hidden>
+            <label class="field">Position
+              <select id="overlay-corner">
+                <option value="top-left">Top left</option>
+                <option value="top-right">Top right</option>
+                <option value="bottom-left">Bottom left</option>
+                <option value="bottom-right">Bottom right</option>
+              </select>
+            </label>
+            <label class="check">
+              <input type="checkbox" id="overlay-only-speaking" />
+              <span>Only show who's talking</span>
+            </label>
+          </div>
+          <p class="muted small">Works over games in borderless or windowed mode. Exclusive fullscreen draws over it.</p>
+        </section>
+
+        <section class="prefs-pane" data-pane="notifications" role="tabpanel" hidden>
+          <h3>Notifications</h3>
+          <p class="muted small" id="pref-dnd-note" hidden>You're on Do not disturb, so none of these show until you change your status.</p>
+          <label class="check">
+            <input type="checkbox" id="pref-mentions" />
+            <span>Mentions<span class="muted"> · when someone writes @your name, @everyone or @here</span></span>
+          </label>
+          <label class="check">
+            <input type="checkbox" id="pref-messages" />
+            <span>Every message<span class="muted"> · in every beacon</span></span>
+          </label>
+          <label class="check">
+            <input type="checkbox" id="pref-dms" />
+            <span>Direct messages</span>
+          </label>
+          <label class="check">
+            <input type="checkbox" id="pref-calls" />
+            <span>Friends joining a call</span>
+          </label>
+          <p class="muted small">Notifications show only while Beacon is in the background.</p>
+        </section>
+
+        <section class="prefs-pane" data-pane="app" role="tabpanel" hidden>
+          <h3>App &amp; updates</h3>
+          <div class="prefs-card update-box" id="update-box">
+            <svg class="update-mark" aria-hidden="true"><use href="#i-logo"/></svg>
+            <div class="update-box-text">
+              <div class="update-box-title">Beacon <span id="version"></span></div>
+              <div class="muted small" id="update-status">Updates download in the background.</div>
+            </div>
+            <button type="button" id="update-check" class="btn sm">Check for updates</button>
+            <button type="button" id="update-install" class="btn primary sm" hidden>Restart and update</button>
+          </div>
+          <div class="settings-section">Closing Beacon</div>
+          <label class="check">
+            <input type="checkbox" id="pref-close-to-tray" />
+            <span>Keep running in the tray when I close the window<span class="muted"> · your call carries on; quit from the tray icon by the clock</span></span>
+          </label>
+          <div class="settings-section">Identity</div>
+          <p class="muted small id-note">Your account is a key stored on this PC. Back it up so a reinstall can be you again, and link your other PCs so you can use Beacon on all of them, even at the same time.</p>
           <div class="photo-actions">
-            <button type="button" id="photo-pick" class="btn sm">Upload photo</button>
-            <button type="button" id="photo-remove" class="btn ghost sm" hidden>Remove</button>
+            <button type="button" id="backup-open" class="btn sm">Back up identity</button>
+            <button type="button" id="restore-open" class="btn ghost sm">Restore from backup</button>
+            <button type="button" id="link-open" class="btn ghost sm">Link another PC</button>
           </div>
-        </div>
-        <input type="file" id="photo-input" accept="image/jpeg,image/png,image/webp,image/gif" hidden />
+        </section>
       </div>
-      <label class="field">Display name
-        <input id="name-input" maxlength="64" required />
-      </label>
-      <div class="settings-section">Theme</div>
-      <div class="theme-picker" id="theme-picker" role="radiogroup" aria-label="Theme"></div>
-      <div class="settings-section">Voice</div>
-      <label class="field">Microphone
-        <select id="mic-select"></select>
-      </label>
-      <label class="field">Speakers or headphones
-        <select id="speaker-select"></select>
-      </label>
-      <label class="check">
-        <input type="checkbox" id="ns-input" checked />
-        <span>Noise suppression<span class="muted"> · filters keyboard, fans and background noise from your mic</span></span>
-      </label>
-      <label class="check">
-        <input type="checkbox" id="aec-input" checked />
-        <span>Echo cancellation<span class="muted"> · stops others hearing themselves when you use speakers</span></span>
-      </label>
-      <div class="field">Input mode
-        <div class="seg" role="radiogroup" aria-label="Input mode">
-          <label><input type="radio" name="input-mode" value="vad" checked /> Voice activity</label>
-          <label><input type="radio" name="input-mode" value="ptt" /> Push to talk</label>
-        </div>
-      </div>
-      <div id="ptt-options" hidden>
-        <div class="field">Push-to-talk key
-          <div class="ptt-key-row">
-            <button type="button" class="btn sm" id="ptt-key">Set key</button>
-            <span class="muted small" id="ptt-key-hint">Works while a game is focused. Mouse side buttons work too.</span>
-          </div>
-        </div>
-        <label class="field"><span>Release delay <span class="muted" id="ptt-delay-value"></span></span>
-          <input type="range" id="ptt-delay" min="0" max="1000" step="20" value="200" />
-        </label>
-      </div>
-      <label class="check">
-        <input type="checkbox" id="typing-input" checked />
-        <span>Suppress keyboard clicks<span class="muted"> · keeps typing and key presses off the call when you're not talking</span></span>
-      </label>
-      <div class="settings-section">In-game overlay</div>
-      <label class="check">
-        <input type="checkbox" id="overlay-input" />
-        <span>Show overlay<span class="muted"> · who's in the call and who's talking, on top of your game</span></span>
-      </label>
-      <div id="overlay-options" hidden>
-        <label class="field">Position
-          <select id="overlay-corner">
-            <option value="top-left">Top left</option>
-            <option value="top-right">Top right</option>
-            <option value="bottom-left">Bottom left</option>
-            <option value="bottom-right">Bottom right</option>
-          </select>
-        </label>
-        <label class="check">
-          <input type="checkbox" id="overlay-only-speaking" />
-          <span>Only show who's talking</span>
-        </label>
-        <p class="muted small">Works over games in borderless or windowed mode. Exclusive fullscreen draws over it.</p>
-      </div>
-      <div class="settings-section">Activity</div>
-      <label class="check">
-        <input type="checkbox" id="pref-share-game" />
-        <span>Share the game I'm playing<span class="muted"> · <span id="game-detected"></span></span></span>
-      </label>
-      <div class="settings-section">Notifications</div>
-      <p class="muted small" id="pref-dnd-note" hidden>You're on Do not disturb, so none of these show until you change your status.</p>
-      <label class="check">
-        <input type="checkbox" id="pref-mentions" />
-        <span>Mentions<span class="muted"> · when someone writes @your name, @everyone or @here</span></span>
-      </label>
-      <label class="check">
-        <input type="checkbox" id="pref-messages" />
-        <span>Every message<span class="muted"> · in every server</span></span>
-      </label>
-      <label class="check">
-        <input type="checkbox" id="pref-dms" />
-        <span>Direct messages</span>
-      </label>
-      <label class="check">
-        <input type="checkbox" id="pref-calls" />
-        <span>Friends joining a call</span>
-      </label>
-      <p class="muted small">Notifications show only while Beacon is in the background.</p>
-      <div class="settings-section">Closing Beacon</div>
-      <label class="check">
-        <input type="checkbox" id="pref-close-to-tray" />
-        <span>Keep running in the tray when I close the window<span class="muted"> · your call carries on; quit from the tray icon by the clock</span></span>
-      </label>
-      <div class="settings-section">Video</div>
-      <label class="field">Camera
-        <select id="camera-select"></select>
-      </label>
-      <label class="field">Camera quality
-        <select id="camera-quality">
-          <option value="360p30">360p, 30 fps · lightest</option>
-          <option value="480p30">480p, 30 fps · light</option>
-          <option value="720p30">720p, 30 fps · recommended</option>
-          <option value="720p60">720p, 60 fps · smooth</option>
-          <option value="1080p30">1080p, 30 fps · sharpest</option>
-          <option value="1080p60">1080p, 60 fps · needs fast upload</option>
-        </select>
-      </label>
-      <label class="field">Camera bitrate limit
-        <select id="camera-bitrate">
-          <option value="auto">Auto (recommended for this quality)</option>
-          <option value="300000">0.3 Mbps</option>
-          <option value="500000">0.5 Mbps</option>
-          <option value="1000000">1 Mbps</option>
-          <option value="1500000">1.5 Mbps</option>
-          <option value="2500000">2.5 Mbps</option>
-          <option value="4000000">4 Mbps</option>
-          <option value="6000000">6 Mbps</option>
-        </select>
-      </label>
-      <p class="muted small" id="camera-note"></p>
-      <label class="field">Upload limit for all video
-        <select id="upload-limit">
-          <option value="0">No limit (recommended)</option>
-          <option value="3000000">3 Mbps</option>
-          <option value="5000000">5 Mbps</option>
-          <option value="10000000">10 Mbps</option>
-          <option value="20000000">20 Mbps</option>
-          <option value="40000000">40 Mbps</option>
-        </select>
-      </label>
-      <p class="muted small">Covers your camera and screen together, over everyone watching. Set it a bit under your upload speed if games lag while you share.</p>
-      <p class="muted small">Theme and device changes apply right away, also during a call.</p>
-      <div class="settings-section">Identity</div>
-      <p class="muted small id-note">Your account is a key stored on this PC. Back it up so a reinstall can be you again, and link your other PCs so you can use Beacon on all of them, even at the same time.</p>
-      <div class="photo-actions">
-        <button type="button" id="backup-open" class="btn sm">Back up identity</button>
-        <button type="button" id="restore-open" class="btn ghost sm">Restore from backup</button>
-        <button type="button" id="link-open" class="btn ghost sm">Link another PC</button>
-      </div>
-      <div class="row">
-        <button type="submit" class="btn primary">Save</button>
-        <button type="button" class="btn ghost" data-close>Close</button>
-        <span class="muted version">Beacon <span id="version"></span>
-          · <button type="button" class="link-btn" id="update-check">Check for updates</button></span>
+
+      <div class="prefs-foot">
+        <span class="muted small">Changes save as you make them.</span>
+        <button type="submit" class="btn primary">Done</button>
       </div>
     </form>
   </dialog>
@@ -439,7 +492,7 @@
   <dialog id="backup-dialog" class="settings">
     <form method="dialog" id="backup-form">
       <h2>Back up your identity</h2>
-      <p class="muted small">Saves a small file with your key, name and server list to your Downloads folder. Your chat history isn't in it: it syncs back from friends once you're in again.</p>
+      <p class="muted small">Saves a small file with your key, name and beacon list to your Downloads folder. Your chat history isn't in it: it syncs back from friends once you're in again.</p>
       <label class="field">Password (recommended)
         <input type="password" id="backup-pass" autocomplete="new-password" />
       </label>
@@ -461,7 +514,7 @@
   <dialog id="link-dialog" class="settings">
     <form method="dialog" id="link-form">
       <h2>Use Beacon on another PC</h2>
-      <p class="muted small"><b>On the PC you're adding:</b> open Settings &gt; Link another PC and paste this code. It becomes you, with your servers, and both PCs can be online at once.</p>
+      <p class="muted small"><b>On the PC you're adding:</b> open Settings &gt; App &amp; updates &gt; Link another PC and paste this code. It becomes you, with your beacons, and both PCs can be online at once.</p>
       <textarea id="link-code" rows="3" readonly placeholder="Making a code…"></textarea>
       <div class="photo-actions">
         <button type="button" id="link-copy" class="btn sm" disabled>Copy code</button>
@@ -483,7 +536,7 @@
   <dialog id="restore-dialog" class="settings">
     <form method="dialog" id="restore-form">
       <h2>Restore your identity</h2>
-      <p class="muted small">Makes this PC the identity in a backup, and rejoins its servers. Servers already on this PC stay. Beacon restarts afterwards.</p>
+      <p class="muted small">Makes this PC the identity in a backup, and rejoins its beacons. Beacons already on this PC stay. Beacon restarts afterwards.</p>
       <div class="photo-actions">
         <button type="button" id="restore-pick" class="btn sm">Choose backup file</button>
         <span id="restore-file" class="muted small restore-file"></span>
@@ -538,7 +591,7 @@
   </dialog>
 
   <dialog id="server-settings" class="settings">
-    <h2>Server settings</h2>
+    <h2>Beacon settings</h2>
     <div class="server-summary">
       <span id="ss-avatar" class="avatar square lg" aria-hidden="true"></span>
       <div class="member-text">
@@ -557,14 +610,14 @@
     <div class="settings-section">Leave or delete</div>
     <div class="ss-action">
       <div>
-        <div class="ss-action-title">Leave server</div>
+        <div class="ss-action-title">Leave beacon</div>
         <p class="muted small">Removes it and its history from this device. Friends see that you left, and you can come back with an invite.</p>
       </div>
       <button type="button" id="ss-leave" class="btn sm danger-outline">Leave</button>
     </div>
     <div class="ss-action" id="ss-delete-row" hidden>
       <div>
-        <div class="ss-action-title">Delete server</div>
+        <div class="ss-action-title">Delete beacon</div>
         <p class="muted small" id="ss-delete-why">Deletes it and its history for everyone. Friends who are offline lose it the next time they connect. This can't be undone.</p>
       </div>
       <button type="button" id="ss-delete" class="btn sm danger">Delete</button>
@@ -595,7 +648,7 @@
 
   <dialog id="delete-dialog">
     <h2>Delete <span id="delete-name"></span>?</h2>
-    <p class="muted">This deletes the server and its chat history for everyone in it, not just you. Friends who are offline right now lose it the next time they connect. This can't be undone.</p>
+    <p class="muted">This deletes the beacon and its chat history for everyone in it, not just you. Friends who are offline right now lose it the next time they connect. This can't be undone.</p>
     <div class="row">
       <button id="confirm-delete" class="btn danger">Delete for everyone</button>
       <button class="btn ghost" data-close>Cancel</button>
@@ -604,7 +657,7 @@
 
   <dialog id="friends-dialog">
     <h2>Add a friend</h2>
-    <p class="muted">Friends can message each other without sharing a server. Send them your code, or paste theirs below to send them a friend request. You can message each other once they accept.</p>
+    <p class="muted">Friends can message each other without sharing a beacon. Send them your code, or paste theirs below to send them a friend request. You can message each other once they accept.</p>
     <div class="field">Your friend code
       <textarea id="my-friend-code" rows="3" readonly></textarea>
     </div>
