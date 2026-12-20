@@ -11,6 +11,7 @@
 mod call;
 mod logs;
 mod media;
+mod overlay;
 mod ptt;
 mod updater;
 
@@ -354,7 +355,7 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
 /// True for Beacon's own pages (and the dev server in `cargo tauri dev`).
 /// Everything else is refused: chat content must never be able to move the
 /// window, which can call Beacon's commands, to another site.
-fn is_app_url(url: &tauri::Url) -> bool {
+pub(crate) fn is_app_url(url: &tauri::Url) -> bool {
     let ok = match url.scheme() {
         "tauri" => url.host_str() == Some("localhost"),
         "http" | "https" => {
@@ -434,6 +435,7 @@ pub fn run() {
             };
             let node = tauri::async_runtime::block_on(Node::spawn(db, mode))?;
             app.manage(call::CallApp::default());
+            app.manage(overlay::Overlay::default());
             forward_events(app.handle().clone(), node.clone());
             app.manage(node);
             updater::spawn(app.handle().clone());
@@ -473,6 +475,10 @@ pub fn run() {
             call::set_muted,
             call::set_deafened,
             call::set_noise_suppression,
+            call::set_screen_volume,
+            call::screen_audio_supported,
+            call::set_screen_audio,
+            call::set_echo_cancellation,
             call::set_peer_volume,
             call::audio_devices,
             call::set_audio_devices,
@@ -483,11 +489,25 @@ pub fn run() {
             call::request_keyframe,
             call::ui_log,
             ptt::set_push_to_talk,
+            overlay::set_overlay,
+            overlay::overlay_update,
+            overlay::overlay_state,
             ptt::ptt_local_key,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Beacon")
         .run(|app, event| {
+            // The overlay alone mustn't keep Beacon running once the main
+            // window closes.
+            if let tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Destroyed,
+                ..
+            } = &event
+                && label == "main"
+            {
+                overlay::close(app);
+            }
             if let tauri::RunEvent::Exit = event {
                 app.state::<call::CallApp>().inner().leave();
                 let node = app.state::<Node>().inner().clone();
