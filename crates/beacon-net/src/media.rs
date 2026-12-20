@@ -255,12 +255,19 @@ impl Node {
         let known = self.store(|s| s.peers(server, 16)).unwrap_or_default();
         // In a conversation, the other person is the only one to ask.
         let other = self.dm(server).ok().flatten().map(|d| d.peer);
-        author
+        // The author and the other person are accounts: ask each of their
+        // PCs.
+        let accounts: Vec<_> = author
             .into_iter()
             .chain(other)
+            .flat_map(|a| self.endpoints_of(&a))
+            .collect();
+        let my_pc = self.endpoint_id();
+        accounts
+            .into_iter()
             .chain(neighbors)
             .chain(known)
-            .filter(|p| *p != me && seen.insert(*p))
+            .filter(|p| *p != me && *p != my_pc && seen.insert(*p))
             .collect()
     }
 

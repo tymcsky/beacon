@@ -847,6 +847,8 @@ pub fn run() {
             identity::reveal_backup,
             identity::inspect_backup,
             identity::restore_identity,
+            identity::link_code,
+            identity::link_device,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Beacon")

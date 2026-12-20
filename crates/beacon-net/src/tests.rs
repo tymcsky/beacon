@@ -569,6 +569,106 @@ async fn identity_backup_restores_on_a_new_device() {
     b.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn one_account_on_two_pcs_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mut a_rx = a.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut a_rx, server.id).await;
+    let alice = a.id();
+    assert_eq!(a.endpoint_id(), alice, "an account's first PC is its key");
+
+    // Alice links her laptop with a one-time code from her PC.
+    let laptop = node(&dir, "alice-laptop").await;
+    let code = a.link_code().await.unwrap().to_string();
+    assert!(laptop.link_with("beaconlinkaaaa").await.is_err());
+    let linked = laptop.link_with(&code).await.unwrap();
+    assert_eq!(linked.id(), alice);
+    // A code works once.
+    let other = node(&dir, "someone-else").await;
+    assert!(other.link_with(&code).await.is_err());
+    other.shutdown().await.unwrap();
+    laptop.shutdown().await.unwrap();
+    drop(laptop);
+
+    // After a restart the laptop is Alice, on an endpoint of its own, and
+    // both are online together.
+    let laptop = Node::spawn(dir.path().join("alice-laptop.db"), NetMode::LocalOnly)
+        .await
+        .unwrap();
+    assert_eq!(laptop.id(), alice);
+    assert_ne!(laptop.endpoint_id(), a.endpoint_id());
+    assert_eq!(laptop.display_name().unwrap(), "alice");
+    assert_eq!(laptop.servers().unwrap(), vec![server.clone()]);
+    let mut l_rx = laptop.subscribe();
+    let mut b_rx = b.subscribe();
+    // Local-only mode has no address lookup: show Bob where the laptop is.
+    b.join(&laptop.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut l_rx, server.id).await;
+
+    // Bob learns the laptop speaks for Alice, and what she writes from it
+    // is hers.
+    wait_until("bob to learn alice's laptop", || {
+        b.account_of(&laptop.endpoint_id()) == alice
+    })
+    .await;
+    assert_eq!(b.endpoints_of(&alice), vec![alice, laptop.endpoint_id()]);
+    laptop.send(server.id, "from my laptop").await.unwrap();
+    let got = recv_body(&mut b_rx, server.id, "from my laptop").await;
+    assert_eq!(got.author, alice);
+    recv_body(&mut a_rx, server.id, "from my laptop").await;
+
+    // Bob's direct message reaches both of Alice's PCs.
+    let dm = b.open_dm(alice).unwrap();
+    b.send(dm.id, "on which pc are you").await.unwrap();
+    recv_body(&mut a_rx, dm.id, "on which pc are you").await;
+    recv_body(&mut l_rx, dm.id, "on which pc are you").await;
+    // And her answer from the laptop is from Alice.
+    laptop.send(dm.id, "both").await.unwrap();
+    let got = recv_body(&mut b_rx, dm.id, "both").await;
+    assert_eq!(got.author, alice);
+    // Her own PCs keep each other's copy of the conversation up to date.
+    recv_body(&mut a_rx, dm.id, "both").await;
+
+    // A call with Alice on her laptop: Bob reaches the PC that's in it,
+    // and sees Alice.
+    let l_call = laptop
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    wait_until("bob to see alice in the call", || {
+        b.call_presence(server.id).iter().any(|p| p.id == alice)
+    })
+    .await;
+    let b_call = b
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    wait_until("call link", || {
+        b_call.peers().len() == 1 && l_call.peers().len() == 1
+    })
+    .await;
+    assert_eq!(b_call.peers()[0].0.id, alice);
+    assert_eq!(l_call.peers()[0].0.id, b.id());
+    drop((b_call, l_call));
+
+    // With Bob offline, what Alice writes on one PC still reaches the
+    // other.
+    b.shutdown().await.unwrap();
+    laptop.send(dm.id, "bob's away").await.unwrap();
+    recv_body(&mut a_rx, dm.id, "bob's away").await;
+
+    a.shutdown().await.unwrap();
+    laptop.shutdown().await.unwrap();
+}
+
 /// Collects received media for call tests.
 #[derive(Default)]
 struct Collect {

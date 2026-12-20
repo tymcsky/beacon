@@ -885,6 +885,74 @@ impl Profile {
     }
 }
 
+/// Proof that an iroh endpoint (one PC) speaks for an account.
+///
+/// Your account is a key; each PC you use it on also has its own endpoint
+/// key, so two PCs can be online at once (iroh routes by endpoint id, and
+/// two PCs with one id would keep knocking each other off). Everything you
+/// write is signed with the account key, which every one of your PCs holds;
+/// this certificate, also signed with it, tells friends which endpoints are
+/// you when they connect, call or message you.
+///
+/// A PC whose endpoint key *is* the account key (every PC from before
+/// multi-device, and the first PC of a new account) needs no certificate.
+///
+/// Both keys sign it: the account, so no one can add a PC to your account,
+/// and the device, so no one can claim someone else's PC as theirs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCert {
+    pub account: PublicKey,
+    pub device: PublicKey,
+    pub issued_at_ms: u64,
+    signature: Signature,
+    device_signature: Signature,
+}
+
+impl DeviceCert {
+    /// Certifies `device` for `account`.
+    pub fn new(account: &SecretKey, device: &SecretKey, issued_at_ms: u64) -> Self {
+        let mut c = Self {
+            account: account.public(),
+            device: device.public(),
+            issued_at_ms,
+            signature: Signature::from_bytes(&[0; Signature::LENGTH]),
+            device_signature: Signature::from_bytes(&[0; Signature::LENGTH]),
+        };
+        c.signature = account.sign(&c.signed_bytes());
+        c.device_signature = device.sign(&c.signed_bytes());
+        c
+    }
+
+    pub fn verify(&self) -> Result<(), Error> {
+        let bytes = self.signed_bytes();
+        self.account
+            .verify(&bytes, &self.signature)
+            .and_then(|_| self.device.verify(&bytes, &self.device_signature))
+            .map_err(|_| Error::BadSignature)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("postcard encoding to a Vec cannot fail")
+    }
+
+    /// Decodes a certificate and checks its signature.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let c: Self = postcard::from_bytes(bytes)?;
+        c.verify()?;
+        Ok(c)
+    }
+
+    fn signed_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(&(
+            "beacon-device-v1",
+            self.account.as_bytes(),
+            self.device.as_bytes(),
+            self.issued_at_ms,
+        ))
+        .expect("postcard encoding to a Vec cannot fail")
+    }
+}
+
 /// The id of the direct message conversation between `a` and `b`: the same
 /// whichever of the two asks. It names the conversation's feed, the way a
 /// server id names a server's, and its messages are signed for it, so a
@@ -1484,6 +1552,25 @@ mod tests {
         let mut longer = e.clone();
         longer.expires_at_ms = u64::MAX;
         assert!(longer.verify().is_err());
+    }
+
+    #[test]
+    fn device_certs_are_signed_by_the_account() {
+        let account = SecretKey::generate();
+        let device = SecretKey::generate();
+        let cert = DeviceCert::new(&account, &device, 5);
+        let back = DeviceCert::from_bytes(&cert.to_bytes()).unwrap();
+        assert_eq!(
+            (back.account, back.device),
+            (account.public(), device.public())
+        );
+        // Claiming someone else's PC: the device signature doesn't match.
+        let mut forged = cert.clone();
+        forged.device = SecretKey::generate().public();
+        assert!(forged.verify().is_err());
+        let mut swapped = cert;
+        swapped.account = SecretKey::generate().public();
+        assert!(swapped.verify().is_err());
     }
 
     #[test]

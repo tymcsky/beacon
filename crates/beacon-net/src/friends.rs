@@ -22,12 +22,36 @@ use crate::{Event, Node};
 pub struct FriendCode {
     pub addr: EndpointAddr,
     pub name: String,
+    /// Which account the endpoint in `addr` speaks for, when that isn't
+    /// itself (a [`beacon_core::DeviceCert`], encoded).
+    pub cert: Option<Vec<u8>>,
 }
 
+/// Older versions stop reading after the name, so the certificate comes
+/// last.
 #[derive(Serialize, Deserialize)]
 struct FriendCodeWire {
     addr: EndpointAddr,
     name: String,
+    cert: Option<Vec<u8>>,
+}
+
+#[derive(Deserialize)]
+struct FriendCodeWireV1 {
+    addr: EndpointAddr,
+    name: String,
+}
+
+impl FriendCode {
+    /// The account this code adds: the endpoint's, or the one its
+    /// certificate names.
+    pub fn account(&self) -> PublicKey {
+        self.cert
+            .as_deref()
+            .and_then(|c| beacon_core::DeviceCert::from_bytes(c).ok())
+            .filter(|c| c.device == self.addr.id)
+            .map_or(self.addr.id, |c| c.account)
+    }
 }
 
 impl FriendCode {
@@ -39,6 +63,7 @@ impl fmt::Display for FriendCode {
         let wire = FriendCodeWire {
             addr: self.addr.clone(),
             name: self.name.clone(),
+            cert: self.cert.clone(),
         };
         let bytes = postcard::to_stdvec(&wire).map_err(|_| fmt::Error)?;
         let mut text = data_encoding::BASE32_NOPAD.encode(&bytes);
@@ -57,11 +82,22 @@ impl FromStr for FriendCode {
         let bytes = data_encoding::BASE32_NOPAD
             .decode(body.to_ascii_uppercase().as_bytes())
             .context("friend code is not valid base32")?;
-        let wire: FriendCodeWire =
-            postcard::from_bytes(&bytes).context("friend code is damaged")?;
+        let wire = match postcard::from_bytes::<FriendCodeWire>(&bytes) {
+            Ok(w) => w,
+            Err(_) => {
+                let old: FriendCodeWireV1 =
+                    postcard::from_bytes(&bytes).context("friend code is damaged")?;
+                FriendCodeWire {
+                    addr: old.addr,
+                    name: old.name,
+                    cert: None,
+                }
+            }
+        };
         Ok(Self {
             addr: wire.addr,
             name: beacon_core::display_safe(&wire.name, beacon_core::MAX_NAME_CHARS),
+            cert: wire.cert,
         })
     }
 }
@@ -72,6 +108,7 @@ impl Node {
         Ok(FriendCode {
             addr: self.inner.endpoint.addr(),
             name: beacon_core::display_safe(&self.display_name()?, beacon_core::MAX_NAME_CHARS),
+            cert: self.my_cert(),
         })
     }
 
@@ -87,7 +124,10 @@ impl Node {
     /// Adds a friend from their code. Returns their key.
     pub fn add_friend_code(&self, code: &str) -> Result<PublicKey> {
         let code: FriendCode = code.parse()?;
-        let peer = code.addr.id;
+        let peer = code.account();
+        if let Some(cert) = &code.cert {
+            self.on_device(cert);
+        }
         if peer == self.id() {
             bail!("that's your own friend code");
         }
@@ -139,7 +179,7 @@ impl Node {
             if let Some(addr) = f
                 .addr
                 .and_then(|b| postcard::from_bytes::<EndpointAddr>(&b).ok())
-                .filter(|a| a.id == f.peer && !a.is_empty())
+                .filter(|a| (a.id == f.peer || self.account_of(&a.id) == f.peer) && !a.is_empty())
             {
                 self.inner.lookup.add_endpoint_info(addr);
             }

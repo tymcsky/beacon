@@ -157,7 +157,7 @@ impl Node {
         let old = self.store(|s| s.profile(&me))?;
         // Strictly newer than the last one, even if the clock went back.
         let at = beacon_core::now_ms().max(old.as_ref().map_or(0, |p| p.profile.updated_at_ms + 1));
-        let profile = Profile::new(self.inner.endpoint.secret_key(), avatar, at)?;
+        let profile = Profile::new(&self.inner.account, avatar, at)?;
         self.store(|s| {
             s.save_profile(&profile)?;
             s.set_profile_photo(&me, at, avatar.map(|a| a.hash))

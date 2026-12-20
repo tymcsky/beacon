@@ -90,8 +90,17 @@ connection is lost.
 Your identity is the key in `beacon.db`. Settings > Identity saves it, with
 your name and server list, to an (optionally password-encrypted) text file
 in Downloads; restoring one on a new install makes that PC you again and
-rejoins your servers, whose history then syncs back from friends. Run one
-identity on one PC at a time.
+rejoins your servers, whose history then syncs back from friends.
+
+### Several PCs
+
+Settings > Identity > Link another PC makes a one-time code (10 minutes);
+pasting it on another PC makes that PC the same account, with your servers.
+Every PC holds the account key, which signs what you write, and also has an
+endpoint key of its own so they can be online at the same time. A device
+certificate signed by both keys tells friends which endpoints are you
+(`beacon_net::devices`). Restoring a backup on a second PC works the same
+way.
 
 ## Text chat
 
