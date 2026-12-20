@@ -1058,6 +1058,139 @@ impl MessageAction {
     }
 }
 
+/// Longest game name in a [`Status`], in characters.
+pub const MAX_GAME_CHARS: usize = 64;
+
+/// How available someone says they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Availability {
+    Online,
+    /// Away from the keyboard for a while, or set by hand.
+    Idle,
+    /// Around, but asked not to be disturbed.
+    DoNotDisturb,
+    /// Gone: they quit, or went invisible. Peers forget them at once
+    /// instead of waiting for their status to time out.
+    Offline,
+}
+
+/// The game someone is playing, as their device detected it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Game {
+    pub name: String,
+    /// When they started playing, for "for 2 h".
+    pub since_ms: u64,
+}
+
+/// Someone's online status in one server, signed by them. Sent over the
+/// server's gossip topic when it changes and repeated every minute or so;
+/// peers forget it if it stops coming. It names the server so it can't be
+/// replayed into another one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub server: ServerId,
+    pub peer: PublicKey,
+    pub availability: Availability,
+    pub game: Option<Game>,
+    pub at_ms: u64,
+    signature: Signature,
+}
+
+impl Status {
+    pub fn new(
+        key: &SecretKey,
+        server: ServerId,
+        availability: Availability,
+        game: Option<Game>,
+        at_ms: u64,
+    ) -> Result<Self, Error> {
+        let mut s = Self {
+            server,
+            peer: key.public(),
+            availability,
+            game,
+            at_ms,
+            signature: Signature::from_bytes(&[0; Signature::LENGTH]),
+        };
+        s.check()?;
+        s.signature = key.sign(&s.signed_bytes());
+        Ok(s)
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        match &self.game {
+            Some(g) if g.name.trim().is_empty() || g.name.chars().count() > MAX_GAME_CHARS => {
+                Err(Error::BadMedia("game name is empty or too long"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Checks the signature and the game name's length.
+    pub fn verify(&self) -> Result<(), Error> {
+        self.check()?;
+        self.peer
+            .verify(&self.signed_bytes(), &self.signature)
+            .map_err(|_| Error::BadSignature)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("postcard encoding to a Vec cannot fail")
+    }
+
+    /// Decodes a status and checks its signature.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let s: Self = postcard::from_bytes(bytes)?;
+        s.verify()?;
+        Ok(s)
+    }
+
+    fn signed_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(&(
+            "beacon-status-v1",
+            self.server,
+            self.peer.as_bytes(),
+            self.availability,
+            &self.game,
+            self.at_ms,
+        ))
+        .expect("postcard encoding to a Vec cannot fail")
+    }
+}
+
+/// True when `body` mentions someone called `name`: "@name" (any case) not
+/// followed by more of a name, or "@everyone" / "@here". An "@" right after
+/// a letter or digit, as in an email address, doesn't count.
+pub fn mentions(body: &str, name: &str) -> bool {
+    let body = body.to_lowercase();
+    let name = name.trim().to_lowercase();
+    let mut targets = vec!["everyone", "here"];
+    if !name.is_empty() {
+        targets.push(&name);
+    }
+    for (at, _) in body.match_indices('@') {
+        if body[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+        {
+            continue;
+        }
+        let rest = &body[at + 1..];
+        for t in &targets {
+            if let Some(after) = rest.strip_prefix(t)
+                && !after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Milliseconds since the Unix epoch, for message timestamps.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -1419,5 +1552,42 @@ mod tests {
             mentions: vec![],
         };
         assert!(MessageAction::new(&key, server, target, long, 1).is_err());
+    }
+
+    #[test]
+    fn status_roundtrip_and_tamper() {
+        let key = SecretKey::generate();
+        let server = ServerId::random();
+        let game = Game {
+            name: "Deep Rock Galactic".into(),
+            since_ms: 5,
+        };
+        let s = Status::new(&key, server, Availability::Online, Some(game), 10).unwrap();
+        assert_eq!(Status::from_bytes(&s.to_bytes()).unwrap(), s);
+        let mut t = s.clone();
+        t.server = ServerId::random();
+        assert!(Status::from_bytes(&t.to_bytes()).is_err());
+        let mut t = s.clone();
+        t.availability = Availability::DoNotDisturb;
+        assert!(t.verify().is_err());
+        let long = Game {
+            name: "x".repeat(MAX_GAME_CHARS + 1),
+            since_ms: 0,
+        };
+        assert!(Status::new(&key, server, Availability::Online, Some(long), 1).is_err());
+    }
+
+    #[test]
+    fn finds_mentions() {
+        assert!(mentions("hey @Tyler you up?", "tyler"));
+        assert!(mentions("@tyler", "Tyler"));
+        assert!(mentions("gg @big tyler!", "Big Tyler"));
+        assert!(mentions("@everyone raid at 9", "sam"));
+        assert!(mentions("ok @here", ""));
+        assert!(!mentions("hey @tylerx", "tyler"));
+        assert!(!mentions("mail tyler@tyler.dev", "tyler"));
+        assert!(!mentions("tyler, gg", "tyler"));
+        assert!(!mentions("@everyones", "sam"));
+        assert!(!mentions("@", ""));
     }
 }

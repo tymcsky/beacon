@@ -134,6 +134,23 @@ The call logic lives in `call.js`, loaded after `main.js`.
 
 ![Call tiles with profile photos](call-photos.png)
 
+### Presence, unread and mentions
+
+- **Status dots** sit on the bottom-right of an avatar: green online, amber
+  idle, red with a bar for do not disturb, a hollow ring for offline or
+  invisible. Offline members are dimmed and listed after online ones.
+- **"Playing X · 42 min"** replaces the member's sub-line in green while a
+  game is detected and shared.
+- **Mentions** show as a red count pill on the server row and its "Text
+  chat" entry (instead of the orange unread dot), and the message itself
+  gets an amber tint with a bar on the left.
+- **Your status** is set from your profile card at the bottom of the
+  sidebar, which opens a menu above it.
+
+![Presence and mentions](presence.png)
+
+![Status menu](status-menu.png)
+
 ### Settings
 
 The gear on your profile card (and in the call controls) opens Settings:

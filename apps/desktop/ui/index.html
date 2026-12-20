@@ -78,13 +78,21 @@
         <button class="btn primary sm" id="update-restart">Restart</button>
       </div>
       <div class="me-card">
-        <div class="avatar-wrap">
-          <span id="me-avatar" class="avatar"></span>
-          <span class="presence online"></span>
-        </div>
-        <div class="me-text">
-          <div id="me-name" class="me-name"></div>
-          <div class="me-status">Online</div>
+        <button id="me-status-btn" class="me-status-btn" title="Set your status" aria-haspopup="menu" aria-expanded="false">
+          <span class="avatar-wrap">
+            <span id="me-avatar" class="avatar"></span>
+            <span id="me-dot" class="presence online"></span>
+          </span>
+          <span class="me-text">
+            <span id="me-name" class="me-name"></span>
+            <span id="me-status" class="me-status">Online</span>
+          </span>
+        </button>
+        <div id="status-menu" class="menu status-menu" role="menu" hidden>
+          <button role="menuitemradio" data-status="online" aria-checked="true"><span class="presence online"></span><span><strong>Online</strong><small>Goes idle after 10 minutes away</small></span></button>
+          <button role="menuitemradio" data-status="idle" aria-checked="false"><span class="presence idle"></span><span><strong>Idle</strong></span></button>
+          <button role="menuitemradio" data-status="dnd" aria-checked="false"><span class="presence dnd"></span><span><strong>Do not disturb</strong><small>No notifications</small></span></button>
+          <button role="menuitemradio" data-status="invisible" aria-checked="false"><span class="presence invisible"></span><span><strong>Invisible</strong><small>Friends see you as offline</small></span></button>
         </div>
         <button id="me" class="icon-btn" title="Settings" aria-label="Settings">
           <svg class="icon"><use href="#i-gear"/></svg>
@@ -204,7 +212,7 @@
     <aside class="members" id="members" aria-label="Members">
       <div class="section-label" id="members-online"></div>
       <ul id="member-list" class="member-list"></ul>
-      <p class="members-note">Everyone who has posted in this server.</p>
+      <p class="members-note">Everyone in this server, online first.</p>
     </aside>
     <!-- Search and pinned messages, shown in place of the members list. -->
     <aside class="side-panel" id="side-panel" aria-label="Search and pins" hidden>
@@ -339,6 +347,30 @@
         </label>
         <p class="muted small">Works over games in borderless or windowed mode. Exclusive fullscreen draws over it.</p>
       </div>
+      <div class="settings-section">Activity</div>
+      <label class="check">
+        <input type="checkbox" id="pref-share-game" />
+        <span>Share the game I'm playing<span class="muted"> · <span id="game-detected"></span></span></span>
+      </label>
+      <div class="settings-section">Notifications</div>
+      <p class="muted small" id="pref-dnd-note" hidden>You're on Do not disturb, so none of these show until you change your status.</p>
+      <label class="check">
+        <input type="checkbox" id="pref-mentions" />
+        <span>Mentions<span class="muted"> · when someone writes @your name, @everyone or @here</span></span>
+      </label>
+      <label class="check">
+        <input type="checkbox" id="pref-messages" />
+        <span>Every message<span class="muted"> · in every server</span></span>
+      </label>
+      <label class="check">
+        <input type="checkbox" id="pref-dms" />
+        <span>Direct messages</span>
+      </label>
+      <label class="check">
+        <input type="checkbox" id="pref-calls" />
+        <span>Friends joining a call</span>
+      </label>
+      <p class="muted small">Notifications show only while Beacon is in the background.</p>
       <div class="settings-section">Video</div>
       <label class="field">Camera
         <select id="camera-select"></select>
