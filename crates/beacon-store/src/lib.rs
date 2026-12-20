@@ -26,6 +26,9 @@ use beacon_core::{
     ModAction, ModKind,
     Profile, PublicKey, SecretKey, Server, ServerDeletion, ServerId, ServerOwner,
 };
+pub mod backup;
+pub use backup::{BackupError, Identity};
+
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
 use rusqlite::{Connection, OptionalExtension, params};
 

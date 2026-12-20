@@ -19,7 +19,8 @@ use std::{
 use beacon_core::{PublicKey, ServerId};
 use beacon_media::{AudioEngine, DeviceChoice};
 use beacon_net::{
-    Call, CallEvent, CallPeer, MediaSink, MediaState, Node, Track, TrackInfo, VideoFrame,
+    Call, CallEvent, CallPeer, LinkQuality, MediaSink, MediaState, Node, Track, TrackInfo,
+    VideoFrame,
 };
 use bytes::Bytes;
 use serde::Serialize;
@@ -643,6 +644,13 @@ impl PeerEventDto {
 }
 
 #[derive(Serialize, Clone)]
+struct QualityEventDto {
+    peer_id: String,
+    #[serde(flatten)]
+    quality: LinkQuality,
+}
+
+#[derive(Serialize, Clone)]
 struct TrackEventDto {
     track: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -691,6 +699,13 @@ pub fn emit_event(handle: &AppHandle, app: &CallApp, event: CallEvent) -> tauri:
                 relayed: Some(relayed),
                 rtt_ms: Some(rtt_ms),
                 ..PeerEventDto::new(peer)
+            },
+        ),
+        CallEvent::PeerQuality { peer, quality } => handle.emit(
+            "call:peer-quality",
+            QualityEventDto {
+                peer_id: peer.to_string(),
+                quality,
             },
         ),
         CallEvent::KeyframeNeeded { track } => handle.emit(

@@ -57,7 +57,8 @@ mod preview;
 pub use beacon_store::{Dm, FeedMessage, Friend, MessageState, Reaction, RosterEntry, Standing};
 pub mod status;
 pub use call::{
-    CALL_ALPN, Call, CallEvent, CallPeer, MediaSink, MediaState, Track, TrackInfo, VideoFrame,
+    CALL_ALPN, Call, CallEvent, CallPeer, Grade, LinkQuality, MediaSink, MediaState, Track,
+    TrackInfo, VideoFrame,
 };
 pub use chat::{MAX_SEARCH_RESULTS, MentionReason};
 pub use dm::DM_ALPN;
@@ -532,6 +533,21 @@ impl Node {
 
     pub fn servers(&self) -> Result<Vec<Server>> {
         self.store(|s| s.servers())
+    }
+
+    /// A backup of this identity (key, name and servers) as text,
+    /// encrypted with `password`, or with none when it is empty. See
+    /// [`beacon_store::backup`].
+    pub fn backup_identity(&self, password: &str) -> Result<String> {
+        Ok(self.store(|s| s.export_identity())?.to_text(password))
+    }
+
+    /// Makes this device the identity in a backup. Networking keeps the old
+    /// identity until the node is restarted, so restart right after.
+    pub fn restore_identity(&self, text: &str, password: &str) -> Result<beacon_store::Identity> {
+        let identity = beacon_store::Identity::from_text(text, password)?;
+        self.store(|s| s.restore_identity(&identity))?;
+        Ok(identity)
     }
 
     /// Creates a new server with this peer as its only member.
