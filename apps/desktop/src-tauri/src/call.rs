@@ -73,6 +73,7 @@ pub struct CallApp {
     /// Chosen mic and speakers, for this and later calls.
     devices: Mutex<DeviceChoice>,
     noise_suppression_off: AtomicBool,
+    echo_cancellation_off: AtomicBool,
     /// Push-to-talk and key-click settings.
     pub ptt: crate::ptt::Ptt,
     /// Worst voice loss our listeners report plus one, for the encoder's
@@ -257,6 +258,7 @@ async fn start_engine(
             engine.set_muted(state.muted);
             engine.set_deafened(state.deafened);
             engine.set_noise_suppression(!app.noise_suppression_off.load(Ordering::Relaxed));
+            engine.set_echo_cancellation(!app.echo_cancellation_off.load(Ordering::Relaxed));
             if let Some(loss) = app.audio_loss.load(Ordering::Relaxed).checked_sub(1) {
                 engine.set_expected_loss(loss);
             }
@@ -422,6 +424,14 @@ pub fn set_deafened(app: State<'_, CallApp>, deafened: bool) -> CmdResult<MediaS
         }
         update_state(a, |s| s.deafened = deafened)
     })
+}
+
+#[tauri::command]
+pub fn set_echo_cancellation(app: State<'_, CallApp>, on: bool) {
+    app.echo_cancellation_off.store(!on, Ordering::Relaxed);
+    if let Some(e) = app.active.lock().unwrap().as_ref().and_then(Active::engine) {
+        e.set_echo_cancellation(on);
+    }
 }
 
 #[tauri::command]

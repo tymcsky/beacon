@@ -1206,6 +1206,13 @@ const CallUI = (() => {
     call("set_noise_suppression", { on: nsInput.checked }).catch(() => {});
   });
 
+  const aecInput = $("aec-input");
+  aecInput.checked = localStorage.getItem("beacon.aec") !== "0";
+  aecInput.addEventListener("change", () => {
+    localStorage.setItem("beacon.aec", aecInput.checked ? "1" : "0");
+    call("set_echo_cancellation", { on: aecInput.checked }).catch(() => {});
+  });
+
   // ---- push-to-talk and key clicks ----
 
   function loadPtt() {
@@ -1408,6 +1415,7 @@ const CallUI = (() => {
     // Saved device choices and noise suppression, before any call starts.
     await applyAudioDevices().catch(() => {});
     if (!nsInput.checked) await call("set_noise_suppression", { on: false }).catch(() => {});
+    if (!aecInput.checked) await call("set_echo_cancellation", { on: false }).catch(() => {});
     await call("set_push_to_talk", { config: ptt }).catch(() => {});
     // After a reload while in a call, pick it up again. Our encoders are
     // gone, so turn our video off.

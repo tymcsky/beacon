@@ -14,7 +14,7 @@ of friends: group video chat and screensharing first, text second.
 | Layer | Crates | Why |
 |---|---|---|
 | P2P networking | `iroh`, `iroh-gossip` | QUIC connections, hole-punching and pub/sub rooms out of the box |
-| Voice | `cpal`, Opus (`unsafe-libopus`), `nnnoiseless` | Native audio I/O, low-latency voice codec, RNNoise noise suppression; our own jitter buffer and mixer |
+| Voice | `cpal`, Opus (`unsafe-libopus`), `nnnoiseless`, `sonora` | Native audio I/O, low-latency voice codec, RNNoise noise suppression, WebRTC AEC3 echo cancellation; our own jitter buffer and mixer |
 | Video and screenshare | WebCodecs in the webview, iroh QUIC | Hardware H.264 encode/decode where available; frames ride the same iroh connections as everything else |
 | Photos, GIFs, videos | `iroh-blobs` | BLAKE3-verified blob transfer between peers; every peer that has a file can serve it |
 | Storage and sync | `loro`, `rusqlite` | CRDTs merge offline edits without conflicts; SQLite for local persistence |
@@ -143,7 +143,10 @@ Built for low latency and low bandwidth:
 
 - **Voice is native.** cpal captures the mic (resampled to 48 kHz with a
   32-tap windowed sinc when the card runs at another rate), an 80 Hz
-  high-pass removes rumble, RNNoise removes background noise and detects
+  high-pass removes rumble, echo cancellation (WebRTC's AEC3 via the
+  pure-Rust `sonora` port, fed everything we play) takes the call's own
+  sound back out for people on speakers and backs off on headphones,
+  RNNoise removes background noise and detects
   speech, and a slow automatic gain brings every voice to the same level
   (learning only from speech, with a soft limiter for shouts). Between words
   the gate fades out and then sends nothing at all, so a silent caller costs

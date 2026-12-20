@@ -9,6 +9,9 @@ beacon-core.workspace = true
 anyhow = "1"
 cpal = "0.18"
 nnnoiseless = { version = "0.5", default-features = false }
+# Pure-Rust port of the WebRTC audio processing module, for its echo
+# canceller (AEC3).
+sonora = "0.3"
 tracing = "0.1"
 # libopus 1.3.1 translated to Rust: no C compiler or CMake needed to build.
 # Pinned: 0.2.0 conceals lost frames as full-scale noise (see opus.rs tests).
