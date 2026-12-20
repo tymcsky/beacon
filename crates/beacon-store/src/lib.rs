@@ -23,8 +23,8 @@ use std::{
 
 use beacon_core::{
     ActionKind, BlobHash, ChatMessage, LegacyServerDeletion, Membership, MessageAction, MessageId,
-    ModAction, ModKind,
-    Profile, PublicKey, SecretKey, Server, ServerDeletion, ServerId, ServerOwner,
+    ModAction, ModKind, Profile, PublicKey, SecretKey, Server, ServerDeletion, ServerId,
+    ServerOwner,
 };
 pub mod backup;
 pub use backup::{BackupError, Identity};
@@ -1365,9 +1365,10 @@ impl Store {
                     feed.remember(msg, bytes);
                 }
             }
-            let mut stmt = self
-                .conn
-                .prepare(&format!("SELECT data FROM {} WHERE {} = ?1", t.actions, t.id))?;
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT data FROM {} WHERE {} = ?1",
+                t.actions, t.id
+            ))?;
             let rows = stmt.query_map([&server.0[..]], |r| r.get::<_, Vec<u8>>(0))?;
             for row in rows {
                 let bytes = row?;

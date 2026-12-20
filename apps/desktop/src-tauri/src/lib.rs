@@ -23,8 +23,8 @@ mod identity;
 mod logs;
 mod media;
 mod overlay;
-mod ptt;
 mod presence;
+mod ptt;
 mod updater;
 
 use beacon_core::{ChatMessage, Server, ServerId};
