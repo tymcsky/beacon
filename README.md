@@ -125,10 +125,17 @@ lower latency than routing through anyone, and iroh hole-punches each pair.
 
 Built for low latency and low bandwidth:
 
-- **Voice is native.** cpal captures the mic, RNNoise removes background
-  noise and detects speech, and between words the mic is gated to silence so
-  Opus DTX stops sending (a silent caller costs almost nothing). Speech is
-  20 ms Opus frames at 32 kbps with in-band FEC, sent as **QUIC datagrams**:
+- **Voice is native.** cpal captures the mic (resampled to 48 kHz with a
+  32-tap windowed sinc when the card runs at another rate), an 80 Hz
+  high-pass removes rumble, RNNoise removes background noise and detects
+  speech, and a slow automatic gain brings every voice to the same level
+  (learning only from speech, with a soft limiter for shouts). Between words
+  the gate fades out and then sends nothing at all, so a silent caller costs
+  nothing. Speech is 20 ms **fullband (20 kHz) Opus at 64 kbps**, complexity
+  10, the rate Discord uses by default. In-band FEC is sized to the loss
+  listeners actually report (each measures it and tells the sender; the
+  encoder protects for the worst), and is off on a clean link so every bit
+  goes to quality. Frames are sent as **QUIC datagrams**:
   unreliable and unordered, so a lost packet never delays the next, and QUIC
   sends datagrams ahead of video. Each speaker gets an adaptive jitter buffer
   that holds only as much audio as the network needs: when a packet is late
@@ -141,7 +148,10 @@ Built for low latency and low bandwidth:
 - **Video and screenshare** are captured and encoded in the webview with
   WebCodecs, preferring the GPU's H.264 encoder (`latencyMode: realtime`),
   so encoding a 1080p screen barely touches the CPU the game is using.
-  Cameras are sent at 640x360 30 fps.
+  Cameras are sent at up to 1280x720 30 fps (1.5 Mbps). When a link can't
+  take the full bitrate, the encoder steps down to 540p and 360p instead of
+  smearing blocks at full size, and back up with some margin; screens do
+  the same except "sharp text", which keeps its size.
 - **You pick the screenshare quality.** The share button asks for a preset
   and a bitrate limit (remembered for next time). Auto ceilings are tuned
   for realtime H.264: 720p30 1.5 Mbps, 720p60 2.5, 1080p30 3, 1080p60 4.5
