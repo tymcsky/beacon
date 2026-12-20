@@ -9,7 +9,8 @@ const safe = (fn) => (...args) => fn(...args).catch(() => {});
 const state = {
   me: null,
   servers: [], // [{ id, name, online }]
-  friends: [], // [{ id, name, added_at_ms }]
+  friends: [], // [{ id, name, added_at_ms, pending }] (pending: they haven't accepted yet)
+  requests: [], // friend requests waiting on us: [{ id, name, at_ms }]
   dms: [], // direct message conversations: [{ id, peer_id, name, delivered_ms, last_ms }]
   current: null, // server id, or a conversation's id
   seen: new Set(), // message ids shown in the current feed
@@ -27,6 +28,15 @@ const state = {
 
 function saveExpanded() {
   localStorage.setItem("beacon.expanded", JSON.stringify([...state.expanded]));
+}
+
+// A short neutral note at the bottom of the window.
+function showNotice(text) {
+  const el = $("notice");
+  el.textContent = text;
+  el.hidden = false;
+  clearTimeout(showNotice.timer);
+  showNotice.timer = setTimeout(() => (el.hidden = true), 4000);
 }
 
 function showError(e) {
@@ -236,12 +246,22 @@ function renderDms(list) {
   add.setAttribute("aria-label", "Add a friend");
   add.append(svgIcon("user-plus"));
   add.addEventListener("click", openFriends);
+  if (state.requests.length) {
+    const count = document.createElement("span");
+    count.className = "request-count";
+    count.textContent = state.requests.length;
+    count.title = `${state.requests.length} friend request${state.requests.length === 1 ? "" : "s"}`;
+    text.append(count);
+  }
   label.append(text, add);
   list.append(label);
+  // Friend requests waiting on us come first.
+  for (const r of state.requests) list.append(requestRow(r));
   // Friends we haven't talked to yet show after the conversations.
   const talking = new Set(state.dms.map((d) => d.peer_id));
   const quiet = state.friends.filter((f) => !talking.has(f.id) && f.id !== state.me?.id);
   if (!state.dms.length && !quiet.length) {
+    if (state.requests.length) return;
     const hint = document.createElement("p");
     hint.className = "dm-hint";
     hint.textContent = "Add a friend, or message someone from a server's member list.";
@@ -251,11 +271,16 @@ function renderDms(list) {
   const quietEls = [];
   for (const f of quiet) {
     const b = document.createElement("button");
-    b.className = "server dm quiet";
-    b.title = `Message ${f.name}`;
+    b.className = "server dm quiet" + (f.pending ? " pending" : "");
+    b.title = f.pending ? `Friend request sent to ${f.name}` : `Message ${f.name}`;
     const name = document.createElement("span");
     name.className = "server-name";
     name.textContent = f.name;
+    if (f.pending) {
+      const note = document.createElement("small");
+      note.textContent = "Request sent";
+      name.append(note);
+    }
     b.append(newAvatar(f.id, f.name), name);
     b.addEventListener("click", () => openDm(f.id));
     quietEls.push(b);
@@ -276,14 +301,97 @@ function renderDms(list) {
   list.append(...quietEls);
 }
 
-const isFriend = (id) => state.friends.some((f) => f.id === id);
+// Who the member menu is open for, if anyone.
+const memberMenu = { id: null, name: "" };
+
+// Friends who accepted (or were friends before requests existed).
+const isFriend = (id) => state.friends.some((f) => f.id === id && !f.pending);
+// We asked them and they haven't answered.
+const isAsked = (id) => state.friends.some((f) => f.id === id && f.pending);
+// They asked us and we haven't answered.
+const hasAskedUs = (id) => state.requests.some((r) => r.id === id);
+
+// What the friend button does for someone, and what it says.
+function friendAction(id, name) {
+  if (hasAskedUs(id)) return { kind: "accept", label: `Accept ${name}'s friend request`, short: "Accept friend request" };
+  if (isFriend(id)) return { kind: "remove", label: `Remove ${name} from friends`, short: "Remove from friends" };
+  if (isAsked(id)) return { kind: "cancel", label: `Cancel your friend request to ${name}`, short: "Cancel friend request" };
+  return { kind: "add", label: `Add ${name} as a friend`, short: "Add as a friend" };
+}
 
 async function loadFriends() {
-  state.friends = await invoke("list_friends").catch(() => state.friends);
+  const [friends, requests] = await Promise.all([
+    invoke("list_friends").catch(() => state.friends),
+    invoke("friend_requests").catch(() => state.requests),
+  ]);
+  state.friends = friends;
+  state.requests = requests;
   renderServers();
   renderHeader();
   renderMembers();
+  const t = $("friend-toast");
+  if (!t.hidden && !hasAskedUs(t.dataset.id)) hideFriendToast();
 }
+
+// A friend request in the sidebar, with accept and decline.
+function requestRow(r) {
+  const row = document.createElement("div");
+  row.className = "server dm friend-request";
+  row.title = r.id;
+  const name = document.createElement("span");
+  name.className = "server-name";
+  name.textContent = r.name;
+  const note = document.createElement("small");
+  note.textContent = "Friend request";
+  name.append(note);
+  const accept = document.createElement("button");
+  accept.className = "icon-btn sm accept";
+  accept.title = `Accept ${r.name}'s friend request`;
+  accept.setAttribute("aria-label", accept.title);
+  accept.append(svgIcon("check"));
+  accept.addEventListener("click", () => answerRequest(r.id, true));
+  const decline = document.createElement("button");
+  decline.className = "icon-btn sm decline";
+  decline.title = `Decline ${r.name}'s friend request`;
+  decline.setAttribute("aria-label", decline.title);
+  decline.append(svgIcon("x"));
+  decline.addEventListener("click", () => answerRequest(r.id, false));
+  row.append(newAvatar(r.id, r.name), name, accept, decline);
+  return row;
+}
+
+const answerRequest = safe(async (id, yes) => {
+  const name = state.requests.find((r) => r.id === id)?.name ?? "them";
+  if (yes) await call("accept_friend", { peerId: id });
+  else await call("decline_friend", { peerId: id });
+  if ($("friend-toast").dataset.id === id) hideFriendToast();
+  await loadFriends();
+  showNotice(yes ? `You and ${name} are now friends` : `Declined ${name}'s friend request`);
+});
+
+// Pops up a request that just came in, for a while.
+function showFriendToast(r) {
+  const t = $("friend-toast");
+  t.dataset.id = r.id;
+  $("friend-toast-avatar").replaceChildren(newAvatar(r.id, r.name));
+  const strong = document.createElement("strong");
+  strong.textContent = r.name;
+  const sub = document.createElement("span");
+  sub.textContent = "sent you a friend request";
+  $("friend-toast-text").replaceChildren(strong, sub);
+  t.hidden = false;
+  clearTimeout(showFriendToast.timer);
+  showFriendToast.timer = setTimeout(hideFriendToast, 20000);
+}
+
+function hideFriendToast() {
+  const t = $("friend-toast");
+  t.hidden = true;
+  delete t.dataset.id;
+}
+
+$("friend-toast-accept").addEventListener("click", () => answerRequest($("friend-toast").dataset.id, true));
+$("friend-toast-decline").addEventListener("click", () => answerRequest($("friend-toast").dataset.id, false));
 
 // The add-a-friend dialog: our code to send, and a box for theirs.
 const openFriends = safe(async () => {
@@ -312,13 +420,21 @@ $("add-friend-form").addEventListener("submit", safe(async (e) => {
   const id = await call("add_friend_code", { code: $("friend-code-input").value.trim() });
   $("friends-dialog").close();
   await loadFriends();
-  await openDm(id);
+  const f = state.friends.find((x) => x.id === id);
+  if (f?.pending) showNotice(`Friend request sent to ${f.name}`);
+  else if (f) showNotice(`You and ${f.name} are now friends`);
 }));
 
 const toggleFriend = safe(async (id) => {
-  if (isFriend(id)) await call("remove_friend", { peerId: id });
+  const kind = friendAction(id, "").kind;
+  if (kind === "accept") return answerRequest(id, true);
+  if (kind === "remove" || kind === "cancel") await call("remove_friend", { peerId: id });
   else await call("add_friend", { peerId: id });
   await loadFriends();
+  if (kind === "add") {
+    const f = state.friends.find((x) => x.id === id);
+    showNotice(f?.pending ? `Friend request sent to ${f.name}` : `You and ${f?.name ?? "them"} are now friends`);
+  }
 });
 
 function currentDm() {
@@ -418,9 +534,10 @@ function renderHeader() {
   $("close-dm").hidden = !d;
   $("dm-friend").hidden = !d;
   if (d) {
-    const friend = isFriend(d.peer_id);
-    $("dm-friend").title = friend ? `Remove ${d.name} from friends` : `Add ${d.name} as a friend`;
-    $("dm-friend").setAttribute("aria-pressed", String(friend));
+    const act = friendAction(d.peer_id, d.name);
+    $("dm-friend").title = act.label;
+    $("dm-friend").setAttribute("aria-label", act.label);
+    $("dm-friend").setAttribute("aria-pressed", String(act.kind === "remove" || act.kind === "cancel"));
   }
   if (d) {
     $("server-name").textContent = d.name;
@@ -430,7 +547,9 @@ function renderHeader() {
     $("online").replaceChildren(
       isFriend(d.peer_id)
         ? `Friend · only you and ${d.name} can see this`
-        : `Direct message · only you and ${d.name} can see this`,
+        : isAsked(d.peer_id)
+          ? `Friend request sent · only you and ${d.name} can see this`
+          : `Direct message · only you and ${d.name} can see this`,
     );
     $("online").classList.remove("live");
     for (const id of ["invite", "server-options", "server-menu-btn"]) $(id).disabled = true;
@@ -478,6 +597,7 @@ async function loadServers() {
 // Shows a server, and optionally switches between its text chat and call.
 async function selectServer(id, view) {
   closeMenu();
+  closeMemberMenu();
   const changed = id !== state.current;
   state.current = id;
   if (view) {
@@ -777,19 +897,91 @@ function renderMembers() {
       actions.className = "member-actions";
       actions.append(friendButton(id, p.name), messageButton(id, p.name));
       li.append(actions);
+      li.tabIndex = 0;
+      li.dataset.id = id;
+      li.setAttribute("aria-haspopup", "menu");
+      li.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openMemberMenu(li, id, p.name);
+      });
+      li.addEventListener("keydown", (e) => {
+        if (e.target !== li || (e.key !== "Enter" && e.key !== " ")) return;
+        e.preventDefault();
+        openMemberMenu(li, id, p.name);
+      });
+      if (memberMenu.id === id) li.classList.add("menu-open");
     }
     list.append(li);
   }
 }
 
+// ---- member menu ----
+// Clicking someone in the members list offers to add them as a friend or
+// message them, next to where they are in the list.
+
+function closeMemberMenu() {
+  if (!memberMenu.id) return;
+  memberMenu.id = null;
+  $("member-menu").hidden = true;
+  for (const li of document.querySelectorAll(".member.menu-open")) li.classList.remove("menu-open");
+}
+
+function openMemberMenu(li, id, name) {
+  if (memberMenu.id === id) return closeMemberMenu();
+  closeMemberMenu();
+  closeMenu();
+  memberMenu.id = id;
+  memberMenu.name = name;
+  li.classList.add("menu-open");
+  const menu = $("member-menu");
+  $("member-menu-name").textContent = name;
+  const act = friendAction(id, name);
+  const fb = menu.querySelector('[data-action="friend"]');
+  fb.classList.toggle("on", act.kind === "remove" || act.kind === "cancel");
+  fb.classList.toggle("accept", act.kind === "accept");
+  fb.querySelector("span").textContent = act.short;
+  menu.querySelector('[data-action="message"] span').textContent = `Message ${name}`;
+  menu.hidden = false;
+  // To the left of the members list, level with the person, kept on screen.
+  const r = li.getBoundingClientRect();
+  const m = menu.getBoundingClientRect();
+  const left = Math.max(8, r.left - m.width - 8);
+  const top = Math.min(Math.max(8, r.top), window.innerHeight - m.height - 8);
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  fb.focus();
+}
+
+$("member-menu").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const b = e.target.closest("button");
+  const id = memberMenu.id;
+  if (!b || !id) return;
+  closeMemberMenu();
+  if (b.dataset.action === "friend") toggleFriend(id);
+  else if (b.dataset.action === "message") openDm(id);
+});
+document.addEventListener("click", (e) => {
+  if (!e.target.closest("#member-menu")) closeMemberMenu();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || !memberMenu.id) return;
+  const id = memberMenu.id;
+  closeMemberMenu();
+  document.querySelector(`.member-list .member[data-id="${CSS.escape(id)}"]`)?.focus();
+});
+$("member-list").addEventListener("scroll", closeMemberMenu);
+window.addEventListener("resize", closeMemberMenu);
+
 // Adds or removes someone as a friend.
 function friendButton(id, name) {
   const b = document.createElement("button");
-  const friend = isFriend(id);
-  b.className = "icon-btn sm dm-btn" + (friend ? " on" : "");
-  b.title = friend ? `Remove ${name} from friends` : `Add ${name} as a friend`;
+  const act = friendAction(id, name);
+  const on = act.kind === "remove" || act.kind === "cancel";
+  b.className = "icon-btn sm dm-btn" + (on ? " on" : "");
+  b.title = act.label;
   b.setAttribute("aria-label", b.title);
-  b.setAttribute("aria-pressed", String(friend));
+  b.setAttribute("aria-pressed", String(on));
   b.append(svgIcon("user-plus"));
   b.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -1384,6 +1576,10 @@ $("dm-friend").addEventListener("click", () => {
 });
 
 listen("friends:changed", () => loadFriends());
+listen("friends:request", ({ payload: r }) => {
+  loadFriends();
+  showFriendToast(r);
+});
 
 $("close-dm").addEventListener("click", () => {
   const d = currentDm();
@@ -1495,5 +1691,6 @@ window.addEventListener("DOMContentLoaded", async () => {
   state.current = localStorage.getItem("beacon.server") || null;
   state.dms = await call("list_dms");
   state.friends = await call("list_friends");
+  state.requests = await invoke("friend_requests").catch(() => []);
   await loadServers();
 });
