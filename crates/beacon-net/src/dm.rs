@@ -273,13 +273,8 @@ impl Node {
 
     fn spawn_dm_sync_with(&self, id: ServerId, with: With) {
         let key = (id, with);
-        {
-            let mut running = self.inner.dm_syncs.lock().unwrap();
-            if let Some(again) = running.get_mut(&key) {
-                *again = true;
-                return;
-            }
-            running.insert(key, false);
+        if !self.inner.dm_syncs.start(key) {
+            return;
         }
         let node = self.clone();
         self.inner.rt.spawn(async move {
@@ -291,13 +286,8 @@ impl Node {
                 if let Err(err) = result {
                     debug!(dm = %id, "direct message sync failed: {err:#}");
                 }
-                let mut running = node.inner.dm_syncs.lock().unwrap();
-                match running.get_mut(&key) {
-                    Some(again) if *again => *again = false,
-                    _ => {
-                        running.remove(&key);
-                        return;
-                    }
+                if !node.inner.dm_syncs.finished(&key) {
+                    return;
                 }
             }
         });
