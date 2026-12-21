@@ -50,6 +50,18 @@ const VideoCodecs = (() => {
     return f === "hev1" ? "hvc1" : f;
   }
 
+  // The share of H.264's bitrate a codec needs for about the same picture.
+  // Our auto ceilings are tuned for realtime H.264; GPU AV1 and H.265
+  // encoders get there with roughly 30-40% and 25-30% fewer bits, so
+  // without this they'd spend the saving on detail few would notice
+  // instead of on everyone's upload. Kept on the safe side of published
+  // hardware-encoder comparisons, so the picture doesn't get worse.
+  const BITRATE_SHARE = { av01: 0.7, hvc1: 0.75 };
+
+  function bitrateShare(codec) {
+    return BITRATE_SHARE[family(codec)] ?? 1;
+  }
+
   // Whether everyone else can decode a codec. `allowed` is the families
   // they all decode, or null when nobody else is in the call.
   function allows(allowed, codec) {
@@ -116,7 +128,7 @@ const VideoCodecs = (() => {
     throw new Error("This system can't encode video (no WebCodecs encoder).");
   }
 
-  return { pickEncoderConfig, decodable, allows, family, candidates };
+  return { pickEncoderConfig, decodable, allows, family, candidates, bitrateShare };
 })();
 
 if (typeof module !== "undefined") module.exports = VideoCodecs;
