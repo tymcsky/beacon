@@ -236,7 +236,12 @@ Built for low latency and low bandwidth:
   so encoding a 1080p screen barely touches the CPU the game is using.
   When a link can't take the full bitrate, the encoder steps down to 75% and
   then 50% of the size instead of smearing blocks at full size, and back up
-  with some margin; only "sharp text" screenshares keep their size.
+  with some margin; only "sharp text" screenshares keep their size. Captured
+  frames are taken on a steady beat at the picked frame rate, so capture
+  timing wobble doesn't cost frames, and encoded frames reach Rust in
+  batches rather than one IPC call each, so the call overhead can't cap the
+  frame rate. Every 10 s the log says what became of each track's frames
+  (captured, encoded, and why any were skipped).
 - **You pick the webcam quality** in Settings, under Video: 360p30 (0.5 Mbps
   ceiling), 480p30 (0.8), 720p30 (1.5, the default), 720p60 (2.5), 1080p30
   (3) or 1080p60 (4.5), and a bitrate limit. It applies right away, also
@@ -272,8 +277,10 @@ Built for low latency and low bandwidth:
   whose link is backed up skip enhancement-layer frames (half frame rate, no
   keyframe needed).
 - **Two sizes of each video.** Beside the full picture the sender encodes a
-  small one (camera 360p at up to 400 kbps, screen 540p at up to 900 kbps;
-  not for "sharp text"), only while someone needs it. Each watcher's app
+  small one (camera 360p at up to 400 kbps, screen 540p at up to 900 kbps,
+  half again for 60 fps; not for "sharp text"), only while someone needs it.
+  The small one keeps the frame rate you picked, so a 60 fps share is 60 fps
+  in a small tile too. Each watcher's app
   says how large it shows the video: a small tile gets the small picture,
   and so does a weak link, so one slow friend no longer lowers the quality
   for everyone. A video that isn't on screen (Beacon minimized, or showing

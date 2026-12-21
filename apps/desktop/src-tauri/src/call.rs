@@ -22,23 +22,19 @@ use beacon_net::{
     Call, CallPeer, LowRendition, MediaSink, MediaState, Node, Rendition, Track, TrackInfo,
     VideoFrame,
 };
-use bytes::Bytes;
 use serde::Serialize;
 use tauri::{
     AppHandle, Emitter, State,
-    ipc::{Channel, InvokeBody, InvokeResponseBody, Request},
+    ipc::{Channel, InvokeResponseBody},
 };
 
 use crate::{CmdResult, err, server_id};
 
 mod events;
+pub mod outgoing;
 pub mod soundboard;
 
 pub use events::emit_event;
-
-/// Header of a video frame from the webview: track, flags, temporal layer,
-/// timestamp (µs, little endian).
-const OUT_HEADER: usize = 11;
 
 /// The call we are in, from the app's side.
 struct Active {
@@ -626,37 +622,6 @@ pub fn set_video_size(
     let peer = self::peer_id(&peer_id)?;
     let t = self::track(&track)?;
     with_call(&app, |a| a.call.set_video_size(peer, t, height))
-}
-
-/// One encoded frame from the webview, as a raw body.
-#[tauri::command]
-pub async fn video_frame(app: State<'_, CallApp>, request: Request<'_>) -> CmdResult<()> {
-    let InvokeBody::Raw(body) = request.body() else {
-        return Err("expected a binary body".into());
-    };
-    if body.len() <= OUT_HEADER {
-        return Err("frame too short".into());
-    }
-    let track = match body[0] {
-        0 => Track::Camera,
-        1 => Track::Screen,
-        _ => return Err("bad track".into()),
-    };
-    let frame = VideoFrame {
-        track,
-        rendition: if body[1] & 2 != 0 {
-            Rendition::Low
-        } else {
-            Rendition::Full
-        },
-        keyframe: body[1] & 1 != 0,
-        layer: body[2],
-        timestamp_us: u64::from_le_bytes(body[3..11].try_into().unwrap()),
-        data: Bytes::copy_from_slice(&body[OUT_HEADER..]),
-    };
-    let call = with_call(&app, |a| a.call.clone())?;
-    call.send_video(frame);
-    Ok(())
 }
 
 #[tauri::command]
