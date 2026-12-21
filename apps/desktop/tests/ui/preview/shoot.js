@@ -1,0 +1,95 @@
+// Photographs the UI in a plain Chromium, with mock-tauri.js standing in for
+// the Rust side, so a UI change can be reviewed without building the app.
+//
+//   node apps/desktop/tests/ui/preview/shoot.js [out-dir] [scene ...]
+//
+// Needs Playwright (`npm i -g playwright` or any copy `require` can find);
+// it is not one of this package's dependencies because `npm run check`
+// doesn't need a browser. Scenes are listed in SCENES below.
+
+const path = require("node:path");
+const fs = require("node:fs");
+const { chromium } = require("playwright");
+
+const UI = path.resolve(__dirname, "../../../ui");
+const MOCK = fs.readFileSync(path.join(__dirname, "mock-tauri.js"), "utf8");
+
+// A photo for every media hash: a soft gradient picked from the hash, so
+// avatars, server icons and attachments all look different.
+function photo(hash) {
+  let h = 0;
+  for (const c of hash) h = (h * 31 + c.charCodeAt(0)) % 360;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 160 90">
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="hsl(${h} 70% 55%)"/><stop offset="1" stop-color="hsl(${(h + 60) % 360} 70% 30%)"/>
+</linearGradient></defs><rect width="160" height="90" fill="url(#g)"/>
+<circle cx="120" cy="30" r="18" fill="hsl(${(h + 30) % 360} 80% 75% / .5)"/>
+<path d="M0 90 L50 45 L80 70 L110 40 L160 90 Z" fill="hsl(${h} 40% 15% / .6)"/></svg>`;
+}
+
+// Each scene opens the app in some state, then does a few clicks.
+const SCENES = {
+  "chat": async () => {},
+  "chat-dm": async (page) => page.click(".server.dm >> nth=0"),
+  "dm-request": async (page) => page.click(".server.dm >> nth=1"),
+  "status-menu": async (page) => page.click("#me-status-btn"),
+  "search": async (page) => {
+    await page.click("#open-search");
+    await page.keyboard.type("tonight");
+    await page.keyboard.press("Enter");
+  },
+  "pins": async (page) => page.click("#open-pins"),
+  "member-menu": async (page) => page.click(".member-list .member >> nth=2"),
+  "invite": async (page) => page.click("#invite"),
+  "new-beacon": async (page) => page.click("#add-server"),
+  "new-message": async (page) => page.keyboard.press("Control+K"),
+  "settings": async (page) => page.click("#me"),
+  "server-settings": async (page) => page.click("#server-options"),
+  "call-lobby": async (page) => setView(page, "call"),
+  "in-call": { scene: { inCall: true }, run: async (page) => setView(page, "call") },
+  "soundboard": { scene: { inCall: true }, run: async (page) => (await setView(page, "call"), page.click("#sb-toggle")) },
+  "call-settings": { scene: { inCall: true }, run: async (page) => (await setView(page, "call"), page.click('.ctrl[data-ctrl="settings"]')) },
+  "update": { scene: { update: true }, run: async () => {} },
+};
+
+async function data(page, key) {
+  return page.evaluate((k) => k.split(".").reduce((o, p) => o[p], window.__mockData), key);
+}
+
+async function setView(page, view) {
+  await page.evaluate((v) => localStorage.setItem("beacon.view", v), view);
+  await page.reload();
+  await page.waitForTimeout(600);
+}
+
+async function shoot(browser, name, out, size) {
+  const def = SCENES[name];
+  const { scene = {}, run } = typeof def === "function" ? { run: def } : def;
+  const page = await browser.newPage({ viewport: size, deviceScaleFactor: 1 });
+  page.on("pageerror", (e) => console.error(`[${name}] ${e.message}`));
+  await page.addInitScript(`window.__BEACON_SCENE__ = ${JSON.stringify(scene)};\n${MOCK}`);
+  await page.route(/^http:\/\/beacon-media\.localhost\//, (route) => {
+    const hash = new URL(route.request().url()).pathname.slice(1);
+    route.fulfill({ contentType: "image/svg+xml", body: photo(hash || "0") });
+  });
+  await page.goto("file://" + path.join(UI, "index.html"));
+  await page.waitForTimeout(600);
+  await run(page);
+  await page.waitForTimeout(400);
+  const file = path.join(out, `${name}${size.width < 1000 ? "-narrow" : ""}.png`);
+  await page.screenshot({ path: file });
+  await page.close();
+  return file;
+}
+
+(async () => {
+  const [out = "ui-preview", ...names] = process.argv.slice(2);
+  fs.mkdirSync(out, { recursive: true });
+  const browser = await chromium.launch();
+  const sizes = [{ width: 1440, height: 900 }];
+  if (process.env.NARROW) sizes.push({ width: 900, height: 700 });
+  for (const name of names.length ? names : Object.keys(SCENES)) {
+    for (const size of sizes) console.log(await shoot(browser, name, out, size));
+  }
+  await browser.close();
+})();
