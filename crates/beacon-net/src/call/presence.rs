@@ -69,18 +69,28 @@ pub(crate) struct PresenceEntry {
 }
 
 impl Node {
-    /// Who is in `server`'s call, by announcement, us included.
+    /// Who is in `server`'s call, us included: everyone who announced it,
+    /// and, while we are in it, everyone connected to us in it.
     pub fn call_presence(&self, server: ServerId) -> Vec<CallPeer> {
         let mut peers = self.present_peers(server);
-        if self.call().is_some_and(|c| c.server() == server) {
-            peers.insert(
-                0,
-                CallPeer {
-                    id: self.id(),
-                    name: self.display_name().unwrap_or_default(),
-                },
-            );
+        let Some(call) = self.call().filter(|c| c.server() == server) else {
+            return peers;
+        };
+        // A call link is only accepted from someone in this same call, so it
+        // counts even when their announcements stop reaching us. Otherwise
+        // the call shows them while the list of who's in it doesn't.
+        for peer in call.0.linked_peers() {
+            if !peers.iter().any(|p| p.id == peer.id) {
+                peers.push(peer);
+            }
         }
+        peers.insert(
+            0,
+            CallPeer {
+                id: self.id(),
+                name: self.display_name().unwrap_or_default(),
+            },
+        );
         peers
     }
 
@@ -230,6 +240,37 @@ impl Node {
         }
         for server in changed {
             self.emit_presence(server);
+        }
+    }
+}
+
+impl CallState {
+    /// Everyone we have a call link to, longest connected first.
+    fn linked_peers(&self) -> Vec<CallPeer> {
+        let mut links: Vec<_> = self
+            .links
+            .lock()
+            .unwrap()
+            .values()
+            .map(|l| {
+                let name = l.shared.name.lock().unwrap().clone();
+                (
+                    l.shared.up_since,
+                    CallPeer {
+                        id: l.shared.id,
+                        name,
+                    },
+                )
+            })
+            .collect();
+        links.sort_by_key(|(since, _)| *since);
+        links.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// Tells the app who is in the call, after a link came up or went down.
+    pub(super) fn links_changed(&self) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.node().emit_presence(self.server);
         }
     }
 }

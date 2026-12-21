@@ -1041,6 +1041,7 @@ impl CallState {
         info!(peer = %peer.fmt_short(), canonical, "call link up");
         if !rejoined {
             self.emit(CallEvent::PeerJoined { peer, name });
+            self.links_changed();
         }
         self.emit(CallEvent::PeerLink {
             peer,
@@ -1061,6 +1062,7 @@ impl CallState {
             info!(peer = %peer.fmt_short(), "call link down");
             self.wants.lock().unwrap().retain(|(p, _), _| *p != peer);
             self.emit(CallEvent::PeerLeft { peer });
+            self.links_changed();
             self.update_audio_loss();
             self.update_bitrates();
         }

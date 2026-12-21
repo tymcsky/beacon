@@ -198,6 +198,9 @@ topic (signed, repeated every 15 s), so everyone sees who is in the call
 before joining. People in the call form a full mesh of direct iroh QUIC
 connections over the `beacon/call/0` ALPN: for a group of friends that is
 lower latency than routing through anyone, and iroh hole-punches each pair.
+While you're in the call, anyone connected to you in it is listed as in it
+too, so the list beside the call always matches the people on screen, even
+if some of their announcements get lost on the way.
 
 Closing the window keeps Beacon, and the call, running in the tray (the
 hidden icons by the clock on Windows). Left-click the icon to open Beacon;
