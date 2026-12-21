@@ -46,7 +46,7 @@ impl CallState {
             .collect();
         {
             let mut forwarding = self.relay.forwarding.lock().unwrap();
-            if !self.relay.enabled() || peers.is_empty() {
+            if peers.is_empty() {
                 forwarding.remove(&origin.id);
             } else {
                 info!(origin = %origin.id.fmt_short(), peers = peers.len(), "forwarding a screen");

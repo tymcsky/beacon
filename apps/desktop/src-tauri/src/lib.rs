@@ -812,7 +812,6 @@ pub fn run() {
             call::outgoing::video_frames,
             call::set_low_rendition,
             call::set_upload_limit,
-            call::relay::set_share_relay,
             call::set_video_size,
             call::watch,
             call::request_keyframe,

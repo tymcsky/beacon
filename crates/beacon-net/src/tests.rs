@@ -2215,7 +2215,7 @@ async fn a_left_server_is_not_heard_from_again() {
     b.shutdown().await.unwrap();
 }
 
-/// With three friends watching a screen and the relay on, the sharer sends
+/// With three friends watching a screen, the sharer sends
 /// the full picture to one of them, which forwards it to the other two.
 /// When that friend leaves, the others get it straight from the sharer
 /// again.
@@ -2238,12 +2238,10 @@ async fn screen_goes_through_a_friend() {
         .join_call(server.id, Arc::new(Collect::default()))
         .await
         .unwrap();
-    a_call.set_share_relay(true);
     let mut calls = vec![];
     for w in &watchers {
         let sink = Arc::new(Collect::default());
         let call = w.join_call(server.id, sink.clone()).await.unwrap();
-        call.set_share_relay(true);
         calls.push((call, sink));
     }
     wait_until("everyone linked", || {
