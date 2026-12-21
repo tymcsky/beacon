@@ -73,6 +73,8 @@ async function shoot(browser, name, out, size) {
   const { scene = {}, run } = typeof def === "function" ? { run: def } : def;
   const page = await browser.newPage({ viewport: size, deviceScaleFactor: 1 });
   page.on("pageerror", (e) => console.error(`[${name}] ${e.message}`));
+  // The same moment every run, so two runs' pictures can be compared.
+  await page.clock.setFixedTime(new Date("2026-12-18T19:30:00"));
   await page.addInitScript(`window.__BEACON_SCENE__ = ${JSON.stringify(scene)};\n${MOCK}`);
   await page.route(/^http:\/\/beacon-media\.localhost\//, (route) => {
     const hash = new URL(route.request().url()).pathname.slice(1);
