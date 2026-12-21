@@ -32,6 +32,7 @@ use tauri::{
 use crate::{CmdResult, err, server_id};
 
 mod events;
+pub mod soundboard;
 
 pub use events::emit_event;
 
@@ -95,6 +96,7 @@ pub struct CallApp {
     screen_volumes: Mutex<HashMap<PublicKey, f32>>,
     /// Where received video goes: the webview's decoders.
     video_out: Arc<Mutex<Option<Channel<InvokeResponseBody>>>>,
+    sounds: soundboard::Soundboard,
 }
 
 struct Sink {

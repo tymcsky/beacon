@@ -42,6 +42,8 @@ pub enum Error {
     BadMedia(&'static str),
     #[error("invalid signature")]
     BadSignature,
+    #[error("sound is invalid: {0}")]
+    BadSound(&'static str),
     #[error("invalid id: {0}")]
     BadId(String),
     #[error("decode error: {0}")]
@@ -106,6 +108,12 @@ hex_id!(
     BlobHash,
     32
 );
+
+mod sound;
+pub use sound::{
+    MAX_SOUND_BYTES, MAX_SOUND_MS, MAX_SOUND_NAME_CHARS, MAX_SOUNDS, NewSound, Sound, SoundId,
+    SoundRemoval,
+};
 
 /// A small preview image of an attachment, made by the sender, so peers can
 /// show the feed without fetching full-size photos and videos.

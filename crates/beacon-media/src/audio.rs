@@ -305,6 +305,21 @@ impl AudioEngine {
         mixer.screen_volumes.insert(peer, volume.clamp(0.0, 2.0));
     }
 
+    /// Plays a soundboard clip (48 kHz mono samples) for us alone.
+    pub fn play_clip(&self, pcm: Arc<[f32]>) {
+        self.shared.mixer.lock().unwrap().clips.start(pcm);
+    }
+
+    /// Sets the volume of every soundboard clip, 0.0 (muted) to 2.0.
+    pub fn set_clip_volume(&self, volume: f32) {
+        self.shared.mixer.lock().unwrap().clips.volume = volume.clamp(0.0, 2.0);
+    }
+
+    /// Stops every soundboard clip playing now.
+    pub fn stop_clips(&self) {
+        self.shared.mixer.lock().unwrap().clips.stop();
+    }
+
     /// Forgets a speaker who left.
     pub fn remove_peer(&self, peer: &PublicKey) {
         let mut mixer = self.shared.mixer.lock().unwrap();

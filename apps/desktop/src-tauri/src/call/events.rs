@@ -136,6 +136,10 @@ pub fn emit_event(handle: &AppHandle, app: &CallApp, event: CallEvent) -> tauri:
             tracing::info!(percent, "voice FEC tuned for listeners' loss");
             Ok(())
         }
+        CallEvent::Sound { peer, sound } => {
+            super::soundboard::on_remote_sound(handle, app, peer, sound);
+            Ok(())
+        }
         CallEvent::Ended { server } => {
             let mut active = app.active.lock().unwrap();
             if active.as_ref().is_some_and(|a| a.call.server() == server) {

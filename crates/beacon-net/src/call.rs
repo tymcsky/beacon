@@ -66,6 +66,7 @@ use tracing::info;
 
 mod control;
 mod presence;
+mod soundboard;
 
 use control::{Control, control_reader, control_writer, read_control, write_control};
 pub(crate) use presence::{Presence, PresenceEntry, presence_loop};
@@ -356,6 +357,11 @@ pub enum CallEvent {
     Ended {
         server: ServerId,
     },
+    /// Someone in the call played a sound from the board.
+    Sound {
+        peer: PublicKey,
+        sound: beacon_core::Sound,
+    },
 }
 
 /// How good a link is overall, for a quick glance.
@@ -430,6 +436,7 @@ impl Node {
             wants: Mutex::new(HashMap::new()),
             keyframe_asked: Default::default(),
             audio_loss: Mutex::new(None),
+            sounds: Default::default(),
             tasks: Mutex::new(Vec::new()),
             rt: self.inner.rt.clone(),
         });
@@ -579,6 +586,7 @@ pub(crate) struct CallState {
     keyframe_asked: [[Mutex<Option<Instant>>; 2]; 2],
     /// Voice loss last given to the app.
     audio_loss: Mutex<Option<u8>>,
+    sounds: soundboard::CallSounds,
     tasks: Mutex<Vec<AbortOnDropHandle<()>>>,
     rt: tokio::runtime::Handle,
 }

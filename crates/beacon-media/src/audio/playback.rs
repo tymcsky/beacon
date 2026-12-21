@@ -42,6 +42,8 @@ pub(super) struct Mixer {
     /// volumes, and it never counts as speaking.
     pub(super) screens: HashMap<PublicKey, PeerAudio>,
     pub(super) screen_volumes: HashMap<PublicKey, f32>,
+    /// Soundboard clips playing now.
+    pub(super) clips: Clips,
     frame: Vec<f32>,
     pos: usize,
 }
@@ -109,6 +111,7 @@ impl Mixer {
                 *o += s as f32 * gain;
             }
         }
+        self.clips.mix_into(&mut self.frame);
         // Soft clip, so several loud friends at once don't crackle.
         for s in self.frame.iter_mut() {
             if s.abs() > 0.8 {
@@ -130,6 +133,59 @@ impl Mixer {
         let s = self.frame[self.pos];
         self.pos += 1;
         s
+    }
+}
+
+/// Most soundboard clips that play at once; another one replaces the oldest.
+const MAX_PLAYING_CLIPS: usize = 4;
+
+/// Soundboard clips being played, with one volume for all of them.
+pub(super) struct Clips {
+    /// Each clip and how far into it playback is. Finished ones are only
+    /// dropped when the next one starts, off the audio thread, so the
+    /// output callback never frees memory.
+    playing: Vec<(Arc<[f32]>, usize)>,
+    pub(super) volume: f32,
+}
+
+impl Default for Clips {
+    fn default() -> Self {
+        Clips {
+            playing: Vec::with_capacity(MAX_PLAYING_CLIPS + 1),
+            volume: 1.0,
+        }
+    }
+}
+
+impl Clips {
+    /// Starts a clip of 48 kHz mono samples.
+    pub(super) fn start(&mut self, pcm: Arc<[f32]>) {
+        self.playing.retain(|(pcm, pos)| *pos < pcm.len());
+        if self.playing.len() >= MAX_PLAYING_CLIPS {
+            self.playing.remove(0);
+        }
+        self.playing.push((pcm, 0));
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.playing.clear();
+    }
+
+    fn mix_into(&mut self, frame: &mut [f32]) {
+        if self.volume <= 0.0 {
+            // Muted: skip ahead, so unmuting doesn't replay old clips.
+            for (pcm, pos) in &mut self.playing {
+                *pos = (*pos + frame.len()).min(pcm.len());
+            }
+            return;
+        }
+        for (pcm, pos) in &mut self.playing {
+            let end = (*pos + frame.len()).min(pcm.len());
+            for (o, &s) in frame.iter_mut().zip(&pcm[*pos..end]) {
+                *o += s * self.volume;
+            }
+            *pos = end;
+        }
     }
 }
 
@@ -277,5 +333,37 @@ mod tests {
         mixer.screen_volumes.insert(a, 0.0);
         let muted = run(&mut mixer, 30);
         assert!(muted < 0.01, "muted peak {muted}");
+    }
+
+    #[test]
+    fn clips_play_at_their_volume_and_end() {
+        let mut mixer = Mixer::default();
+        let clip: Arc<[f32]> = vec![0.25; FRAME_SAMPLES + 100].into();
+        mixer.clips.start(clip.clone());
+        mixer.clips.volume = 2.0;
+        let first: Vec<f32> = (0..FRAME_SAMPLES).map(|_| mixer.next_sample()).collect();
+        assert!(first.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+        let second: Vec<f32> = (0..FRAME_SAMPLES).map(|_| mixer.next_sample()).collect();
+        assert!(second[..100].iter().all(|&s| (s - 0.5).abs() < 1e-6));
+        assert!(second[100..].iter().all(|&s| s == 0.0), "clip ended");
+        // At most a few at once: the oldest gives way.
+        for _ in 0..MAX_PLAYING_CLIPS + 2 {
+            mixer.clips.start(clip.clone());
+        }
+        assert_eq!(mixer.clips.playing.len(), MAX_PLAYING_CLIPS);
+    }
+
+    #[test]
+    fn muted_clips_are_silent_and_skipped() {
+        let mut mixer = Mixer::default();
+        mixer.clips.volume = 0.0;
+        mixer.clips.start(vec![0.25; FRAME_SAMPLES * 2].into());
+        let peak = (0..FRAME_SAMPLES)
+            .map(|_| mixer.next_sample().abs())
+            .fold(0f32, f32::max);
+        assert_eq!(peak, 0.0);
+        mixer.clips.volume = 1.0;
+        let after: Vec<f32> = (0..FRAME_SAMPLES).map(|_| mixer.next_sample()).collect();
+        assert!(after.iter().all(|&s| s > 0.2), "picks up where it would be");
     }
 }
