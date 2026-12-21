@@ -591,14 +591,14 @@ const CallUI = (() => {
   function updateShareNote() {
     const preset = SHARE_PRESETS[$("share-quality").value] || SHARE_PRESETS[DEFAULT_SHARE];
     const choice = $("share-bitrate").value;
-    const bps = choice === "auto" ? preset.bps : Number(choice);
+    const bps = choice === "auto" ? VideoSend.autoCeiling(preset.bps) : Number(choice);
     const watchers = st.peers.size;
     let note = `Up to ${mbps(bps)} of upload per friend watching. Peer-to-peer means each watcher gets their own copy`;
     note += watchers > 1 ? `, so ${watchers} watching can use up to ${mbps(bps * watchers)}.` : ".";
     note += " Beacon lowers it for anyone whose connection can't keep up, and sends nothing to people who aren't watching.";
-    if (choice !== "auto" && bps > preset.bps * 1.5) {
-      note += ` That's well above the ${mbps(preset.bps)} this quality needs, so most of it buys little.`;
-    } else if (choice !== "auto" && bps < preset.bps * 0.5) {
+    if (choice !== "auto" && bps > VideoSend.autoCeiling(preset.bps) * 1.5) {
+      note += ` That's well above the ${mbps(VideoSend.autoCeiling(preset.bps))} this quality needs, so most of it buys little.`;
+    } else if (choice !== "auto" && bps < VideoSend.autoCeiling(preset.bps) * 0.5) {
       note += ` That's tight for this quality: expect blur in fast motion.`;
     }
     $("share-note").textContent = note;
@@ -752,9 +752,9 @@ const CallUI = (() => {
   function updateCameraNote() {
     const { quality, bitrate } = cameraChoice();
     const preset = CAMERA_PRESETS[quality];
-    const bps = bitrate === "auto" ? preset.bps : Number(bitrate);
+    const bps = bitrate === "auto" ? VideoSend.autoCeiling(preset.bps) : Number(bitrate);
     let note = `Up to ${mbps(bps)} of upload per friend watching. Beacon lowers it when a connection can't keep up.`;
-    if (bps < preset.bps * 0.5) note += " That's tight for this quality: expect blur when you move.";
+    if (bps < VideoSend.autoCeiling(preset.bps) * 0.5) note += " That's tight for this quality: expect blur when you move.";
     note += " If your camera can't do this quality, it uses the closest it can.";
     $("camera-note").textContent = note;
   }

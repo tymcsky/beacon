@@ -62,6 +62,33 @@ const VideoCodecs = (() => {
     return BITRATE_SHARE[family(codec)] ?? 1;
   }
 
+  // The newer codec families this GPU encodes, best first, once probed:
+  // settings notes use it to quote the upload a share will really take.
+  let gpuEncodes = [];
+
+  async function probeEncoders() {
+    const out = [];
+    for (const base of newCodecsFor(1920, 1080, 60)) {
+      const config = { ...base, width: 1920, height: 1080, framerate: 60, bitrate: 4_000_000 };
+      try {
+        const res = await VideoEncoder.isConfigSupported({ ...config, hardwareAcceleration: "prefer-hardware" });
+        if (res.supported) out.push(family(base.codec));
+      } catch {
+        // not this one
+      }
+    }
+    gpuEncodes = out;
+    return out;
+  }
+
+  // The bitrate share (see bitrateShare) a new track will most likely get:
+  // the best codec our GPU encodes that everyone else decodes. `encodes`
+  // defaults to what probeEncoders found.
+  function likelyShare(allowed, encodes = gpuEncodes) {
+    const best = encodes.find((f) => allows(allowed, f));
+    return best ? bitrateShare(best) : 1;
+  }
+
   // Whether everyone else can decode a codec. `allowed` is the families
   // they all decode, or null when nobody else is in the call.
   function allows(allowed, codec) {
@@ -128,7 +155,7 @@ const VideoCodecs = (() => {
     throw new Error("This system can't encode video (no WebCodecs encoder).");
   }
 
-  return { pickEncoderConfig, decodable, allows, family, candidates, bitrateShare };
+  return { pickEncoderConfig, decodable, allows, family, candidates, bitrateShare, probeEncoders, likelyShare };
 })();
 
 if (typeof module !== "undefined") module.exports = VideoCodecs;
