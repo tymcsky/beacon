@@ -1003,6 +1003,48 @@ async fn restarted_caller_gets_back_in() {
     crashes.shutdown().await.unwrap();
 }
 
+/// Someone connected to us in the call shows in the list of who's in it,
+/// even when their announcements stop reaching us. The call view used to
+/// show a friend the list said wasn't there.
+#[tokio::test(flavor = "multi_thread")]
+async fn linked_caller_counts_as_present() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (node(&dir, "a").await, node(&dir, "b").await);
+    let server = a.create_server("squad").await.unwrap();
+    let mut rx = a.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut rx, server.id).await;
+    let a_call = a
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    let b_call = b
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    wait_until("the link", || {
+        a_call.peers().len() == 1 && b_call.peers().len() == 1
+    })
+    .await;
+
+    // B's announcements are lost on the way, as when gossip drops them.
+    a.inner.presence.lock().unwrap().remove(&server.id);
+    let shown: Vec<_> = a.call_presence(server.id).iter().map(|p| p.id).collect();
+    assert_eq!(shown, vec![a.id(), b.id()]);
+
+    // Once the link is gone, nothing keeps B in the list.
+    b.leave_call();
+    wait_until("b out of the list", || {
+        a.call_presence(server.id).len() == 1
+    })
+    .await;
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
 /// A camera turned on after minutes of only voice shows at once. Congestion
 /// control used to take the little that voice needs for all the link can
 /// carry, and then paced the video out at that.
