@@ -298,6 +298,31 @@ immediately, even mid-call, and fall back to the system default if a device
 is unplugged. Each person's tile has a volume slider (0-200%) and a "mute for
 you" button that only changes what you hear, remembered per person.
 
+### Soundboard
+
+The music note in the call controls opens the server's soundboard: short
+sounds anyone in the server can add, and anyone in the call can play for
+everyone. Keys 1-9 play the first nine while it's open.
+
+- **Adding a sound**: pick any audio (or video) file the app can play. It
+  is decoded to 48 kHz mono, silence at the ends is trimmed, the level is
+  evened out (peak about -6 dBFS, so it sits under voices), and it is
+  encoded as music-mode Opus. Sounds are at most 5 seconds and 64 KB, a
+  board holds at most 48, and names are up to 32 characters.
+- **Sync**: each sound is a signed record in the server's feed, naming its
+  clip's BLAKE3 hash, so the board syncs like chat history. Clips travel
+  peer to peer like photos and are fetched as you join a call. A sound's id
+  is derived from its author and clip, so nobody can replace someone else's
+  sound. Its author or the server's owner can remove it for everyone.
+- **Playing** sends a few bytes on the call's control stream naming the
+  sound; each app plays its own copy through the native mixer (so echo
+  cancellation hears it too), at most four at once. Each person may play
+  four in a row and then about one a second, counted by every listener.
+- **Only for you**: the board has its own volume (0-200%) and mute, and
+  muting someone in the call also mutes their sounds. A note at the top of
+  the call says who played what.
+- Older versions skip the new records and messages.
+
 ### Push to talk and key clicks
 
 Settings has an input mode: voice activity (the default) or push to talk.
