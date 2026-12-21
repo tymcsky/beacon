@@ -30,6 +30,7 @@ cargo fmt --all                                   # format
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace                            # all tests
 cargo test -p beacon-net                          # one crate
+node --test "apps/desktop/tests/ui/*.test.js"     # UI logic tests (no browser)
 cd apps/desktop/src-tauri && cargo tauri dev      # run the app
 BEACON_DB=/tmp/alice.db cargo tauri dev           # second local identity
 ```
