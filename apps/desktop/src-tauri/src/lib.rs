@@ -24,6 +24,7 @@ mod identity;
 mod logs;
 mod media;
 mod overlay;
+mod people;
 mod photos;
 mod presence;
 mod ptt;
@@ -459,7 +460,7 @@ async fn send_message(
 
 /// Someone's online status, for the members list.
 #[derive(Serialize, Clone)]
-struct StatusDto {
+pub(crate) struct StatusDto {
     id: String,
     /// "online", "idle" or "dnd".
     availability: &'static str,
@@ -468,7 +469,7 @@ struct StatusDto {
 }
 
 impl StatusDto {
-    fn new(peer: beacon_core::PublicKey, s: beacon_net::PeerStatus) -> Self {
+    pub(crate) fn new(peer: beacon_core::PublicKey, s: beacon_net::PeerStatus) -> Self {
         Self {
             id: peer.to_string(),
             availability: presence::availability_name(s.availability),
@@ -770,6 +771,7 @@ pub fn run() {
             send_message,
             list_dms,
             open_dm,
+            people::people,
             close_dm,
             allow_dm,
             decline_dm,

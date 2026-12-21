@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="styles.css" />
   <link rel="stylesheet" href="call-layout.css" />
   <link rel="stylesheet" href="soundboard.css" />
+  <link rel="stylesheet" href="new-message.css" />
   <link rel="stylesheet" href="themes.css" />
   <script src="themes.js"></script>
 </head>
@@ -294,6 +295,23 @@
 
   <div id="error" class="toast" role="alert" hidden></div>
   <div id="notice" class="toast info" role="status" hidden></div>
+
+  <!-- Search everyone from your Beacons and message them (Ctrl+K). -->
+  <dialog id="new-message" class="new-message" aria-labelledby="new-message-title">
+    <h2 id="new-message-title">New message</h2>
+    <p class="muted">Everyone from your Beacons.</p>
+    <div class="nm-search">
+      <svg class="icon sm"><use href="#i-search"/></svg>
+      <input id="new-message-search" type="search" placeholder="Search people" aria-label="Search people"
+        role="combobox" aria-controls="new-message-list" aria-expanded="true" autocomplete="off" maxlength="64" />
+    </div>
+    <ul id="new-message-list" class="nm-list" role="listbox" aria-label="People"></ul>
+    <div class="nm-keys" aria-hidden="true">
+      <span><kbd>↑</kbd> <kbd>↓</kbd> choose</span>
+      <span><kbd>Enter</kbd> message</span>
+      <span><kbd>Ctrl</kbd> <kbd>K</kbd> open from anywhere</span>
+    </div>
+  </dialog>
 
   <dialog id="add-dialog">
     <form method="dialog" id="create-form">
@@ -735,6 +753,8 @@
     <div id="lightbox-caption" class="lightbox-caption"></div>
   </dialog>
 
+  <!-- Before main.js, which puts its button in the sidebar. -->
+  <script src="new-message.js"></script>
   <script src="main.js"></script>
   <script src="window-controls.js"></script>
   <script src="media.js"></script>
