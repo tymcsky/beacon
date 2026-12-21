@@ -275,7 +275,7 @@ function renderDms(list) {
     if (state.requests.length) return;
     const hint = document.createElement("p");
     hint.className = "dm-hint";
-    hint.textContent = "Add a friend, or message someone from a beacon's member list.";
+    hint.textContent = "Add a friend to message them. You can add people from a beacon's member list too.";
     list.append(hint);
     return;
   }
@@ -293,7 +293,9 @@ function renderDms(list) {
       name.append(note);
     }
     b.append(newAvatar(f.id, f.name), name);
-    b.addEventListener("click", () => openDm(f.id));
+    b.addEventListener("click", () =>
+      f.pending ? showNotice(`You can message ${f.name} once they accept your friend request`) : openDm(f.id),
+    );
     quietEls.push(b);
   }
   for (const d of state.dms) {
@@ -321,6 +323,23 @@ const isFriend = (id) => state.friends.some((f) => f.id === id && !f.pending);
 const isAsked = (id) => state.friends.some((f) => f.id === id && f.pending);
 // They asked us and we haven't answered.
 const hasAskedUs = (id) => state.requests.some((r) => r.id === id);
+
+// A small tag saying whether someone is a friend, or on the way to being one.
+function friendTag(id) {
+  const [text, cls, title] = isFriend(id)
+    ? ["Friend", "", "You're friends"]
+    : hasAskedUs(id)
+      ? ["Wants to be friends", " asked", "They sent you a friend request"]
+      : isAsked(id)
+        ? ["Request sent", " pending", "Waiting for them to accept your friend request"]
+        : [];
+  if (!text) return null;
+  const tag = document.createElement("span");
+  tag.className = "friend-tag" + cls;
+  tag.textContent = text;
+  tag.title = title;
+  return tag;
+}
 
 // What the friend button does for someone, and what it says.
 function friendAction(id, name) {
@@ -528,6 +547,7 @@ function renderView() {
   }
   $("app").classList.toggle("view-call", !!s && state.view === "call");
   $("app").classList.toggle("view-chat", !s || state.view === "chat");
+  renderMembersToggle();
 }
 
 function addServer(s) {
@@ -564,18 +584,33 @@ function renderHeader() {
     );
     $("online").classList.remove("live");
     for (const id of ["invite", "server-options"]) $(id).disabled = true;
-    for (const id of ["message-input", "send", "attach"]) $(id).disabled = false;
+    // Only friends can message each other: anyone else gets a way to become one.
+    const canWrite = isFriend(d.peer_id);
+    for (const id of ["message-input", "send", "attach"]) $(id).disabled = !canWrite;
     $("message-input").placeholder = `Message ${d.name}`;
     $("stage").hidden = true;
     $("empty").hidden = true;
     $("messages").hidden = false;
-    $("composer").hidden = false;
+    $("composer").hidden = !canWrite;
+    $("dm-locked").hidden = canWrite;
+    if (!canWrite) {
+      const kind = friendAction(d.peer_id, d.name).kind;
+      const [text, action] = {
+        accept: [`${d.name} wants to be friends. Accept to message each other.`, "Accept"],
+        cancel: [`You can message ${d.name} once they accept your friend request.`, "Cancel request"],
+        add: [`You can only message friends. Add ${d.name} as a friend to keep talking.`, "Add as a friend"],
+      }[kind] ?? ["", ""];
+      $("dm-locked-text").textContent = text;
+      $("dm-locked-action").textContent = action;
+      $("dm-locked-action").className = "btn sm " + (kind === "cancel" ? "ghost" : "primary");
+    }
     $("app").classList.remove("no-server");
     $("members").hidden = true;
     return;
   }
   $("server-name").removeAttribute("title");
   $("dm-note").hidden = true;
+  $("dm-locked").hidden = true;
   const s = currentServer();
   $("server-name").textContent = s ? s.name : "Welcome to Beacon";
   avatar($("server-avatar"), s?.id ?? "", s?.name ?? "");
@@ -884,9 +919,14 @@ function renderMembers() {
     text.className = "member-text";
     const name = document.createElement("div");
     name.className = "member-name";
-    name.textContent = p.name;
     name.title = id;
-    if (twins.has(id)) name.append(" ", idTag(id));
+    const nameText = document.createElement("span");
+    nameText.className = "member-name-text";
+    nameText.textContent = p.name;
+    name.append(nameText);
+    if (twins.has(id)) name.append(idTag(id));
+    const tag = me ? null : friendTag(id);
+    if (tag) name.append(tag);
     const sub = document.createElement("div");
     sub.className = "member-sub";
     const line = statusLine(st);
@@ -905,7 +945,7 @@ function renderMembers() {
     if (!me) {
       const actions = document.createElement("span");
       actions.className = "member-actions";
-      actions.append(friendButton(id, p.name), messageButton(id, p.name));
+      actions.append(memberButton(id, p.name));
       li.append(actions);
       li.tabIndex = 0;
       li.dataset.id = id;
@@ -949,7 +989,9 @@ function openMemberMenu(li, id, name) {
   fb.classList.toggle("on", act.kind === "remove" || act.kind === "cancel");
   fb.classList.toggle("accept", act.kind === "accept");
   fb.querySelector("span").textContent = act.short;
-  menu.querySelector('[data-action="message"] span').textContent = `Message ${name}`;
+  const mb = menu.querySelector('[data-action="message"]');
+  mb.hidden = !isFriend(id);
+  mb.querySelector("span").textContent = `Message ${name}`;
   menu.hidden = false;
   // To the left of the members list, level with the person, kept on screen.
   const r = li.getBoundingClientRect();
@@ -999,6 +1041,12 @@ function friendButton(id, name) {
   return b;
 }
 
+// Friends get a message button; everyone else a friend button (add, accept,
+// or cancel the request), since only friends can message each other.
+function memberButton(id, name) {
+  return isFriend(id) ? messageButton(id, name) : friendButton(id, name);
+}
+
 // A button that opens a direct message conversation with someone.
 function messageButton(id, name) {
   const b = document.createElement("button");
@@ -1014,11 +1062,21 @@ function messageButton(id, name) {
   return b;
 }
 
-$("toggle-members").addEventListener("click", () => {
-  const shown = !$("app").classList.toggle("no-members");
+// The text chat and the call each remember whether the members list shows.
+const membersKey = () => (state.view === "call" ? "beacon.members.call" : "beacon.members");
+
+function renderMembersToggle() {
+  const shown = localStorage.getItem(membersKey()) !== "0";
+  $("app").classList.toggle("no-members", !shown);
   $("toggle-members").setAttribute("aria-pressed", String(shown));
   $("toggle-members").title = shown ? "Hide members" : "Show members";
-  localStorage.setItem("beacon.members", shown ? "1" : "0");
+  $("toggle-members").setAttribute("aria-label", $("toggle-members").title);
+}
+
+$("toggle-members").addEventListener("click", () => {
+  const shown = $("app").classList.contains("no-members");
+  localStorage.setItem(membersKey(), shown ? "1" : "0");
+  renderMembersToggle();
 });
 
 $("composer").addEventListener("submit", safe(async (e) => {
@@ -1189,9 +1247,7 @@ function renderSettings(info) {
     li.append(newAvatar(m.id, m.name, "sm"), text);
     const actions = document.createElement("div");
     actions.className = "member-actions";
-    if (m.standing === "joined" && !me) {
-      actions.append(friendButton(m.id, m.name), messageButton(m.id, m.name));
-    }
+    if (m.standing === "joined" && !me) actions.append(memberButton(m.id, m.name));
     // The creator can remove anyone but themselves.
     if (mod && !me) {
       const button = (label, action, cls) => {
@@ -1587,6 +1643,10 @@ $("dm-friend").addEventListener("click", () => {
   const d = currentDm();
   if (d) toggleFriend(d.peer_id);
 });
+$("dm-locked-action").addEventListener("click", () => {
+  const d = currentDm();
+  if (d) toggleFriend(d.peer_id);
+});
 
 listen("friends:changed", () => loadFriends());
 listen("friends:request", ({ payload: r }) => {
@@ -1705,10 +1765,7 @@ $("update-check").addEventListener("click", async () => {
 window.addEventListener("DOMContentLoaded", async () => {
   invoke("app_version").then((v) => ($("version").textContent = `v${v}`));
   invoke("update_ready").then(showUpdate).catch(() => {});
-  if (localStorage.getItem("beacon.members") === "0") {
-    $("app").classList.add("no-members");
-    $("toggle-members").setAttribute("aria-pressed", "false");
-  }
+  renderMembersToggle();
   state.me = await call("whoami");
   const activity = await call("activity");
   state.prefs = activity.prefs;
