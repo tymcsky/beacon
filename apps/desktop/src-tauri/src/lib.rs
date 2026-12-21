@@ -4,8 +4,9 @@
 //! hears about new messages and peers through the `chat:message` and
 //! `chat:peers` events, and about servers their owner deleted through
 //! `server:deleted`. Calls are in [`call`], with `call:*` events.
-//! Photos, GIFs, videos and link previews are in [`media`]. Profile photos
-//! are in [`photos`], and change with `profile:photo` events.
+//! Photos, GIFs, videos and link previews are in [`media`]. Profile and
+//! server photos are in [`photos`], with `profile:photo` and `server:photo`
+//! events.
 //! Direct messages use the same `messages` and `send_message` commands with
 //! a conversation's id in place of a server's; conversations are listed by
 //! [`list_dms`], and `dm:delivered` says when the other person got ours.
@@ -595,6 +596,9 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
                     )
                 }
                 Event::Avatar { peer, photo } => photos::emit_avatar(&app, peer, photo),
+                Event::ServerPhoto { server, photo } => {
+                    photos::emit_server_photo(&app, server, photo)
+                }
                 Event::Peers { server, online } => app.emit(
                     "chat:peers",
                     PeersDto {
@@ -750,6 +754,9 @@ pub fn run() {
             photos::set_avatar,
             photos::clear_avatar,
             photos::avatars,
+            photos::set_server_photo,
+            photos::clear_server_photo,
+            photos::server_photos,
             list_servers,
             create_server,
             join_server,

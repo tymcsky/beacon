@@ -114,6 +114,8 @@ pub use sound::{
     MAX_SOUND_BYTES, MAX_SOUND_MS, MAX_SOUND_NAME_CHARS, MAX_SOUNDS, NewSound, Sound, SoundId,
     SoundRemoval,
 };
+mod server_photo;
+pub use server_photo::ServerPhoto;
 
 /// A small preview image of an attachment, made by the sender, so peers can
 /// show the feed without fetching full-size photos and videos.

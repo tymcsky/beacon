@@ -56,6 +56,7 @@ pub mod dm;
 mod event;
 pub mod media;
 mod preview;
+mod server_photo;
 mod soundboard;
 pub use beacon_store::{Dm, FeedMessage, MessageState, Reaction, RosterEntry, Standing};
 pub mod status;
@@ -315,6 +316,7 @@ struct Inner {
     dm_syncs: Mutex<HashMap<(ServerId, dm::With), bool>>,
     dm_task: Mutex<Option<AbortOnDropHandle<()>>>,
     avatar_fetches: avatar::Fetching,
+    server_photo_fetches: server_photo::Fetching,
     statuses: status::Statuses,
     /// The runtime the node started on, for work started from other
     /// threads (UI commands, audio callbacks).
@@ -418,6 +420,7 @@ impl Node {
                 dm_syncs: Mutex::new(HashMap::new()),
                 dm_task: Mutex::new(None),
                 avatar_fetches: Default::default(),
+                server_photo_fetches: Default::default(),
                 statuses: Default::default(),
                 rt: tokio::runtime::Handle::current(),
             }),
@@ -1174,6 +1177,7 @@ impl Node {
         if imported.sounds_changed {
             let _ = self.inner.events.send(Event::Sounds { server });
         }
+        self.check_server_photo(server);
         self.announce_imported(server, &imported);
         if let Some(repair) = imported.repair {
             // Someone overwrote or removed messages we have: put them back

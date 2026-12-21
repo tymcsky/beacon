@@ -29,7 +29,7 @@ const state = {
   prefs: null, // status and notification settings (see activity.rs)
   members: new Map(), // author id -> { name, last } for the current server
   roster: null, // the current server's settings info, with join and leave records
-  avatars: new Map(), // person id -> hash of their profile photo in the media store
+  avatars: new Map(), // person or server id -> hash of its photo in the media store
   view: localStorage.getItem("beacon.view") === "call" ? "call" : "chat", // what the main area shows
   // Servers whose text chat / call entries are shown in the sidebar.
   expanded: new Set(JSON.parse(localStorage.getItem("beacon.expanded") || "[]")),
@@ -56,9 +56,9 @@ function showError(e) {
   showError.timer = setTimeout(() => (el.hidden = true), 6000);
 }
 
-async function call(cmd, args) {
+async function call(cmd, args, options) {
   try {
-    return await invoke(cmd, args);
+    return await invoke(cmd, args, options);
   } catch (e) {
     showError(e);
     throw e;
@@ -970,6 +970,7 @@ function renderSettings(info) {
   const s = currentServer();
   if (s) s.owned = info.can_delete;
   avatar($("ss-avatar"), info.id, info.name);
+  renderServerPhotoField(info);
   $("ss-name").textContent = info.name;
   const creator = info.members.find((m) => m.id === info.creator_id);
   $("ss-creator").textContent = info.legacy
