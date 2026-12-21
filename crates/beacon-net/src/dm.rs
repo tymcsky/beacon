@@ -1,5 +1,4 @@
-//! Direct messages: one-to-one conversations between two people who are in
-//! a server together.
+//! Direct messages: one-to-one conversations between two friends.
 //!
 //! A conversation never touches gossip. Its history is a feed like a
 //! server's (signed messages in a CRDT doc, see [`beacon_store`]) that only
@@ -23,11 +22,12 @@
 //! starts), and a timer retries every few minutes while anything is
 //! undelivered.
 //!
-//! Only a friend we added (see [`crate::friends`]), someone who is in a
-//! server with us (they posted in it, or their newest join record says they
-//! are in it), or someone we already have a conversation with, can start
-//! one. Everyone else is refused before
-//! anything is read.
+//! Only friends write to each other (see [`crate::friends`]): we start, write
+//! in or sync a conversation only once both sides added each other. On the
+//! receiving end, a friend we added or someone who is in a server with us
+//! can sync one, so all of our PCs get it even before each knows our
+//! friends. Everyone else is refused before anything is read, even in a
+//! conversation we already have.
 
 use std::{sync::Weak, time::Duration};
 
@@ -138,8 +138,8 @@ impl Node {
         self.store(|s| Ok(s.is_dm(id))).unwrap_or(false)
     }
 
-    /// Opens (or returns) the conversation with `peer`, who must be in a
-    /// server with us.
+    /// Opens (or returns) the conversation with `peer`, who must be a friend
+    /// to start a new one.
     pub fn open_dm(&self, peer: PublicKey) -> Result<Dm> {
         if peer == self.id() {
             bail!("you can't message yourself");
@@ -148,8 +148,8 @@ impl Node {
         if let Some(dm) = self.dm(id)? {
             return Ok(dm);
         }
-        if !self.may_message_us(&peer)? {
-            bail!("you can only message friends and people who are in a beacon with you");
+        if !self.are_friends(&peer) {
+            bail!("you can only message friends");
         }
         let (dm, _) = self.store(|s| s.open_dm(peer))?;
         // Picks up anything they sent before we opened it on our side.
@@ -244,6 +244,9 @@ impl Node {
         let Some(dm) = self.dm(id)? else {
             return Ok(());
         };
+        if !self.are_friends(&dm.peer) {
+            bail!("not friends");
+        }
         let endpoints = self.endpoints_of(&dm.peer);
         let results =
             n0_future::join_all(endpoints.iter().map(|e| self.dm_sync_with(id, *e, None))).await;
@@ -308,6 +311,10 @@ impl Node {
             };
             write_frame(&mut send, &postcard::to_stdvec(&hello)?).await?;
             let reply: Reply = postcard::from_bytes(&read_frame(&mut recv, MAX_HISTORY).await?)?;
+            // A sync that began before an unfriending takes nothing after it.
+            if with.is_none() && !self.dm(id)?.is_some_and(|d| self.are_friends(&d.peer)) {
+                bail!("not friends");
+            }
             if !reply.history.is_empty() {
                 self.import_dm(id, &reply.history)?;
             }
@@ -357,7 +364,7 @@ impl Node {
         let own_pc = caller == me;
         let id = beacon_core::dm_id(&me, &peer);
         let existed = self.is_dm(id);
-        if !existed && !own_pc && !self.may_message_us(&peer)? {
+        if !own_pc && !self.may_message_us(&peer)? {
             bail!("not a friend or in a server with us");
         }
         let reply = if existed {
