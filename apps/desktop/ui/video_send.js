@@ -4,14 +4,22 @@
 // at what bitrate.
 //
 // Each local track: capture -> (frame rate cap, pause when nobody watches,
-// drop before encoding if the encoder or IPC lags) -> VideoEncoder ->
-// invoke("video_frame", bytes) in order.
+// drop before encoding if the encoder or the hand-off lags) -> VideoEncoder
+// -> Outbox, which hands frames to Rust in order.
 //
-// Loaded after main.js, whose helpers (call, invoke, showError) it uses, and
-// before call.js, which shows the tracks and connects it to the call.
+// Loaded after main.js, whose helpers (call, invoke, showError) it uses,
+// log.js and video_outbox.js, and before call.js, which shows the tracks
+// and connects it to the call.
 
 const VideoSend = (() => {
   const TRACK_ID = { camera: 0, screen: 1 };
+  // Track, flags, temporal layer, timestamp (µs, u64 little endian); Rust's
+  // call/outgoing.rs reads it.
+  const FRAME_HEADER = 11;
+  // Frames encoded but not yet with Rust beyond which new ones are dropped
+  // before encoding, so a stalled hand-off can't build a growing delay.
+  const MAX_BACKLOG = 8;
+  const STATS_EVERY_MS = 10_000;
   const supported = typeof VideoEncoder !== "undefined" && typeof VideoDecoder !== "undefined";
 
   // Set by call.js: whether we're in a call, and what to do with the media
@@ -105,17 +113,23 @@ const VideoSend = (() => {
   // shows it in a small tile or has a weak link (Rust decides who gets which),
   // so neither slows down or costs upload for everybody. None for text, which
   // is unreadable small, or for video that is small already.
+  //
+  // It keeps the track's frame rate: a small tile is smaller, not choppier.
+  // The bitrates are for 30 fps; 60 takes more bits, though far from twice
+  // as many, since frames that close together are much alike.
   const LOW_RENDITION = {
-    camera: { width: 640, height: 360, fps: 30, bps: 400_000 },
-    screen: { width: 960, height: 540, fps: 30, bps: 900_000 },
+    camera: { width: 640, height: 360, bps: 400_000 },
+    screen: { width: 960, height: 540, bps: 900_000 },
   };
+  const LOW_BASE_FPS = 30;
+  const LOW_FAST_BITRATE = 1.5;
 
   function lowSize(kind, scalable, width, height, fps, maxBitrate) {
     const low = LOW_RENDITION[kind];
-    if (!scalable || height < low.height * 1.3 || maxBitrate < low.bps * 1.5) return null;
+    const bps = Math.round(low.bps * (fps > LOW_BASE_FPS ? LOW_FAST_BITRATE : 1));
+    if (!scalable || height < low.height * 1.3 || maxBitrate < bps * 1.5) return null;
     const [w, h] = fit(width, height, low.width, low.height);
-    const rate = Math.min(fps, low.fps);
-    return { w, h, fps: rate, bps: low.bps };
+    return { w, h, fps, bps };
   }
 
   // Even dimensions no larger than max, keeping the aspect ratio.
@@ -223,10 +237,11 @@ const VideoSend = (() => {
       paused: true, // until Rust says someone is watching
       forceKey: true,
       bitrate: 0,
-      lastTs: -Infinity,
+      nextTs: -Infinity,
+      encoded: 0,
       low: null,
-      inflight: 0,
-      chain: Promise.resolve(),
+      outbox: new Outbox(kind),
+      stats: newStats(),
       stopped: false,
       encoder: null,
     };
@@ -276,7 +291,8 @@ const VideoSend = (() => {
         paused: true,
         forceKey: true,
         bitrate: 0,
-        lastTs: -Infinity,
+        nextTs: -Infinity,
+        encoded: 0,
         encoder: null,
       };
       low.encoder = new VideoEncoder({
@@ -302,22 +318,37 @@ const VideoSend = (() => {
     return invoke("set_low_rendition", { track: t.kind, height, maxBitrate }).catch(() => {});
   }
 
+  // Whether a captured frame fits an encoder's frame rate. Frames are taken
+  // on a steady beat of one per interval, each allowed to come up to half an
+  // interval off it: capture timing wobbles, and a strict minimum gap since
+  // the last frame threw good frames away (a 60 fps capture sent as 50, a
+  // late frame costing the next one too). A faster capture is still thinned
+  // to the rate on average, and after a pause the beat starts over.
+  function takesFrame(e, ts) {
+    const interval = 1e6 / e.fps; // µs
+    if (ts < e.nextTs - interval / 2) return false;
+    e.nextTs = Math.max(e.nextTs, ts - interval / 2) + interval;
+    return true;
+  }
+
   async function pump(t) {
     const encodeWith = (e, frame) => {
-      const minGap = 1e6 / e.fps - 4000; // µs, with slack for capture jitter
-      const late = e.paused || t.stopped || e.encoder.state !== "configured";
-      const behind = e.encoder.encodeQueueSize > 1 || t.inflight > 4;
+      if (e.paused || t.stopped || e.encoder.state !== "configured") return;
       // Dropping before the encoder keeps the stream decodable.
-      if (late || behind || frame.timestamp - e.lastTs < minGap) return;
-      e.lastTs = frame.timestamp;
+      if (!takesFrame(e, frame.timestamp)) return void t.stats.rateCap++;
+      if (e.encoder.encodeQueueSize > 1) return void t.stats.encoderBusy++;
+      if (t.outbox.backlog > MAX_BACKLOG) return void t.stats.handOffBusy++;
+      e.encoded++;
       const keyFrame = e.forceKey;
       e.forceKey = false;
       e.encoder.encode(frame, { keyFrame });
     };
     const encode = (frame) => {
+      t.stats.captured++;
       encodeWith(t, frame);
       if (t.low) encodeWith(t.low, frame);
       frame.close();
+      logStats(t);
     };
     if (typeof MediaStreamTrackProcessor !== "undefined") {
       const reader = new MediaStreamTrackProcessor({ track: t.track }).readable.getReader();
@@ -348,25 +379,40 @@ const VideoSend = (() => {
 
   function sendChunk(t, chunk, meta, low = false) {
     if (t.stopped) return;
-    const buf = new Uint8Array(11 + chunk.byteLength);
+    const buf = new Uint8Array(FRAME_HEADER + chunk.byteLength);
     buf[0] = TRACK_ID[t.kind];
     buf[1] = (chunk.type === "key" ? 1 : 0) | (low ? 2 : 0);
     buf[2] = meta?.svc?.temporalLayerId ?? 0;
     new DataView(buf.buffer).setBigUint64(3, BigInt(Math.max(0, Math.round(chunk.timestamp))), true);
-    chunk.copyTo(buf.subarray(11));
-    // In order: frame n+1 may depend on frame n.
-    t.inflight++;
-    t.chain = t.chain
-      .then(() => window.__TAURI__.core.invoke("video_frame", buf))
-      .catch((e) => {
-        // Usually nothing (we just left), but say so once per track, or a
-        // broken send path is invisible.
-        if (!t.sendFailed) {
-          t.sendFailed = true;
-          uiLog("error", `${t.kind} frames can't reach the network: ${e?.message || e}`);
-        }
-      })
-      .finally(() => t.inflight--);
+    chunk.copyTo(buf.subarray(FRAME_HEADER));
+    t.outbox.push(buf);
+  }
+
+  function newStats() {
+    return { since: performance.now(), captured: 0, rateCap: 0, encoderBusy: 0, handOffBusy: 0 };
+  }
+
+  // Every 10 s while a track runs, one line on what became of its captured
+  // frames, so a stream that arrives at a lower frame rate than picked can be
+  // traced to the capture, the encoder or the hand-off to Rust.
+  function logStats(t) {
+    const s = t.stats;
+    const ms = performance.now() - s.since;
+    if (ms < STATS_EVERY_MS) return;
+    const fps = (n) => ((n * 1000) / ms).toFixed(1);
+    const shown = (name, e) =>
+      e.paused ? `${name} not watched` : `${name} ${e.config.width}x${e.config.height} at ${fps(e.encoded)} fps`;
+    const handOff = t.outbox.takeStats();
+    uiLog(
+      "info",
+      `${t.kind} sending (last ${Math.round(ms / 1000)} s): captured ${fps(s.captured)} fps, ` +
+        `${shown("full", t)}${t.low ? `, ${shown("small", t.low)}` : ""}; ` +
+        `skipped ${s.rateCap} over the frame rate, ${s.encoderBusy} with the encoder busy, ` +
+        `${s.handOffBusy} with the hand-off behind; ${handOff.count} hand-offs, ${handOff.avgMs.toFixed(1)} ms each`,
+    );
+    t.stats = newStats();
+    t.encoded = 0;
+    if (t.low) t.low.encoded = 0;
   }
 
   async function stopTrack(kind) {
