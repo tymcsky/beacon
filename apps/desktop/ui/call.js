@@ -5,39 +5,21 @@
 // video_recv.js. Rust only carries the encoded frames over the network.
 //
 // Loaded after main.js, whose helpers ($, call, state, newAvatar, ...) it
-// uses, and after log.js, video_send.js and video_recv.js.
+// uses, and after log.js, video_send.js, video_recv.js and the call-*.js
+// scripts: call-state.js (shared state), call-share.js (share dialog),
+// call-tile-label.js (tile labels and per-person volume), call-sizes.js
+// (telling friends how large we show them), call-devices.js
+// (voice and video settings), call-overlay.js (in-game overlay) and
+// call-ptt.js (push-to-talk).
 
 const CallUI = (() => {
   const TRACKS = ["camera", "screen"];
-  const { local, SHARE_PRESETS, DEFAULT_SHARE, CAMERA_PRESETS, shareChoice, cameraChoice } = VideoSend;
+  const { local } = VideoSend;
   const startTrack = VideoSend.start;
   const stopTrack = VideoSend.stop;
 
-  const st = {
-    server: null, // server id of the call we're in
-    local: { muted: false, deafened: false, camera: null, screen: null },
-    peers: new Map(), // id -> { name, state, relayed, rtt, quality, unwatched: Set }
-    presence: new Map(), // server id -> [{ id, name }]
-    speaking: { me: false, peers: new Set() },
-    joining: false,
-    // Connection details on each tile, toggled from the signal bars.
-    showStats: localStorage.getItem("beacon.callStats") === "1",
-  };
-
-  // ---- helpers ----
-
-  function icon(name, cls = "") {
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("class", "icon " + cls);
-    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
-    use.setAttribute("href", "#i-" + name);
-    svg.append(use);
-    return svg;
-  }
-
-  function setIcon(btn, name) {
-    btn.querySelector("use").setAttribute("href", "#i-" + name);
-  }
+  const st = CallState;
+  const { peerVolume, applyPeerVolume, setPeerVolume, fillLabel } = CallTileLabel;
 
   const videoSupported = typeof VideoEncoder !== "undefined" && typeof VideoDecoder !== "undefined";
 
@@ -58,13 +40,14 @@ const CallUI = (() => {
   // ---- tiles ----
 
   const tiles = new Map(); // "id:person" | "id:screen" -> element
-  const layoutUI = CallLayout.create({ box: $("tiles"), tiles, wantedTiles, render, resized: () => sizesChanged() });
+  const sizes = CallSizes.create({ tiles });
+  const layoutUI = CallLayout.create({ box: $("tiles"), tiles, wantedTiles, render, resized: () => sizes.changed() });
 
   function makeTile(key, { id, name, screen, mine }) {
     const el = document.createElement("div");
     el.className = "tile" + (screen ? " screen" : " cam") + (mine ? " mine" : "");
     el.dataset.key = key;
-    el.style.setProperty("--hue", hue(id));
+    el.style.setProperty("--hue", String(hue(id)));
     if (!screen) tilePhoto(el, id);
     el.append(newAvatar(id, mine ? state.me?.name ?? name : name));
     if (mine) {
@@ -85,7 +68,7 @@ const CallUI = (() => {
     const full = document.createElement("button");
     full.title = "Full screen";
     full.setAttribute("aria-label", "Full screen");
-    full.append(icon("expand"));
+    full.append(svgIcon("expand"));
     full.addEventListener("click", () => toggleFullscreen(el));
     actions.append(full);
     if (!mine) {
@@ -107,7 +90,7 @@ const CallUI = (() => {
       wrap.append(vol);
       const mute = document.createElement("button");
       mute.className = "local-mute";
-      mute.append(icon("volume"));
+      mute.append(svgIcon("volume"));
       mute.addEventListener("click", () => setPeerVolume(id, { muted: !peerVolume(id, kind).muted }, kind));
       actions.append(wrap, mute);
     }
@@ -115,7 +98,7 @@ const CallUI = (() => {
       const stop = document.createElement("button");
       stop.title = "Stop watching";
       stop.setAttribute("aria-label", "Stop watching");
-      stop.append(icon("eye-off"));
+      stop.append(svgIcon("eye-off"));
       stop.addEventListener("click", () => setWatch(id, "screen", false));
       actions.append(stop);
     }
@@ -123,7 +106,7 @@ const CallUI = (() => {
     back.className = "unfocus";
     back.title = "Back to grid (Esc)";
     back.setAttribute("aria-label", "Back to grid");
-    back.append(icon("grid"));
+    back.append(svgIcon("grid"));
     back.addEventListener("click", () => layoutUI.setFocus(null));
     actions.prepend(back);
     el.append(actions);
@@ -151,112 +134,6 @@ const CallUI = (() => {
     if (!on) closeDecoder(`${peer}:${track}`);
     call("watch", { peerId: peer, track, on }).catch(() => {});
     render();
-  }
-
-  // ---- per-person volume, only for us ----
-
-  // kind: "voice" for the person, "screen" for the sound of their screenshare.
-  const volKey = (id, kind = "voice") => (kind === "screen" ? `beacon.svol.${id}` : `beacon.vol.${id}`);
-
-  function peerVolume(id, kind = "voice") {
-    try {
-      const v = JSON.parse(localStorage.getItem(volKey(id, kind)));
-      if (v && typeof v.volume === "number") return { volume: v.volume, muted: !!v.muted };
-    } catch {
-      // unset or damaged: defaults
-    }
-    return { volume: 1, muted: false };
-  }
-
-  function applyPeerVolume(id, kind = "voice") {
-    const v = peerVolume(id, kind);
-    const cmd = kind === "screen" ? "set_screen_volume" : "set_peer_volume";
-    call(cmd, { peerId: id, volume: v.muted ? 0 : v.volume }).catch(() => {});
-  }
-
-  function setPeerVolume(id, change, kind = "voice") {
-    const v = { ...peerVolume(id, kind), ...change };
-    if (v.volume === 1 && !v.muted) localStorage.removeItem(volKey(id, kind));
-    else localStorage.setItem(volKey(id, kind), JSON.stringify(v));
-    applyPeerVolume(id, kind);
-    render();
-  }
-
-  const GRADE_TEXT = { good: "Good connection", fair: "Fair connection", poor: "Poor connection" };
-
-  function kbps(n) {
-    return n >= 1000 ? `${(n / 1000).toFixed(1)} Mbps` : `${n} kbps`;
-  }
-
-  // One line per fact, for the tooltip and the stats overlay.
-  function qualityLines(p) {
-    const q = p.quality;
-    const how = p.relayed ? "Through a relay" : "Direct";
-    if (!q) return [`${how} · ${p.rtt} ms`];
-    const lines = [
-      `${how} · ${q.rtt_ms} ms round trip`,
-      `Down ${kbps(q.recv_kbps)} · Up ${kbps(q.send_kbps)}`,
-      `Packet loss ${q.packet_loss}% · Voice loss in ${q.voice_loss_in}%, out ${q.voice_loss_out}%`,
-    ];
-    const video = [];
-    if (p.state.camera) video.push(`Camera ${q.camera_fps} fps`);
-    if (p.state.screen) video.push(`Screen ${q.screen_fps} fps`);
-    if (q.frames_lost) video.push(`${q.frames_lost} frames lost`);
-    if (video.length) lines.push(video.join(" · "));
-    return lines;
-  }
-
-  // Three bars, colored by how good the link is, plus Direct or Relay.
-  // Clicking them shows or hides the details on every tile.
-  function linkBadge(p) {
-    const grade = p.quality?.grade ?? (p.rtt > 300 ? "poor" : p.rtt > 150 ? "fair" : "good");
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = `link-q ${grade}` + (p.relayed ? " relayed" : "");
-    const bars = document.createElement("span");
-    bars.className = "bars";
-    for (let i = 0; i < 3; i++) bars.append(document.createElement("i"));
-    b.append(bars, p.relayed ? "Relay" : "Direct");
-    const relayNote = p.relayed
-      ? "\nConnected through a relay server, so video is kept at lower quality. " +
-        "It improves on its own if a direct connection is found."
-      : "";
-    b.title = `${GRADE_TEXT[grade]}\n${qualityLines(p).join("\n")}${relayNote}\n\nClick to ${st.showStats ? "hide" : "show"} call stats`;
-    b.setAttribute("aria-label", `${GRADE_TEXT[grade]}, ${p.relayed ? "relayed" : "direct"}. Show or hide call stats`);
-    b.setAttribute("aria-pressed", String(st.showStats));
-    b.addEventListener("click", (e) => {
-      e.stopPropagation();
-      st.showStats = !st.showStats;
-      localStorage.setItem("beacon.callStats", st.showStats ? "1" : "0");
-      renderTiles();
-    });
-    return b;
-  }
-
-  function fillLabel(el, { name, muted, localMuted, peer }) {
-    // Tiles re-render on every speaking change: rebuild only when something
-    // shown changed, so the badge's tooltip stays up while hovered.
-    const key = JSON.stringify([name, muted, localMuted, st.showStats, peer && [peer.relayed, peer.rtt, peer.quality, peer.state]]);
-    if (el.dataset.label === key) return;
-    el.dataset.label = key;
-    const label = el.querySelector(".tile-label");
-    label.replaceChildren();
-    if (muted) label.append(icon("mic-off", "muted"));
-    if (localMuted) {
-      const i = icon("volume-off", "local-muted");
-      label.append(i);
-    }
-    label.append(name);
-    if (peer) label.append(linkBadge(peer));
-    let stats = el.querySelector(".tile-stats");
-    if (peer && st.showStats) {
-      if (!stats) {
-        stats = document.createElement("div");
-        stats.className = "tile-stats";
-        el.append(stats);
-      }
-      stats.replaceChildren(...qualityLines(peer).map((t) => Object.assign(document.createElement("div"), { textContent: t })));
-    } else stats?.remove();
   }
 
   function wantedTiles() {
@@ -294,7 +171,7 @@ const CallUI = (() => {
     const shape = `${layoutUI.focused()}|${[...tiles.keys()].join()}|${want.map((w) => (w.peer ? w.peer.state[w.screen ? "screen" : "camera"]?.height : "")).join()}`;
     if (shape !== shownShape) {
       shownShape = shape;
-      sizesChanged();
+      sizes.changed();
     }
   }
 
@@ -342,60 +219,6 @@ const CallUI = (() => {
       } else paused?.remove();
     }
   }
-
-  // ---- telling friends how large we show them ----
-  //
-  // Their app sends a small picture for a small tile, and none while we can't
-  // see it (Beacon is minimized, or shows text chat or another server).
-
-  const askedSize = new Map(); // "peer:track" -> pixels
-  let minimized = false;
-
-  // The height their picture fills on this screen, in device pixels.
-  function shownHeight(peer, track, info) {
-    const visible = !document.hidden && !minimized && st.server === state.current;
-    const el = visible && tiles.get(`${peer}:${track === "screen" ? "screen" : "person"}`);
-    const box = el && el.getBoundingClientRect();
-    if (!box || box.width < 1 || box.height < 1) return 0;
-    if (document.fullscreenElement && !document.fullscreenElement.contains(el)) return 0;
-    const height = Math.min(box.height, (box.width * info.height) / info.width);
-    return Math.min(65535, Math.max(1, Math.round(height * devicePixelRatio)));
-  }
-
-  function reportSizes() {
-    if (!st.server) return askedSize.clear();
-    for (const [peer, p] of st.peers) {
-      for (const track of TRACKS) {
-        const key = `${peer}:${track}`;
-        const info = p.state[track];
-        if (!info?.height || !info.width) continue;
-        const height = shownHeight(peer, track, info);
-        const was = askedSize.get(key);
-        // Only changes that matter.
-        if (was !== undefined && (was === 0) === (height === 0) && Math.abs(height - was) <= was * 0.1) continue;
-        askedSize.set(key, height);
-        invoke("set_video_size", { peerId: peer, track, height }).catch(() => askedSize.delete(key));
-      }
-    }
-  }
-
-  // Soon after things change. Hiding waits longer, so a quick look at the chat
-  // doesn't stop the video.
-  let sizeTimer = null;
-  function sizesChanged() {
-    clearTimeout(sizeTimer);
-    const seen = !document.hidden && !minimized && !$("call").hidden && $("call").offsetParent !== null;
-    sizeTimer = setTimeout(reportSizes, seen ? 150 : 3000);
-  }
-
-  new ResizeObserver(sizesChanged).observe($("tiles"));
-  document.addEventListener("visibilitychange", sizesChanged);
-  document.addEventListener("fullscreenchange", sizesChanged);
-  // The webview doesn't count as hidden when the window is minimized.
-  window.__TAURI__.event.listen("tauri://resize", async () => {
-    minimized = await window.__TAURI__.window.getCurrentWindow().isMinimized().catch(() => false);
-    sizesChanged();
-  });
 
   // ---- lobby, controls, sidebar bar ----
 
@@ -446,6 +269,7 @@ const CallUI = (() => {
   }
 
   function renderControls() {
+    /** @type {(name: string) => HTMLButtonElement} */
     const ctrl = (name) => document.querySelector(`.ctrl[data-ctrl="${name}"]`);
     const mic = ctrl("mic");
     mic.classList.toggle("off", st.local.muted);
@@ -479,7 +303,7 @@ const CallUI = (() => {
       setIcon(m, st.local.muted ? "mic-off" : "mic");
       m.title = st.local.muted ? "Unmute" : "Mute";
     }
-    for (const el of document.querySelectorAll("#server-list .server")) {
+    for (const el of /** @type {NodeListOf<HTMLElement>} */ (document.querySelectorAll("#server-list .server"))) {
       el.classList.toggle("in-call", el.dataset.id === st.server);
     }
   }
@@ -497,7 +321,7 @@ const CallUI = (() => {
     if (here) renderTiles();
     else renderLobby();
     renderControls();
-    pushOverlay();
+    CallOverlay.push();
   }
 
   // ---- actions ----
@@ -531,8 +355,8 @@ const CallUI = (() => {
     st.server = info.server_id;
     recv.pull();
     st.local = info.state;
-    askedSize.clear();
-    sizesChanged();
+    sizes.clear();
+    sizes.changed();
     for (const p of info.peers) {
       applyPeerVolume(p.id);
       applyPeerVolume(p.id, "screen");
@@ -556,7 +380,7 @@ const CallUI = (() => {
     const was = st.server;
     st.server = null;
     st.peers.clear();
-    askedSize.clear();
+    sizes.clear();
     st.local = { muted: false, deafened: false, camera: null, screen: null };
     if (was) await call("leave_call").catch(() => {});
     render();
@@ -575,7 +399,7 @@ const CallUI = (() => {
 
   async function toggleTrack(kind) {
     if (local[kind]) return stopTrack(kind);
-    if (kind === "screen") return openShareDialog();
+    if (kind === "screen") return CallShare.open();
     try {
       await startTrack(kind);
     } catch (e) {
@@ -584,70 +408,8 @@ const CallUI = (() => {
     }
   }
 
-  // ---- screen share quality ----
-
-  const mbps = (bps) => `${(bps / 1e6).toFixed(bps % 1e6 ? 1 : 0)} Mbps`;
-
-  function updateShareNote() {
-    const preset = SHARE_PRESETS[$("share-quality").value] || SHARE_PRESETS[DEFAULT_SHARE];
-    const choice = $("share-bitrate").value;
-    const bps = choice === "auto" ? preset.bps : Number(choice);
-    const watchers = st.peers.size;
-    let note = `Up to ${mbps(bps)} of upload per friend watching. Peer-to-peer means each watcher gets their own copy`;
-    note += watchers > 1 ? `, so ${watchers} watching can use up to ${mbps(bps * watchers)}.` : ".";
-    note += " Beacon lowers it for anyone whose connection can't keep up, and sends nothing to people who aren't watching.";
-    if (choice !== "auto" && bps > preset.bps * 1.5) {
-      note += ` That's well above the ${mbps(preset.bps)} this quality needs, so most of it buys little.`;
-    } else if (choice !== "auto" && bps < preset.bps * 0.5) {
-      note += ` That's tight for this quality: expect blur in fast motion.`;
-    }
-    $("share-note").textContent = note;
-  }
-
-  let screenAudioSupported = false;
-  invoke("screen_audio_supported")
-    .then((ok) => {
-      screenAudioSupported = !!ok;
-    })
-    .catch(() => {});
-
-  function openShareDialog() {
-    $("share-audio-row").hidden = !screenAudioSupported;
-    $("share-audio").checked = localStorage.getItem("beacon.share.audio") !== "0";
-    const choice = shareChoice();
-    $("share-quality").value = choice.quality;
-    $("share-bitrate").value = choice.bitrate;
-    if ($("share-bitrate").value !== choice.bitrate) $("share-bitrate").value = "auto";
-    updateShareNote();
-    $("share-dialog").showModal();
-  }
-
-  $("share-quality").addEventListener("change", updateShareNote);
-  $("share-bitrate").addEventListener("change", updateShareNote);
-  $("share-form").addEventListener("submit", (e) => {
-    e.preventDefault();
-    localStorage.setItem("beacon.share.quality", $("share-quality").value);
-    localStorage.setItem("beacon.share.bitrate", $("share-bitrate").value);
-    localStorage.setItem("beacon.share.audio", $("share-audio").checked ? "1" : "0");
-    const withAudio = screenAudioSupported && $("share-audio").checked;
-    $("share-dialog").close();
-    // Still inside the click, so the screen picker is allowed to open.
-    startTrack("screen")
-      .then(() => {
-        if (!withAudio || !local.screen) return;
-        call("set_screen_audio", { on: true }).catch((err) => {
-          uiLog("warn", `screen audio: ${err}`);
-          showError(`Sharing your screen without sound: ${err}`);
-        });
-      })
-      .catch((err) => {
-        if (err?.name === "NotAllowedError" || err?.name === "AbortError") return; // picker cancelled
-        showError(err?.message || String(err));
-      });
-  });
-
   $("join-call").addEventListener("click", safe(join));
-  $("lobby-settings").addEventListener("click", () => $("me").click());
+  $("lobby-settings").addEventListener("click", () => openSettingsDialog("voice"));
   $("call-bar-leave").addEventListener("click", safe(leave));
   $("call-bar-mic").addEventListener("click", safe(toggleMute));
   $("call-bar-go").addEventListener("click", () => st.server && selectServer(st.server, "call"));
@@ -660,352 +422,9 @@ const CallUI = (() => {
       if (name === "cam") await toggleTrack("camera");
       if (name === "screen") await toggleTrack("screen");
       if (name === "leave") await leave();
-      if (name === "settings") $("me").click();
+      if (name === "settings") openSettingsDialog("voice");
     }),
   );
-
-  // ---- settings: devices ----
-
-  function fillSelect(select, devices, chosen, defaultLabel) {
-    select.replaceChildren();
-    const def = document.createElement("option");
-    def.value = "";
-    def.textContent = defaultLabel;
-    select.append(def);
-    for (const d of devices) {
-      const o = document.createElement("option");
-      o.value = d.id;
-      o.textContent = d.name;
-      select.append(o);
-    }
-    select.value = devices.some((d) => d.id === chosen) ? chosen : "";
-  }
-
-  async function loadDeviceSettings() {
-    try {
-      const a = await invoke("audio_devices");
-      const named = (list) => {
-        const def = list.find((d) => d.is_default);
-        return def ? `System default (${def.name})` : "System default";
-      };
-      fillSelect($("mic-select"), a.inputs, a.input, named(a.inputs));
-      fillSelect($("speaker-select"), a.outputs, a.output, named(a.outputs));
-    } catch (e) {
-      fillSelect($("mic-select"), [], "", "System default");
-      fillSelect($("speaker-select"), [], "", "System default");
-    }
-    let cams = [];
-    try {
-      cams = (await navigator.mediaDevices.enumerateDevices())
-        .filter((d) => d.kind === "videoinput" && d.deviceId)
-        .map((d, i) => ({ id: d.deviceId, name: d.label || `Camera ${i + 1}` }));
-    } catch {
-      // no camera access
-    }
-    fillSelect($("camera-select"), cams, localStorage.getItem("beacon.camera") ?? "", "System default");
-  }
-
-  async function applyAudioDevices() {
-    const input = localStorage.getItem("beacon.mic") || null;
-    const output = localStorage.getItem("beacon.speaker") || null;
-    const status = await call("set_audio_devices", { input, output });
-    if (status?.audio_error) showError(`Audio problem: ${status.audio_error}`);
-  }
-
-  for (const [id, key] of [
-    ["mic-select", "beacon.mic"],
-    ["speaker-select", "beacon.speaker"],
-  ]) {
-    $(id).addEventListener(
-      "change",
-      safe(async () => {
-        if ($(id).value) localStorage.setItem(key, $(id).value);
-        else localStorage.removeItem(key);
-        await applyAudioDevices();
-      }),
-    );
-  }
-  // Reopens a camera that's on, with the settings as they are now. One at a
-  // time, so quick changes can't leave two captures running.
-  let cameraRestart = Promise.resolve();
-  function restartCamera() {
-    cameraRestart = cameraRestart
-      .catch(() => {})
-      .then(async () => {
-        if (!local.camera) return;
-        await stopTrack("camera");
-        await toggleTrack("camera");
-      });
-    return cameraRestart;
-  }
-
-  $("camera-select").addEventListener(
-    "change",
-    safe(async () => {
-      const v = $("camera-select").value;
-      if (v) localStorage.setItem("beacon.camera", v);
-      else localStorage.removeItem("beacon.camera");
-      await restartCamera();
-    }),
-  );
-
-  function updateCameraNote() {
-    const { quality, bitrate } = cameraChoice();
-    const preset = CAMERA_PRESETS[quality];
-    const bps = bitrate === "auto" ? preset.bps : Number(bitrate);
-    let note = `Up to ${mbps(bps)} of upload per friend watching. Beacon lowers it when a connection can't keep up.`;
-    if (bps < preset.bps * 0.5) note += " That's tight for this quality: expect blur when you move.";
-    note += " If your camera can't do this quality, it uses the closest it can.";
-    $("camera-note").textContent = note;
-  }
-
-  for (const [id, part] of [
-    ["camera-quality", "quality"],
-    ["camera-bitrate", "bitrate"],
-  ]) {
-    const select = $(id);
-    select.value = cameraChoice()[part];
-    if (!select.value) select.value = "auto"; // a saved limit we no longer offer
-    select.addEventListener(
-      "change",
-      safe(async () => {
-        localStorage.setItem(`beacon.camera.${part}`, select.value);
-        updateCameraNote();
-        await restartCamera();
-      }),
-    );
-  }
-  updateCameraNote();
-
-  const uploadLimit = $("upload-limit");
-  uploadLimit.value = localStorage.getItem("beacon.video.upload") ?? "0";
-  if (!uploadLimit.value) uploadLimit.value = "0";
-  const applyUploadLimit = () => invoke("set_upload_limit", { bps: Number(uploadLimit.value) }).catch(() => {});
-  uploadLimit.addEventListener("change", () => {
-    localStorage.setItem("beacon.video.upload", uploadLimit.value);
-    applyUploadLimit();
-  });
-
-  $("me").addEventListener("click", () => loadDeviceSettings());
-
-  const nsInput = $("ns-input");
-  nsInput.checked = localStorage.getItem("beacon.ns") !== "0";
-  nsInput.addEventListener("change", () => {
-    localStorage.setItem("beacon.ns", nsInput.checked ? "1" : "0");
-    call("set_noise_suppression", { on: nsInput.checked }).catch(() => {});
-  });
-
-  const aecInput = $("aec-input");
-  aecInput.checked = localStorage.getItem("beacon.aec") !== "0";
-  aecInput.addEventListener("change", () => {
-    localStorage.setItem("beacon.aec", aecInput.checked ? "1" : "0");
-    call("set_echo_cancellation", { on: aecInput.checked }).catch(() => {});
-  });
-
-  // ---- in-game overlay ----
-  //
-  // A transparent, click-through, always-on-top window (made in Rust) that
-  // lists who's in the call and lights up whoever is talking. We send it the
-  // call's state whenever that changes.
-
-  const CORNERS = ["top-left", "top-right", "bottom-left", "bottom-right"];
-  function loadOverlay() {
-    let saved = {};
-    try {
-      saved = JSON.parse(localStorage.getItem("beacon.overlay") || "{}");
-    } catch {
-      // defaults
-    }
-    return {
-      on: saved.on === true,
-      corner: CORNERS.includes(saved.corner) ? saved.corner : "top-left",
-      only_speaking: saved.only_speaking === true,
-    };
-  }
-  const overlay = loadOverlay();
-
-  function applyOverlay() {
-    localStorage.setItem("beacon.overlay", JSON.stringify(overlay));
-    $("overlay-options").hidden = !overlay.on;
-    lastOverlay = "";
-    pushOverlay();
-    call("set_overlay", { on: overlay.on, corner: overlay.corner }).catch((e) => uiLog("warn", `overlay: ${e}`));
-  }
-
-  let lastOverlay = "";
-  function pushOverlay() {
-    const members = [];
-    if (st.server) {
-      const person = (id, name, speaking, muted) => {
-        const hash = state.avatars.get(id);
-        members.push({ id, name, hue: hue(id), initials: initials(name), photo: hash ? photoUrl(hash) : null, speaking, muted });
-      };
-      if (state.me) {
-        const muted = st.local.muted || st.local.deafened;
-        person(state.me.id, state.me.name, st.speaking.me && !muted, muted);
-      }
-      for (const [id, p] of st.peers) {
-        person(id, p.name, st.speaking.peers.has(id), !!(p.state.muted || p.state.deafened));
-      }
-    }
-    const view = { corner: overlay.corner, only_speaking: overlay.only_speaking, members };
-    const json = JSON.stringify(view);
-    if (json === lastOverlay) return;
-    lastOverlay = json;
-    invoke("overlay_update", { state: view }).catch(() => {});
-  }
-
-  // Speaking dots on the sidebar's list of who's in the call.
-  function renderSidebarSpeaking() {
-    for (const el of document.querySelectorAll(".channel-person[data-person]")) {
-      el.classList.toggle("speaking", isSpeaking(el.dataset.server, el.dataset.person));
-    }
-  }
-
-  function isSpeaking(server, id) {
-    if (!st.server || server !== st.server) return false;
-    if (id === state.me?.id) return st.speaking.me && !st.local.muted && !st.local.deafened;
-    return st.speaking.peers.has(id);
-  }
-
-  {
-    const on = $("overlay-input");
-    const corner = $("overlay-corner");
-    const only = $("overlay-only-speaking");
-    on.checked = overlay.on;
-    corner.value = overlay.corner;
-    only.checked = overlay.only_speaking;
-    $("overlay-options").hidden = !overlay.on;
-    on.addEventListener("change", () => {
-      overlay.on = on.checked;
-      applyOverlay();
-    });
-    corner.addEventListener("change", () => {
-      overlay.corner = corner.value;
-      applyOverlay();
-    });
-    only.addEventListener("change", () => {
-      overlay.only_speaking = only.checked;
-      applyOverlay();
-    });
-  }
-
-  // ---- push-to-talk and key clicks ----
-
-  function loadPtt() {
-    let saved = {};
-    try {
-      saved = JSON.parse(localStorage.getItem("beacon.ptt") || "{}");
-    } catch {
-      // defaults
-    }
-    return {
-      enabled: saved.enabled === true,
-      key: typeof saved.key === "string" ? saved.key : null,
-      release_ms: Number.isFinite(saved.release_ms) ? saved.release_ms : 200,
-      suppress_typing: saved.suppress_typing !== false,
-    };
-  }
-  let ptt = loadPtt();
-
-  function keyName(code) {
-    if (!code) return "Set key";
-    const mouse = { Mouse3: "Middle mouse", Mouse4: "Mouse 4", Mouse5: "Mouse 5" }[code];
-    if (mouse) return mouse;
-    return code
-      .replace(/^Key/, "")
-      .replace(/^Digit/, "")
-      .replace(/^Numpad/, "Num ")
-      .replace(/(Left|Right)$/, " ($1)")
-      .replace("Backquote", "`")
-      .replace("Control", "Ctrl");
-  }
-
-  function renderPtt() {
-    for (const r of document.querySelectorAll('input[name="input-mode"]')) r.checked = (r.value === "ptt") === ptt.enabled;
-    $("ptt-options").hidden = !ptt.enabled;
-    $("ptt-key").textContent = keyName(ptt.key);
-    $("ptt-delay").value = ptt.release_ms;
-    $("ptt-delay-value").textContent = `· ${ptt.release_ms} ms`;
-    $("typing-input").checked = ptt.suppress_typing;
-  }
-
-  function savePtt() {
-    localStorage.setItem("beacon.ptt", JSON.stringify(ptt));
-    renderPtt();
-    return call("set_push_to_talk", { config: ptt }).catch(() => {});
-  }
-
-  for (const r of document.querySelectorAll('input[name="input-mode"]')) {
-    r.addEventListener("change", () => {
-      ptt.enabled = r.value === "ptt" && r.checked;
-      savePtt();
-      if (ptt.enabled && !ptt.key) listenForKey();
-    });
-  }
-  $("ptt-delay").addEventListener("input", () => {
-    ptt.release_ms = Number($("ptt-delay").value);
-    $("ptt-delay-value").textContent = `· ${ptt.release_ms} ms`;
-  });
-  $("ptt-delay").addEventListener("change", () => savePtt());
-  $("typing-input").addEventListener("change", () => {
-    ptt.suppress_typing = $("typing-input").checked;
-    savePtt();
-  });
-
-  // Rebinding: the next key or mouse button (not the left or right one)
-  // becomes the push-to-talk key. Escape cancels.
-  let keyListener = null;
-  function listenForKey() {
-    if (keyListener) return;
-    const btn = $("ptt-key");
-    btn.classList.add("listening");
-    btn.textContent = "Press a key…";
-    const done = (code) => {
-      window.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("mousedown", onMouse, true);
-      keyListener = null;
-      btn.classList.remove("listening");
-      if (code) ptt.key = code;
-      savePtt();
-    };
-    const onKey = (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      done(e.code === "Escape" ? null : e.code);
-    };
-    const onMouse = (e) => {
-      const code = { 1: "Mouse3", 3: "Mouse4", 4: "Mouse5" }[e.button];
-      if (!code) return;
-      e.preventDefault();
-      e.stopPropagation();
-      done(code);
-    };
-    keyListener = { onKey, onMouse };
-    window.addEventListener("keydown", onKey, true);
-    window.addEventListener("mousedown", onMouse, true);
-  }
-  $("ptt-key").addEventListener("click", (e) => {
-    // A click on the button is the left mouse button: not a binding.
-    e.preventDefault();
-    listenForKey();
-  });
-
-  // Keys pressed inside Beacon's window. On Windows Rust watches the
-  // keyboard globally and ignores these; elsewhere this is the only way.
-  const mouseCodes = { 1: "Mouse3", 3: "Mouse4", 4: "Mouse5" };
-  const sendKey = (code, down) => {
-    if (keyListener || !st.server) return;
-    window.__TAURI__.core.invoke("ptt_local_key", { code, down }).catch(() => {});
-  };
-  window.addEventListener("keydown", (e) => !e.repeat && sendKey(e.code, true));
-  window.addEventListener("keyup", (e) => sendKey(e.code, false));
-  window.addEventListener("mousedown", (e) => mouseCodes[e.button] && sendKey(mouseCodes[e.button], true));
-  window.addEventListener("mouseup", (e) => mouseCodes[e.button] && sendKey(mouseCodes[e.button], false));
-  // Losing focus while holding the key must not leave the mic open.
-  window.addEventListener("blur", () => ptt.enabled && ptt.key && sendKey(ptt.key, false));
-
-  renderPtt();
 
   // ---- events from Rust ----
 
@@ -1037,7 +456,7 @@ const CallUI = (() => {
   });
   listen("call:peer-left", ({ payload }) => {
     st.peers.delete(payload.peer_id);
-    for (const t of TRACKS) askedSize.delete(`${payload.peer_id}:${t}`);
+    sizes.forget(payload.peer_id);
     for (const t of TRACKS) closeDecoder(`${payload.peer_id}:${t}`);
     render();
   });
@@ -1068,8 +487,8 @@ const CallUI = (() => {
   listen("call:speaking", ({ payload }) => {
     st.speaking = { me: payload.me, peers: new Set(payload.peers) };
     if (st.server === state.current) renderTiles();
-    renderSidebarSpeaking();
-    pushOverlay();
+    CallOverlay.renderSidebarSpeaking();
+    CallOverlay.push();
   });
   listen("call:ended", () => leave());
 
@@ -1099,6 +518,8 @@ const CallUI = (() => {
 
   // ---- start ----
 
+  CallTileLabel.connect({ render, renderTiles });
+
   VideoSend.connect({
     inCall: () => !!st.server,
     onState: (state) => {
@@ -1109,12 +530,9 @@ const CallUI = (() => {
 
   (async () => {
     // Saved device choices and noise suppression, before any call starts.
-    await applyAudioDevices().catch(() => {});
-    if (!nsInput.checked) await call("set_noise_suppression", { on: false }).catch(() => {});
-    if (!aecInput.checked) await call("set_echo_cancellation", { on: false }).catch(() => {});
-    await call("set_push_to_talk", { config: ptt }).catch(() => {});
-    await applyUploadLimit();
-    if (overlay.on) applyOverlay();
+    await CallDevices.applySaved();
+    await CallPtt.applySaved();
+    CallOverlay.applySaved();
     // After a reload while in a call, pick it up again. Our encoders are
     // gone, so turn our video off.
     const info = await invoke("current_call").catch(() => null);
@@ -1131,7 +549,8 @@ const CallUI = (() => {
     onServer,
     render,
     presence: (id) => st.presence.get(id) ?? [],
-    isSpeaking,
+    isSpeaking: CallOverlay.isSpeaking,
     serverId: () => st.server,
+    toggleTrack,
   };
 })();
