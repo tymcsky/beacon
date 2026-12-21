@@ -112,9 +112,6 @@
         <div id="online" class="subtitle"></div>
       </div>
       <div class="topbar-actions">
-        <button id="dm-friend" class="icon-btn" title="Add as a friend" aria-label="Friend" aria-pressed="false" hidden>
-          <svg class="icon"><use href="#i-user-plus"/></svg>
-        </button>
         <button id="close-dm" class="icon-btn" title="Delete conversation" aria-label="Delete conversation" hidden>
           <svg class="icon"><use href="#i-trash"/></svg>
         </button>
@@ -217,7 +214,6 @@
     <!-- What you can do with a member, opened by clicking them. -->
     <div id="member-menu" class="menu member-menu" role="menu" hidden>
       <div class="member-menu-head" id="member-menu-name"></div>
-      <button role="menuitem" data-action="friend"><svg class="icon"><use href="#i-user-plus"/></svg> <span>Add as a friend</span></button>
       <button role="menuitem" data-action="message"><svg class="icon"><use href="#i-chat"/></svg> <span>Send a message</span></button>
     </div>
     <!-- Search and pinned messages, shown in place of the members list. -->
@@ -243,13 +239,6 @@
 
   <div id="error" class="toast" role="alert" hidden></div>
   <div id="notice" class="toast info" role="status" hidden></div>
-  <!-- A friend request that just came in. It also waits in the sidebar. -->
-  <div id="friend-toast" class="friend-toast" role="alertdialog" aria-labelledby="friend-toast-text" hidden>
-    <span id="friend-toast-avatar"></span>
-    <div class="friend-toast-text" id="friend-toast-text"></div>
-    <button id="friend-toast-accept" class="btn sm primary">Accept</button>
-    <button id="friend-toast-decline" class="btn sm">Decline</button>
-  </div>
 
   <dialog id="add-dialog">
     <form method="dialog" id="create-form">
@@ -660,25 +649,6 @@
     </div>
   </dialog>
 
-  <dialog id="friends-dialog">
-    <h2>Add a friend</h2>
-    <p class="muted">Friends can message each other without sharing a beacon. Send them your code, or paste theirs below to send them a friend request. You can message each other once they accept.</p>
-    <div class="field">Your friend code
-      <textarea id="my-friend-code" rows="3" readonly></textarea>
-    </div>
-    <div class="row">
-      <button id="copy-friend-code" class="btn sm">Copy</button>
-    </div>
-    <form method="dialog" id="add-friend-form">
-      <label class="field">Their friend code
-        <textarea id="friend-code-input" rows="3" placeholder="Paste a code (starts with beaconfriend…)" required></textarea>
-      </label>
-      <div class="row">
-        <button type="submit" class="btn primary">Send friend request</button>
-        <button type="button" class="btn ghost" data-close>Cancel</button>
-      </div>
-    </form>
-  </dialog>
 
   <dialog id="close-dm-dialog">
     <h2>Delete your conversation with <span id="close-dm-name"></span>?</h2>

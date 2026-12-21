@@ -207,7 +207,7 @@ fn list_dms(node: State<'_, Node>) -> CmdResult<Vec<DmDto>> {
         .collect())
 }
 
-/// Opens the conversation with someone in a server with us, or a friend.
+/// Opens the conversation with someone in a server with us.
 #[tauri::command]
 fn open_dm(node: State<'_, Node>, peer_id: String) -> CmdResult<DmDto> {
     let peer: beacon_core::PublicKey = peer_id.parse().map_err(err)?;
@@ -237,97 +237,6 @@ fn decline_dm(app: tauri::AppHandle, node: State<'_, Node>, peer_id: String) -> 
     let id = beacon_core::dm_id(&node.id(), &peer).to_string();
     app.state::<activity::Activity>().forget(&app, &id);
     Ok(())
-}
-
-#[derive(Serialize, Clone)]
-struct FriendDto {
-    id: String,
-    name: String,
-    added_at_ms: u64,
-    /// We asked and they haven't accepted yet.
-    pending: bool,
-}
-
-#[tauri::command]
-fn list_friends(node: State<'_, Node>) -> CmdResult<Vec<FriendDto>> {
-    let waiting: std::collections::HashSet<_> = node
-        .friend_requests()
-        .map_err(err)?
-        .into_iter()
-        .filter(|r| r.state == beacon_net::RequestState::Outgoing)
-        .map(|r| r.peer)
-        .collect();
-    Ok(node
-        .friends()
-        .map_err(err)?
-        .into_iter()
-        .map(|f| FriendDto {
-            id: f.peer.to_string(),
-            name: node.peer_name(&f.peer),
-            added_at_ms: f.added_at_ms,
-            pending: waiting.contains(&f.peer),
-        })
-        .collect())
-}
-
-#[derive(Serialize, Clone)]
-struct FriendRequestDto {
-    id: String,
-    name: String,
-    at_ms: u64,
-}
-
-/// People who asked to be our friend and are waiting for an answer.
-#[tauri::command]
-fn friend_requests(node: State<'_, Node>) -> CmdResult<Vec<FriendRequestDto>> {
-    Ok(node
-        .friend_requests()
-        .map_err(err)?
-        .into_iter()
-        .filter(|r| r.state == beacon_net::RequestState::Incoming)
-        .map(|r| FriendRequestDto {
-            id: r.peer.to_string(),
-            name: beacon_core::display_safe(&r.name, beacon_core::MAX_NAME_CHARS),
-            at_ms: r.at_ms,
-        })
-        .collect())
-}
-
-#[tauri::command]
-fn accept_friend(node: State<'_, Node>, peer_id: String) -> CmdResult<()> {
-    node.accept_friend(peer_id.parse().map_err(err)?)
-        .map_err(err)
-}
-
-#[tauri::command]
-fn decline_friend(node: State<'_, Node>, peer_id: String) -> CmdResult<()> {
-    node.decline_friend(&peer_id.parse().map_err(err)?)
-        .map_err(err)
-}
-
-/// Our friend code, once friends outside our network can reach us.
-#[tauri::command]
-async fn friend_code(node: State<'_, Node>) -> CmdResult<String> {
-    node.online().await;
-    Ok(node.friend_code().map_err(err)?.to_string())
-}
-
-/// Adds a friend from their code. Returns their id.
-#[tauri::command]
-fn add_friend_code(node: State<'_, Node>, code: String) -> CmdResult<String> {
-    Ok(node.add_friend_code(&code).map_err(err)?.to_string())
-}
-
-/// Adds someone from a server we share as a friend.
-#[tauri::command]
-fn add_friend(node: State<'_, Node>, peer_id: String) -> CmdResult<()> {
-    node.add_friend(peer_id.parse().map_err(err)?).map_err(err)
-}
-
-#[tauri::command]
-fn remove_friend(node: State<'_, Node>, peer_id: String) -> CmdResult<()> {
-    node.remove_friend(&peer_id.parse().map_err(err)?)
-        .map_err(err)
 }
 
 #[derive(Serialize, Clone)]
@@ -654,20 +563,6 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
                     }
                     call::emit_event(&app, &app.state::<call::CallApp>(), e)
                 }
-                Event::Friends => app.emit("friends:changed", ()),
-                Event::FriendRequest { peer, name } => {
-                    let id = peer.to_string();
-                    app.state::<activity::Activity>()
-                        .on_friend_request(&app, &name, &id);
-                    app.emit(
-                        "friends:request",
-                        FriendRequestDto {
-                            id,
-                            name: beacon_core::display_safe(&name, beacon_core::MAX_NAME_CHARS),
-                            at_ms: beacon_core::now_ms(),
-                        },
-                    )
-                }
                 Event::DmDelivered { dm } => match node.dm(dm) {
                     Ok(Some(d)) => app.emit("dm:delivered", DmDto::new(&node, d)),
                     _ => Ok(()),
@@ -907,14 +802,6 @@ pub fn run() {
             close_dm,
             allow_dm,
             decline_dm,
-            list_friends,
-            friend_code,
-            add_friend_code,
-            add_friend,
-            remove_friend,
-            friend_requests,
-            accept_friend,
-            decline_friend,
             chat::edit_message,
             chat::react,
             chat::set_pinned,
