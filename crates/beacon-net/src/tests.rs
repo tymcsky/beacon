@@ -2098,3 +2098,47 @@ async fn leaving_ends_the_call_even_while_the_app_holds_it() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+
+/// Leaving a server while in its call tells the others at once. The goodbye
+/// used to be sent after the server's topic was already gone, so friends
+/// kept seeing, and dialing, someone who had left until it timed out.
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_a_server_mid_call_leaves_its_call_for_everyone() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mut a_rx = a.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut a_rx, server.id).await;
+    let a_call = a
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    let _b_call = b
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    wait_until("bob in alice's call", || {
+        let announced = a
+            .inner
+            .presence
+            .lock()
+            .unwrap()
+            .get(&server.id)
+            .is_some_and(|m| m.contains_key(&b.id()));
+        a_call.peers().len() == 1 && announced
+    })
+    .await;
+
+    b.leave(server.id).await.unwrap();
+    wait_until("alice to see bob leave the call", || {
+        a.call_presence(server.id).iter().all(|p| p.id != b.id())
+    })
+    .await;
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}

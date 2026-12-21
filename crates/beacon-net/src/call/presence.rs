@@ -60,6 +60,21 @@ impl Presence {
     }
 }
 
+/// A signed presence announcement and the topic it goes out on.
+pub(super) struct Announcement {
+    server: ServerId,
+    sender: GossipSender,
+    wire: Bytes,
+}
+
+impl Announcement {
+    pub(super) async fn send(self) {
+        if let Err(err) = self.sender.broadcast(self.wire).await {
+            debug!(server = %self.server, "presence broadcast failed: {err}");
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PresenceEntry {
     name: String,
@@ -125,22 +140,37 @@ impl Node {
 
     /// Broadcasts our presence in `server`'s call.
     pub(crate) async fn announce(&self, server: ServerId, in_call: bool) {
-        let name = self.display_name().unwrap_or_default();
-        let presence = Presence::new(&self.inner.account, server, in_call, &name);
+        if let Some(announcement) = self.presence_announcement(server, in_call) {
+            announcement.send().await;
+        }
+    }
+
+    /// Signs our presence in `server`'s call now, ready to send on its
+    /// topic. `None` when we have no topic for it.
+    ///
+    /// Signing and taking the topic happen here, not when it is sent: a
+    /// goodbye sent later could find the topic already gone (we left the
+    /// server) or carry a newer time than a join made meanwhile.
+    pub(super) fn presence_announcement(
+        &self,
+        server: ServerId,
+        in_call: bool,
+    ) -> Option<Announcement> {
         let sender = self
             .inner
             .topics
             .lock()
             .unwrap()
             .get(&server)
-            .map(|t| t.sender.clone());
-        let Some(sender) = sender else { return };
-        let Ok(wire) = postcard::to_stdvec(&Wire::Presence(presence)) else {
-            return;
-        };
-        if let Err(err) = sender.broadcast(Bytes::from(wire)).await {
-            debug!(%server, "presence broadcast failed: {err}");
-        }
+            .map(|t| t.sender.clone())?;
+        let name = self.display_name().unwrap_or_default();
+        let presence = Presence::new(&self.inner.account, server, in_call, &name);
+        let wire = postcard::to_stdvec(&Wire::Presence(presence)).ok()?;
+        Some(Announcement {
+            server,
+            sender,
+            wire: Bytes::from(wire),
+        })
     }
 
     /// Re-announces after a new gossip neighbor appears, so it learns who is
