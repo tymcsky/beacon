@@ -125,8 +125,6 @@ const CallDevices = (() => {
     applyUploadLimit();
   });
 
-  $("me").addEventListener("click", () => loadDeviceSettings());
-
   const nsInput = $("ns-input");
   nsInput.checked = localStorage.getItem("beacon.ns") !== "0";
   nsInput.addEventListener("change", () => {

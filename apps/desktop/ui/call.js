@@ -409,7 +409,7 @@ const CallUI = (() => {
   }
 
   $("join-call").addEventListener("click", safe(join));
-  $("lobby-settings").addEventListener("click", () => $("me").click());
+  $("lobby-settings").addEventListener("click", () => openSettingsDialog("voice"));
   $("call-bar-leave").addEventListener("click", safe(leave));
   $("call-bar-mic").addEventListener("click", safe(toggleMute));
   $("call-bar-go").addEventListener("click", () => st.server && selectServer(st.server, "call"));
@@ -422,7 +422,7 @@ const CallUI = (() => {
       if (name === "cam") await toggleTrack("camera");
       if (name === "screen") await toggleTrack("screen");
       if (name === "leave") await leave();
-      if (name === "settings") $("me").click();
+      if (name === "settings") openSettingsDialog("voice");
     }),
   );
 
