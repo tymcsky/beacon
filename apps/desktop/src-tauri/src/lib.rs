@@ -180,6 +180,8 @@ struct DmDto {
     delivered_ms: u64,
     /// Send time of the newest message in it, 0 if none.
     last_ms: u64,
+    /// They started it and we haven't allowed their messages yet.
+    request: bool,
 }
 
 impl DmDto {
@@ -190,6 +192,7 @@ impl DmDto {
             name: node.peer_name(&d.peer),
             delivered_ms: d.delivered_ms,
             last_ms: d.last_ms,
+            request: !node.dm_allowed(&d.peer),
         }
     }
 }
@@ -204,7 +207,7 @@ fn list_dms(node: State<'_, Node>) -> CmdResult<Vec<DmDto>> {
         .collect())
 }
 
-/// Opens the conversation with a friend.
+/// Opens the conversation with someone in a server with us, or a friend.
 #[tauri::command]
 fn open_dm(node: State<'_, Node>, peer_id: String) -> CmdResult<DmDto> {
     let peer: beacon_core::PublicKey = peer_id.parse().map_err(err)?;
@@ -217,6 +220,22 @@ fn open_dm(node: State<'_, Node>, peer_id: String) -> CmdResult<DmDto> {
 fn close_dm(app: tauri::AppHandle, node: State<'_, Node>, dm_id: String) -> CmdResult<()> {
     node.close_dm(server_id(&dm_id)?).map_err(err)?;
     app.state::<activity::Activity>().forget(&app, &dm_id);
+    Ok(())
+}
+
+/// Allows messages from someone whose conversation is a request.
+#[tauri::command]
+fn allow_dm(node: State<'_, Node>, peer_id: String) -> CmdResult<()> {
+    node.allow_dm(&peer_id.parse().map_err(err)?).map_err(err)
+}
+
+/// Declines someone's messages: deletes the conversation and refuses more.
+#[tauri::command]
+fn decline_dm(app: tauri::AppHandle, node: State<'_, Node>, peer_id: String) -> CmdResult<()> {
+    let peer: beacon_core::PublicKey = peer_id.parse().map_err(err)?;
+    node.decline_dm(&peer).map_err(err)?;
+    let id = beacon_core::dm_id(&node.id(), &peer).to_string();
+    app.state::<activity::Activity>().forget(&app, &id);
     Ok(())
 }
 
@@ -886,6 +905,8 @@ pub fn run() {
             list_dms,
             open_dm,
             close_dm,
+            allow_dm,
+            decline_dm,
             list_friends,
             friend_code,
             add_friend_code,

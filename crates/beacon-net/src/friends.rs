@@ -7,13 +7,11 @@
 //! sending us a request: we already added them, so we answer "accepted" and
 //! both sides are friends.
 //!
-//! Only friends write to each other: a conversation is started, and written
-//! in, only once both sides added each other (see [`Node::are_friends`]).
 //! A conversation is only accepted from someone we added (or share a server
-//! with, so each of our PCs gets it even before it knows our friends), so a
-//! friend entry is one-sided on purpose: Alice adding Bob lets Bob reach
-//! Alice, and once Bob accepts they can message each other both ways. A
-//! leaked code alone gets a stranger nowhere.
+//! with), so a friend entry is one-sided on purpose: Alice adding Bob lets
+//! Bob reach Alice, and once Bob accepts they can message each other both
+//! ways, without a message request (see [`crate::dm`]). A leaked code alone
+//! gets a stranger nowhere.
 //!
 //! A request waits while they are offline, and goes out when either of us
 //! next sees the other online, or on a timer. Each try is one connection:
@@ -287,8 +285,8 @@ impl Node {
     }
 
     /// True when `peer` is a friend with nothing outstanding: either they
-    /// accepted, or we were friends before requests existed. Only then can
-    /// we message them.
+    /// accepted, or we were friends before requests existed. Their messages
+    /// need no allowing.
     pub fn are_friends(&self, peer: &PublicKey) -> bool {
         self.is_friend(peer)
             && self
@@ -298,9 +296,9 @@ impl Node {
                 .is_none()
     }
 
-    /// Removes a friend, or takes back a request we sent. We can't write to
-    /// them after this, and unless we share a server they can't start a new
-    /// conversation with us; the history we have stays.
+    /// Removes a friend, or takes back a request we sent. Unless we share a
+    /// server, they can't start a new conversation with us after this; one
+    /// we already have stays.
     pub fn remove_friend(&self, peer: &PublicKey) -> Result<()> {
         self.store(|s| s.remove_friend(peer))?;
         if self
