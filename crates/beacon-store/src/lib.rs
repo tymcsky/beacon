@@ -137,59 +137,6 @@ pub struct Dm {
     pub last_ms: u64,
 }
 
-/// Where a friend request between us and someone stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestState {
-    /// We asked them, and haven't heard back.
-    Outgoing,
-    /// They asked us, and we haven't answered.
-    Incoming,
-    /// They asked us and we said no. Kept so asking again stays quiet.
-    Declined,
-}
-
-impl RequestState {
-    fn to_i64(self) -> i64 {
-        match self {
-            Self::Outgoing => 0,
-            Self::Incoming => 1,
-            Self::Declined => 2,
-        }
-    }
-    fn from_i64(v: i64) -> Option<Self> {
-        Some(match v {
-            0 => Self::Outgoing,
-            1 => Self::Incoming,
-            2 => Self::Declined,
-            _ => return None,
-        })
-    }
-}
-
-/// A friend request we sent or got.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FriendRequest {
-    pub peer: PublicKey,
-    /// The name they asked with (or we know them by).
-    pub name: String,
-    /// Where to reach them, as they said (encoded by the caller).
-    pub addr: Option<Vec<u8>>,
-    pub state: RequestState,
-    pub at_ms: u64,
-}
-
-/// Someone this device added as a friend. Friends can message us whether
-/// or not we share a server.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Friend {
-    pub peer: PublicKey,
-    /// The name their friend code gave, until we hear a newer one.
-    pub name: String,
-    /// Where to reach them, as their code gave it (encoded by the caller).
-    pub addr: Option<Vec<u8>>,
-    pub added_at_ms: u64,
-}
-
 /// The tables a feed is kept in: servers' and direct messages' are apart,
 /// so neither can be mistaken for the other.
 struct Tables {
@@ -751,19 +698,9 @@ impl Store {
                  data   BLOB NOT NULL,
                  PRIMARY KEY (dm_id, id)
              );
-             CREATE TABLE IF NOT EXISTS friends (
-                 peer_id   BLOB PRIMARY KEY,
-                 name      TEXT NOT NULL,
-                 addr      BLOB,
-                 added_at  INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS friend_requests (
-                 peer_id   BLOB PRIMARY KEY,
-                 name      TEXT NOT NULL,
-                 addr      BLOB,
-                 state     INTEGER NOT NULL,
-                 at        INTEGER NOT NULL
-             );
+             -- Friends were removed; anyone in a server with us can message.
+             DROP TABLE IF EXISTS friends;
+             DROP TABLE IF EXISTS friend_requests;
              CREATE TABLE IF NOT EXISTS mod_actions (
                  server_id  BLOB NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
                  key        TEXT NOT NULL,
@@ -1286,151 +1223,6 @@ impl Store {
         Ok(())
     }
 
-    /// Adds or updates a friend. Returns true if they are new.
-    pub fn add_friend(&self, peer: PublicKey, name: &str, addr: Option<&[u8]>) -> Result<bool> {
-        if peer == self.secret_key()?.public() {
-            return Err(Error::IdInUse(beacon_core::dm_id(&peer, &peer)));
-        }
-        let name: String = name.chars().take(beacon_core::MAX_NAME_CHARS).collect();
-        let new = self.conn.execute(
-            "INSERT OR IGNORE INTO friends (peer_id, name, addr, added_at) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                &peer.as_bytes()[..],
-                name,
-                addr,
-                beacon_core::now_ms() as i64
-            ],
-        )? > 0;
-        if !new {
-            self.conn.execute(
-                "UPDATE friends SET name = ?2, addr = COALESCE(?3, addr) WHERE peer_id = ?1",
-                params![&peer.as_bytes()[..], name, addr],
-            )?;
-        }
-        Ok(new)
-    }
-
-    pub fn remove_friend(&self, peer: &PublicKey) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM friends WHERE peer_id = ?1",
-            [&peer.as_bytes()[..]],
-        )?;
-        Ok(())
-    }
-
-    /// Everyone we added, oldest first.
-    pub fn friends(&self) -> Result<Vec<Friend>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT peer_id, name, addr, added_at FROM friends ORDER BY added_at, rowid",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<Vec<u8>>>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (peer, name, addr, at) = row?;
-            if let Ok(arr) = <[u8; 32]>::try_from(peer.as_slice())
-                && let Ok(peer) = PublicKey::from_bytes(&arr)
-            {
-                out.push(Friend {
-                    peer,
-                    name,
-                    addr,
-                    added_at_ms: at.max(0) as u64,
-                });
-            }
-        }
-        Ok(out)
-    }
-
-    /// Records where a friend request with `peer` stands, replacing any
-    /// earlier one. Returns true if it wasn't already in that state.
-    pub fn set_friend_request(
-        &self,
-        peer: PublicKey,
-        name: &str,
-        addr: Option<&[u8]>,
-        state: RequestState,
-    ) -> Result<bool> {
-        let name: String = name.chars().take(beacon_core::MAX_NAME_CHARS).collect();
-        let before = self.friend_request(&peer)?.map(|r| r.state);
-        self.conn.execute(
-            "INSERT INTO friend_requests (peer_id, name, addr, state, at) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(peer_id) DO UPDATE SET name = ?2, addr = COALESCE(?3, addr), state = ?4,
-               at = CASE WHEN state = ?4 THEN at ELSE ?5 END",
-            params![
-                &peer.as_bytes()[..],
-                name,
-                addr,
-                state.to_i64(),
-                beacon_core::now_ms() as i64
-            ],
-        )?;
-        Ok(before != Some(state))
-    }
-
-    /// Forgets any friend request with `peer`.
-    pub fn clear_friend_request(&self, peer: &PublicKey) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM friend_requests WHERE peer_id = ?1",
-            [&peer.as_bytes()[..]],
-        )?;
-        Ok(())
-    }
-
-    /// The friend request with `peer`, if there is one.
-    pub fn friend_request(&self, peer: &PublicKey) -> Result<Option<FriendRequest>> {
-        Ok(self
-            .friend_requests()?
-            .into_iter()
-            .find(|r| r.peer == *peer))
-    }
-
-    /// Every friend request, oldest first, declined ones included.
-    pub fn friend_requests(&self) -> Result<Vec<FriendRequest>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT peer_id, name, addr, state, at FROM friend_requests ORDER BY at, rowid",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<Vec<u8>>>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (peer, name, addr, state, at) = row?;
-            if let Ok(arr) = <[u8; 32]>::try_from(peer.as_slice())
-                && let Ok(peer) = PublicKey::from_bytes(&arr)
-                && let Some(state) = RequestState::from_i64(state)
-            {
-                out.push(FriendRequest {
-                    peer,
-                    name,
-                    addr,
-                    state,
-                    at_ms: at.max(0) as u64,
-                });
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn is_friend(&self, peer: &PublicKey) -> Result<bool> {
-        Ok(self
-            .conn
-            .prepare("SELECT 1 FROM friends WHERE peer_id = ?1")?
-            .exists([&peer.as_bytes()[..]])?)
-    }
-
     /// True when `peer` is in a server with us: they wrote in it, or their
     /// newest join record says they are in it. Only they may start a
     /// conversation with us.
@@ -1463,9 +1255,6 @@ impl Store {
                 best = Some((at, name.to_string()));
             }
         };
-        if let Some(f) = self.friends()?.into_iter().find(|f| f.peer == *peer) {
-            consider(f.added_at_ms, &f.name);
-        }
         let ids: Vec<ServerId> = self.feeds.keys().copied().collect();
         for id in ids {
             let feed = &self.feeds[&id];
