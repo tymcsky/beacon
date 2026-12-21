@@ -48,10 +48,10 @@ function renderSettings(info) {
     const sub = document.createElement("div");
     sub.className = "member-sub";
     sub.textContent = {
-      joined: (me ? "You · " : "") + `joined ${fmtTime(m.at_ms)}`,
-      left: `Left ${fmtTime(m.at_ms)}`,
-      kicked: `Removed ${fmtTime(m.at_ms)}`,
-      banned: `Banned ${fmtTime(m.at_ms)}`,
+      joined: `${me ? "You · joined" : "Joined"} ${fmtDay(m.at_ms)}`,
+      left: `Left ${fmtDay(m.at_ms)}`,
+      kicked: `Removed ${fmtDay(m.at_ms)}`,
+      banned: `Banned ${fmtDay(m.at_ms)}`,
     }[m.standing];
     text.append(name, sub);
     li.append(newAvatar(m.id, m.name, "sm"), text);

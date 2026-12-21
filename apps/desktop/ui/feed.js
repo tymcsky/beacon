@@ -1,11 +1,22 @@
 // The text feed: drawing messages, keeping track of what's been read, and
 // sending from the composer.
 
+// "Nov 21", or "Nov 21, 2025" for another year.
+function fmtDay(ms) {
+  const d = new Date(ms);
+  const year = d.getFullYear() === new Date().getFullYear() ? undefined : "numeric";
+  return d.toLocaleDateString([], { month: "short", day: "numeric", year });
+}
+
+// "7:57 PM" today, "Yesterday 7:57 PM", else "Nov 21, 7:57 PM".
 function fmtTime(ms) {
   const d = new Date(ms);
-  const today = new Date();
   const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  return d.toDateString() === today.toDateString() ? time : `${d.toLocaleDateString()} ${time}`;
+  const yesterday = new Date();
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (d.toDateString() === new Date().toDateString()) return time;
+  if (d.toDateString() === yesterday.toDateString()) return `Yesterday ${time}`;
+  return `${fmtDay(ms)}, ${time}`;
 }
 
 function nearBottom(el) {
