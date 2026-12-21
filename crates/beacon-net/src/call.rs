@@ -64,6 +64,7 @@ use tokio::sync::{mpsc, watch};
 use super::*;
 use tracing::info;
 
+mod codecs;
 mod control;
 mod presence;
 mod soundboard;
@@ -362,6 +363,11 @@ pub enum CallEvent {
         peer: PublicKey,
         sound: beacon_core::Sound,
     },
+    /// The video codec families everyone else in the call decodes changed
+    /// (`None`: we are alone). Our encoders should use one of these.
+    Decoders {
+        families: Option<Vec<String>>,
+    },
 }
 
 /// How good a link is overall, for a quick glance.
@@ -436,6 +442,8 @@ impl Node {
             wants: Mutex::new(HashMap::new()),
             keyframe_asked: Default::default(),
             audio_loss: Mutex::new(None),
+            decoders: Default::default(),
+            common_decoders: Default::default(),
             sounds: Default::default(),
             tasks: Mutex::new(Vec::new()),
             rt: self.inner.rt.clone(),
@@ -586,6 +594,10 @@ pub(crate) struct CallState {
     keyframe_asked: [[Mutex<Option<Instant>>; 2]; 2],
     /// Voice loss last given to the app.
     audio_loss: Mutex<Option<u8>>,
+    /// Codec families our app decodes, and what everyone else decodes as
+    /// last told to the app.
+    decoders: Mutex<Vec<String>>,
+    common_decoders: Mutex<Option<Option<Vec<String>>>>,
     sounds: soundboard::CallSounds,
     tasks: Mutex<Vec<AbortOnDropHandle<()>>>,
     rt: tokio::runtime::Handle,
@@ -984,6 +996,7 @@ impl CallState {
             meter: Mutex::new(QualityMeter::new(&conn)),
             audio_loss: Mutex::new(LossMeter::default()),
             remote_loss: AtomicU32::new(0),
+            decoders: Mutex::new(None),
         });
         let me = Arc::downgrade(self);
         let tasks = vec![
@@ -1000,6 +1013,8 @@ impl CallState {
         let _ = shared
             .control
             .try_send(Control::State(self.local.lock().unwrap().clone()));
+        let families = self.decoders.lock().unwrap().clone();
+        let _ = shared.control.try_send(Control::Decoders { families });
         update_path(&shared);
         let relayed = shared.relayed.load(Ordering::Relaxed);
         let rtt_ms = shared.rtt_ms.load(Ordering::Relaxed);
@@ -1069,6 +1084,8 @@ struct LinkShared {
     audio_loss: Mutex<LossMeter>,
     /// Voice loss this peer reports from us, in percent.
     remote_loss: AtomicU32,
+    /// Codec families this peer decodes, once it said.
+    decoders: Mutex<Option<Vec<String>>>,
 }
 
 /// Counts voice packets lost on a link. Senders stop sending between words,
@@ -1658,6 +1675,7 @@ async fn call_tick(call: Weak<CallState>) {
             return;
         };
         let node = inner.node();
+        call.decoders_changed();
         // Paths: relayed or direct, and round trip.
         let links: Vec<_> = call
             .links

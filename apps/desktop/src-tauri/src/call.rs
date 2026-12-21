@@ -27,6 +27,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::{CmdResult, err, server_id};
 
+pub mod codecs;
 mod events;
 pub mod incoming;
 pub mod outgoing;
@@ -90,6 +91,8 @@ pub struct CallApp {
     screen_volumes: Mutex<HashMap<PublicKey, f32>>,
     /// Received video, until the webview's decoders pull it.
     video_in: Arc<incoming::Inbox>,
+    /// Video codec families the webview decodes, for this and later calls.
+    decoders: Mutex<Vec<String>>,
     sounds: soundboard::Soundboard,
 }
 
@@ -174,6 +177,8 @@ pub struct CallDto {
     input: Option<String>,
     output: Option<String>,
     audio_error: Option<String>,
+    /// Codec families everyone else decodes (`None`: anything goes).
+    decoders: Option<Vec<String>>,
 }
 
 fn call_dto(
@@ -199,6 +204,7 @@ fn call_dto(
         input,
         output,
         audio_error,
+        decoders: active.call.common_decoders(),
     }
 }
 
@@ -226,6 +232,7 @@ pub async fn join_call(
     });
     let call = node.join_call(server, sink).await.map_err(err)?;
     call.set_upload_limit(app.upload_limit.load(Ordering::Relaxed));
+    call.set_decoders(app.decoders.lock().unwrap().clone());
     // Don't stay in the call behind the UI's back if this fails: the UI
     // would show us out while friends still see and hear us.
     let (input, output, audio_error) = match start_engine(&app, &call, &slot).await {
