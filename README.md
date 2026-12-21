@@ -251,8 +251,10 @@ Built for low latency and low bandwidth:
   WebCodecs, preferring the GPU's H.264 encoder (`latencyMode: realtime`),
   so encoding a 1080p screen barely touches the CPU the game is using.
   Where the GPU encodes **AV1 or H.265** (AV1 on roughly RTX 40, Arc and
-  RX 7000 and newer), Beacon uses it instead, for about a third to half
-  less bitrate at the same quality, but only if everyone else in the call
+  RX 7000 and newer), Beacon uses it instead, and takes the saving as
+  upload: auto ceilings drop to 70% for AV1 and 75% for H.265 (the small
+  version too), about the same picture for less bandwidth per watcher. This
+  happens only if everyone else in the call
   decodes it on their GPU: each caller tells the others which codecs it
   decodes, and older versions count as H.264 only. When someone who can't
   joins, that stream moves to H.264 for everyone watching it (a keyframe,
@@ -280,7 +282,7 @@ Built for low latency and low bandwidth:
   during a call.
 - **You pick the screenshare quality.** The share button asks for a preset
   and a bitrate limit (remembered for next time). Auto ceilings are tuned
-  for realtime H.264: 720p30 1.5 Mbps, 720p60 2.5, 1080p30 3, 1080p60 4.5
+  for realtime H.264 (and scaled down for AV1 or H.265): 720p30 1.5 Mbps, 720p60 2.5, 1080p30 3, 1080p60 4.5
   (default), 1440p60 8, and "sharp text" 1080p15 at 1.2 Mbps with the
   encoder told to keep detail over motion. The capturer downscales to the
   preset (never upscales), the H.264 level follows the pixel rate, and a
@@ -299,7 +301,10 @@ Built for low latency and low bandwidth:
 - **One QUIC stream per video frame.** A frame not acknowledged within its
   deadline (300 ms, keyframes 800 ms) is reset instead of queueing behind
   newer ones; frames that depended on it are cancelled and the next frame to
-  that peer is a keyframe. Receivers reorder briefly and ask for a keyframe
+  that peer is a keyframe. A late frame that nothing refers to (every other
+  frame of a 60 fps stream with two temporal layers) is just skipped on both
+  ends: no keyframe, so one bad moment on one link doesn't send a big frame
+  to everyone watching. Receivers reorder briefly and ask for a keyframe
   when they can't go on.
 - **Bitrate follows the link.** Per peer and track, the sender watches how
   long frames take to be acknowledged; a rise over the fastest time seen
