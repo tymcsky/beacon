@@ -1,6 +1,9 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
+// Elements come from index.html, whose ids map to many element types, so
+// lookups are untyped rather than cast at every use.
+/** @type {(id: string) => any} */
 const $ = (id) => document.getElementById(id);
 
 // Turn off the webview's own right-click menu (back, refresh, inspect, print).
@@ -10,7 +13,7 @@ document.addEventListener("contextmenu", (e) => {
   const t = e.target instanceof Element ? e.target : null;
   const field = t?.closest("input, textarea, [contenteditable]:not([contenteditable='false'])");
   const typing =
-    field && (field.tagName !== "INPUT" || ["text", "search", "url", "email", "password", "number", ""].includes(field.type));
+    field && (!(field instanceof HTMLInputElement) || ["text", "search", "url", "email", "password", "number", ""].includes(field.type));
   if (!typing) e.preventDefault();
 });
 
@@ -39,21 +42,24 @@ function saveExpanded() {
   localStorage.setItem("beacon.expanded", JSON.stringify([...state.expanded]));
 }
 
+// Timers that hide or redraw something a moment later; each restarts on a new call.
+const timers = { notice: 0, error: 0, delivery: 0, members: 0 };
+
 // A short neutral note at the bottom of the window.
 function showNotice(text) {
   const el = $("notice");
   el.textContent = text;
   el.hidden = false;
-  clearTimeout(showNotice.timer);
-  showNotice.timer = setTimeout(() => (el.hidden = true), 4000);
+  clearTimeout(timers.notice);
+  timers.notice = setTimeout(() => (el.hidden = true), 4000);
 }
 
 function showError(e) {
   const el = $("error");
   el.textContent = String(e);
   el.hidden = false;
-  clearTimeout(showError.timer);
-  showError.timer = setTimeout(() => (el.hidden = true), 6000);
+  clearTimeout(timers.error);
+  timers.error = setTimeout(() => (el.hidden = true), 6000);
 }
 
 async function call(cmd, args, options) {
@@ -89,7 +95,7 @@ const photoUrl = (hash) => `${photoBase}${hash}?t=image%2Fjpeg`;
 function avatar(el, id, name) {
   el.dataset.avatarId = id;
   el.dataset.avatarName = name ?? "";
-  el.style.setProperty("--hue", hue(id));
+  el.style.setProperty("--hue", String(hue(id)));
   const photo = state.avatars.get(id);
   el.classList.toggle("photo", !!photo);
   if (photo) {
@@ -105,7 +111,7 @@ function avatar(el, id, name) {
 // Repaints every avatar of `id` on screen, and call tiles' backdrops.
 function refreshAvatars(id) {
   const sel = `[data-avatar-id="${CSS.escape(id)}"]`;
-  for (const el of document.querySelectorAll(`.avatar${sel}`)) avatar(el, id, el.dataset.avatarName);
+  for (const el of /** @type {NodeListOf<HTMLElement>} */ (document.querySelectorAll(`.avatar${sel}`))) avatar(el, id, el.dataset.avatarName);
   for (const el of document.querySelectorAll(`.tile${sel}`)) tilePhoto(el, id);
 }
 
@@ -332,8 +338,8 @@ function renderDelivery() {
       ? "Sending…"
       : `${waiting === 1 ? "1 message is" : `${waiting} messages are`} waiting for ${d.name}. ` +
         `They'll get ${waiting === 1 ? "it" : "them"} the next time you're both online.`;
-  clearTimeout(renderDelivery.timer);
-  if (age < 4000) renderDelivery.timer = setTimeout(renderDelivery, 4000 - age + 50);
+  clearTimeout(timers.delivery);
+  if (age < 4000) timers.delivery = setTimeout(renderDelivery, 4000 - age + 50);
 }
 
 // A red pill with how many messages mention you.
@@ -462,7 +468,7 @@ async function selectServer(id, view) {
   renderView();
   // Conversations have no call.
   if (typeof CallUI !== "undefined") CallUI.onServer(currentDm() ? null : id);
-  if (typeof MediaUI !== "undefined") MediaUI.onServer(id);
+  if (typeof MediaUI !== "undefined") MediaUI.onServer();
   if (changed && typeof ChatUI !== "undefined") ChatUI.onServer(id);
   if (changed || !view) await Promise.all([loadMessages(), loadStatuses()]);
   if (id && state.view === "chat") $("message-input").focus();
@@ -547,8 +553,8 @@ function appendMessage(m) {
   list.insertBefore(li, before);
   if (stick) list.scrollTop = list.scrollHeight;
   if (m.mine && currentDm()?.id === m.server_id) {
-    clearTimeout(appendMessage.delivery);
-    appendMessage.delivery = setTimeout(renderDelivery, 0);
+    clearTimeout(timers.delivery);
+    timers.delivery = setTimeout(renderDelivery, 0);
   }
 }
 
@@ -644,8 +650,8 @@ function noteMember(m) {
   const prev = state.members.get(m.author_id);
   if (prev && prev.last > m.sent_at_ms) return;
   state.members.set(m.author_id, { name: m.author_name, last: m.sent_at_ms });
-  clearTimeout(noteMember.timer);
-  noteMember.timer = setTimeout(renderMembers, 0);
+  clearTimeout(timers.members);
+  timers.members = setTimeout(renderMembers, 0);
 }
 
 // Names are chosen freely, so two people can show the same one, e.g. to
@@ -799,13 +805,13 @@ $("member-menu").addEventListener("click", (e) => {
   if (b.dataset.action === "message") openDm(id);
 });
 document.addEventListener("click", (e) => {
-  if (!e.target.closest("#member-menu")) closeMemberMenu();
+  if (!/** @type {Element} */ (e.target).closest("#member-menu")) closeMemberMenu();
 });
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape" || !memberMenu.id) return;
   const id = memberMenu.id;
   closeMemberMenu();
-  document.querySelector(`.member-list .member[data-id="${CSS.escape(id)}"]`)?.focus();
+  /** @type {HTMLElement | null} */ (document.querySelector(`.member-list .member[data-id="${CSS.escape(id)}"]`))?.focus();
 });
 $("member-list").addEventListener("scroll", closeMemberMenu);
 window.addEventListener("resize", closeMemberMenu);
@@ -1063,6 +1069,9 @@ async function loadRoster() {
 }
 
 // Asks before kicking, banning or unbanning someone.
+// What the open moderation confirmation does once confirmed.
+let pendingModeration = null;
+
 function confirmModerate(info, m, action) {
   const who = m.name || "them";
   const text = {
@@ -1086,7 +1095,7 @@ function confirmModerate(info, m, action) {
   $("confirm-text").textContent = text[1];
   $("confirm-ok").textContent = text[2];
   $("confirm-ok").className = "btn " + (action === "unban" ? "primary" : "danger");
-  confirmModerate.pending = async () => {
+  pendingModeration = async () => {
     await call("moderate", { serverId: info.id, memberId: m.id, action });
     await loadRoster();
     if (action === "unban") await loadMessages();
@@ -1096,8 +1105,8 @@ function confirmModerate(info, m, action) {
 
 $("confirm-ok").addEventListener("click", safe(async () => {
   $("confirm-dialog").close();
-  const run = confirmModerate.pending;
-  confirmModerate.pending = null;
+  const run = pendingModeration;
+  pendingModeration = null;
   if (run) await run();
 }));
 
@@ -1286,7 +1295,7 @@ $("status-menu").addEventListener("click", (e) => {
 });
 
 document.addEventListener("click", (e) => {
-  if (!e.target.closest("#status-menu")) closeStatusMenu();
+  if (!/** @type {Element} */ (e.target).closest("#status-menu")) closeStatusMenu();
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("status-menu").hidden) {
@@ -1333,8 +1342,8 @@ listen("presence:changed", ({ payload: p }) => {
   if (p.server_id !== state.current) return;
   if (p.status) state.status.set(p.id, p.status);
   else state.status.delete(p.id);
-  clearTimeout(renderMembers.timer);
-  renderMembers.timer = setTimeout(renderMembers, 50);
+  clearTimeout(timers.members);
+  timers.members = setTimeout(renderMembers, 50);
 });
 
 listen("presence:me", ({ payload }) => {
@@ -1445,7 +1454,7 @@ listen("update:ready", ({ payload }) => showUpdate(payload));
 
 // Restarts into the downloaded update. In a call, the first click turns the
 // button into a confirmation instead of opening a dialog.
-async function restartToUpdate(btn, label) {
+async function restartToUpdate(btn) {
   const inCall = !$("call-bar").hidden;
   btn.title = "";
   if (inCall && btn.dataset.confirm !== "1") {

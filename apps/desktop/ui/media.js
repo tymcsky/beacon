@@ -53,7 +53,7 @@ const MediaUI = (() => {
       invoke("open_link", { url }).catch(showError);
       return;
     }
-    const dlg = document.getElementById("link-dialog");
+    const dlg = /** @type {HTMLDialogElement} */ (document.getElementById("link-dialog"));
     document.getElementById("link-why").textContent = why;
     document.getElementById("link-url").textContent = url;
     const ok = document.getElementById("confirm-link");
@@ -161,7 +161,7 @@ const MediaUI = (() => {
   document.addEventListener("auxclick", onLinkClick);
   // Dragging a link out could drop it somewhere that runs it.
   document.addEventListener("dragstart", (e) => {
-    if (e.target.closest?.("a[href]")) e.preventDefault();
+    if (/** @type {Element} */ (e.target).closest?.("a[href]")) e.preventDefault();
   });
 
   // ---- fetching ----
@@ -208,12 +208,14 @@ const MediaUI = (() => {
   });
 
   // Loads media only once it scrolls near the visible part of the feed.
+  // Each item's loader is kept here until it comes into view.
+  const loaders = new WeakMap();
   const lazy = new IntersectionObserver(
     (entries) => {
       for (const e of entries) {
         if (!e.isIntersecting) continue;
         lazy.unobserve(e.target);
-        e.target._load?.();
+        loaders.get(e.target)?.();
       }
     },
     { root: document.getElementById("messages"), rootMargin: "600px 0px" },
@@ -248,6 +250,11 @@ const MediaUI = (() => {
 
   // One photo, GIF or video. `a` is the attachment, `m` the message.
   // `onOpen` replaces what a click does once it has loaded.
+  /**
+   * @param {any} m
+   * @param {any} a
+   * @param {{ single?: boolean, direct?: boolean, onOpen?: () => void }} [opts]
+   */
   function mediaItem(m, a, { single, direct, onOpen } = {}) {
     const kind = kindOf(a.mime);
     const item = el("button", `media-item ${kind}`);
@@ -311,7 +318,7 @@ const MediaUI = (() => {
 
     // What shows in the feed: the thumbnail if there is one, else the
     // file itself. GIFs then swap in the animated file when small enough.
-    item._load = () => {
+    loaders.set(item, () => {
       const still = thumb ?? (kind === "video" ? null : a);
       const afterStill = () => {
         if (kind === "gif" && a.size <= AUTO_GIF && still !== a) {
@@ -331,7 +338,7 @@ const MediaUI = (() => {
           })
           .catch(() => showFailed(item, go));
       go();
-    };
+    });
     lazy.observe(item);
 
     item.addEventListener("click", () => {
@@ -444,11 +451,12 @@ const MediaUI = (() => {
     cap.textContent = [a.name, a.width && a.height ? `${a.width}×${a.height}` : "", fmtBytes(a.size)]
       .filter(Boolean)
       .join(" · ");
-    document.getElementById("lightbox").showModal();
+    /** @type {HTMLDialogElement} */ (document.getElementById("lightbox")).showModal();
   }
 
   document.getElementById("lightbox").addEventListener("click", (e) => {
-    if (e.target.id === "lightbox" || e.target.id === "lightbox-body") e.currentTarget.close();
+    const t = /** @type {Element} */ (e.target);
+    if (t.id === "lightbox" || t.id === "lightbox-body") /** @type {HTMLDialogElement} */ (e.currentTarget).close();
   });
 
   // ---- composing ----
@@ -764,7 +772,7 @@ const MediaUI = (() => {
     e.preventDefault();
     dragDepth = 0;
     $("drop-zone").hidden = true;
-    addFiles([...e.dataTransfer.files]);
+    addFiles([.../** @type {DragEvent} */ (e).dataTransfer.files]);
   });
 
   // A different server's composer starts empty.

@@ -200,7 +200,7 @@ const ChatUI = (() => {
   // Redraws a message's text, reply, reactions and pin after it changed.
   function update(m) {
     if (m.server_id !== state.current) return;
-    const li = document.querySelector(`#messages li[data-id="${CSS.escape(m.id)}"]`);
+    const li = /** @type {HTMLElement | null} */ (document.querySelector(`#messages li[data-id="${CSS.escape(m.id)}"]`));
     if (!li) return;
     if (li.querySelector(".edit-box")) {
       // Being edited here: keep the box, apply the rest once it closes.
@@ -437,7 +437,7 @@ const ChatUI = (() => {
     pickerFor = null;
   }
   document.addEventListener("mousedown", (e) => {
-    if (!$("emoji-picker").hidden && !e.target.closest("#emoji-picker, .reaction.add, .msg-tools [data-act=pick]")) closePicker();
+    if (!$("emoji-picker").hidden && !/** @type {Element} */ (e.target).closest("#emoji-picker, .reaction.add, .msg-tools [data-act=pick]")) closePicker();
   });
 
   // ---- @ autocomplete in the composer ----
