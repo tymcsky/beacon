@@ -133,7 +133,7 @@ button:disabled { cursor: default; }
   :root { --members-w: 200px; }
 }
 @media (max-width: 900px) {
-  :root { --sidebar-w: 200px; }
+  :root { --sidebar-w: 216px; --members-w: 184px; }
 }
 
 /* ---- avatars ---- */
