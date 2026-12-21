@@ -4,6 +4,7 @@
 
 use iroh::endpoint::{RecvStream, SendStream};
 
+use super::relay::RelayCaps;
 use super::*;
 
 /// Largest control message accepted from a peer.
@@ -53,6 +54,24 @@ pub(super) enum Control {
     /// H.264 and VP8.
     Decoders {
         families: Vec<String>,
+    },
+    /// What the sender does with forwarded screenshares (see `relay`).
+    /// Versions from before this skip it, and never get forwarded frames.
+    Relay(RelayCaps),
+    /// From a sharer to its hub: forward our screen to these watchers, each
+    /// starting from what its direct link took (none: stop).
+    RelayTo {
+        peers: Vec<(PublicKey, u32)>,
+    },
+    /// From a sharer to a watcher: our screen now comes through this hub
+    /// (`None`: straight from us).
+    RelayVia {
+        hub: Option<PublicKey>,
+    },
+    /// From a hub to the sharer: what each of its links to the sharer's
+    /// watchers takes, in bits per second.
+    RelayRates {
+        rates: Vec<(PublicKey, u32)>,
     },
 }
 
@@ -197,6 +216,13 @@ pub(super) async fn control_reader(
                 *link.decoders.lock().unwrap() = Some(codecs::checked(families));
                 call.decoders_changed();
             }
+            Control::Relay(caps) => {
+                *link.relay.caps.lock().unwrap() = caps;
+                call.update_bitrates();
+            }
+            Control::RelayTo { peers } => call.on_relay_to(&link, peers),
+            Control::RelayVia { hub } => call.on_relay_via(&link, hub),
+            Control::RelayRates { rates } => call.on_relay_rates(&link, rates),
         }
     }
 }
