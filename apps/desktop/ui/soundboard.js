@@ -85,7 +85,7 @@ const Soundboard = (() => {
     add.type = "button";
     add.className = "sb-sound sb-add-btn";
     add.title = "Add a sound (up to 5 seconds)";
-    add.append(icon("plus"), text("span", "Add sound"));
+    add.append(svgIcon("plus"), text("span", "Add sound"));
     add.addEventListener("click", () => fileInput.click());
     grid.append(add);
   }
@@ -108,7 +108,7 @@ const Soundboard = (() => {
       del.className = "icon-btn sm sb-remove";
       del.title = `Remove "${s.name}" for everyone`;
       del.setAttribute("aria-label", del.title);
-      del.append(icon("x", "sm"));
+      del.append(svgIcon("x", "sm"));
       del.addEventListener("click", () => remove(s));
       wrap.append(del);
     }
@@ -120,15 +120,6 @@ const Soundboard = (() => {
     el.textContent = value;
     if (cls) el.className = cls;
     return el;
-  }
-
-  function icon(name, cls = "") {
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("class", "icon " + cls);
-    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
-    use.setAttribute("href", "#i-" + name);
-    svg.append(use);
-    return svg;
   }
 
   async function play(id) {
