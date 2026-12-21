@@ -140,6 +140,7 @@ pub fn emit_event(handle: &AppHandle, app: &CallApp, event: CallEvent) -> tauri:
             super::soundboard::on_remote_sound(handle, app, peer, sound);
             Ok(())
         }
+        CallEvent::Decoders { families } => handle.emit("call:decoders", families),
         CallEvent::Ended { server } => {
             let mut active = app.active.lock().unwrap();
             if active.as_ref().is_some_and(|a| a.call.server() == server) {

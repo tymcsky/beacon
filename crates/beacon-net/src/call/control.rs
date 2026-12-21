@@ -48,6 +48,12 @@ pub(super) enum Control {
     Sound {
         id: beacon_core::SoundId,
     },
+    /// Video codec families the sender decodes (e.g. `av01`, `hvc1`,
+    /// `avc1`). Versions from before this skip it and are taken to decode
+    /// H.264 and VP8.
+    Decoders {
+        families: Vec<String>,
+    },
 }
 
 pub(super) async fn write_control(send: &mut SendStream, msg: &Control) -> Result<()> {
@@ -187,6 +193,10 @@ pub(super) async fn control_reader(
                 call.update_audio_loss();
             }
             Control::Sound { id } => call.on_sound(link.id, id),
+            Control::Decoders { families } => {
+                *link.decoders.lock().unwrap() = Some(codecs::checked(families));
+                call.decoders_changed();
+            }
         }
     }
 }

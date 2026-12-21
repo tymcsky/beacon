@@ -250,14 +250,30 @@ Built for low latency and low bandwidth:
 - **Video and screenshare** are captured and encoded in the webview with
   WebCodecs, preferring the GPU's H.264 encoder (`latencyMode: realtime`),
   so encoding a 1080p screen barely touches the CPU the game is using.
+  Where the GPU encodes **AV1 or H.265** (AV1 on roughly RTX 40, Arc and
+  RX 7000 and newer), Beacon uses it instead, for about a third to half
+  less bitrate at the same quality, but only if everyone else in the call
+  decodes it on their GPU: each caller tells the others which codecs it
+  decodes, and older versions count as H.264 only. When someone who can't
+  joins, that stream moves to H.264 for everyone watching it (a keyframe,
+  no interruption beyond that); it stays on H.264 until it is restarted.
+  If the GPU's AV1 or H.265 encoder fails, the stream moves to H.264 too.
   When a link can't take the full bitrate, the encoder steps down to 75% and
   then 50% of the size instead of smearing blocks at full size, and back up
   with some margin; only "sharp text" screenshares keep their size. Captured
   frames are taken on a steady beat at the picked frame rate, so capture
   timing wobble doesn't cost frames, and encoded frames reach Rust in
   batches rather than one IPC call each, so the call overhead can't cap the
-  frame rate. Every 10 s the log says what became of each track's frames
-  (captured, encoded, and why any were skipped).
+  frame rate. Friends' frames come back the same way: the webview pulls
+  whatever arrived since its last pull in one call, so a busy moment costs
+  one bigger batch instead of a growing backlog. If the webview still can't
+  keep up (over 240 frames or 24 MB waiting), what waits is dropped and each
+  stream restarts from a keyframe instead of playing seconds late. A decoder
+  handed a batch at once is only restarted if it stays behind for a second;
+  one that keeps failing on the GPU switches to software decoding. Every 10 s the log says what became of each track's frames
+  (captured, encoded, and why any were skipped). If the encoder fails (a GPU
+  driver hiccup), it is started again, then in software, and the share only
+  ends after the third failure in a minute.
 - **You pick the webcam quality** in Settings, under Video: 360p30 (0.5 Mbps
   ceiling), 480p30 (0.8), 720p30 (1.5, the default), 720p60 (2.5), 1080p30
   (3) or 1080p60 (4.5), and a bitrate limit. It applies right away, also

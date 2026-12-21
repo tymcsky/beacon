@@ -2016,3 +2016,46 @@ async fn server_photos_sync_and_are_checked() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn callers_learn_which_codecs_everyone_decodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mut a_rx = a.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut a_rx, server.id).await;
+
+    let a_call = a
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    a_call.set_decoders(vec!["av01".into(), "hvc1".into(), "avc1".into()]);
+    let b_call = b
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    // Bob's GPU decodes H.265 but not AV1: Alice's encoders must not use AV1.
+    b_call.set_decoders(vec!["hvc1".into(), "avc1".into(), "vp8".into()]);
+    let want = vec!["hvc1".to_string(), "avc1".to_string(), "vp8".to_string()];
+    wait_call_event(
+        &mut a_rx,
+        "what bob decodes",
+        |e| matches!(e, CallEvent::Decoders { families: Some(f) } if *f == want),
+    )
+    .await;
+    assert_eq!(a_call.common_decoders(), Some(want));
+
+    // Bob leaves: Alice is alone, and anything goes again.
+    b.leave_call();
+    wait_call_event(&mut a_rx, "alice alone", |e| {
+        matches!(e, CallEvent::Decoders { families: None })
+    })
+    .await;
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
