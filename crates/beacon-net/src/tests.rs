@@ -1950,3 +1950,69 @@ async fn soundboard_syncs_and_plays_in_calls() {
     .await;
     assert!(a_call.play_sound(sound.id).is_err());
 }
+
+async fn wait_server_photo(
+    rx: &mut broadcast::Receiver<Event>,
+    of: ServerId,
+) -> Option<beacon_core::BlobHash> {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::ServerPhoto { server, photo } = rx.recv().await.unwrap()
+                && server == of
+            {
+                return photo;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for a server photo")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn server_photos_sync_and_are_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mine = a
+        .set_server_photo(server.id, test_png(900, 400).into())
+        .await
+        .unwrap();
+    assert_eq!(a.server_photos().await.unwrap(), vec![(server.id, mine)]);
+
+    // Bob joins later and gets it, as his own re-encoded copy, but can't
+    // change it.
+    let b = node(&dir, "bob").await;
+    let mut b_rx = b.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    let got = wait_server_photo(&mut b_rx, server.id)
+        .await
+        .expect("a photo");
+    let (_, bytes) = b.read_media(got, (0, u64::MAX)).await.unwrap();
+    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).unwrap();
+    assert_eq!(
+        (img.width(), img.height()),
+        (avatar::AVATAR_PX, avatar::AVATAR_PX)
+    );
+    assert_eq!(b.server_photos().await.unwrap(), vec![(server.id, got)]);
+    let png = Bytes::from(test_png(64, 64));
+    assert!(b.set_server_photo(server.id, png.clone()).await.is_err());
+    assert!(b.clear_server_photo(server.id).await.is_err());
+
+    // Removing it reaches Bob too.
+    a.clear_server_photo(server.id).await.unwrap();
+    assert_eq!(wait_server_photo(&mut b_rx, server.id).await, None);
+    assert!(b.server_photos().await.unwrap().is_empty());
+
+    // A version that skips the checks shares a PNG: Bob never shows it.
+    let (h, size) = a.add_media(server.id, png).await.unwrap();
+    a.publish_server_photo(server.id, Some(beacon_core::AvatarRef { hash: h, size }))
+        .await
+        .unwrap();
+    assert_eq!(wait_server_photo(&mut b_rx, server.id).await, None);
+    assert!(b.server_photos().await.unwrap().is_empty());
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}

@@ -116,6 +116,13 @@ Each server's text feed is an iroh-gossip topic whose id is the server id.
   back the history it lacks. Neighbors also re-sync every two minutes.
 - **Invites** are `beacon…` tickets holding the server id, its name and a few
   peer addresses. Anyone with an invite can join and read the history.
+- **Beacon photos**: whoever made a beacon can give it a photo in its
+  settings (right-click it in the sidebar), shown in place of its initials
+  for everyone. Like a profile photo it is cropped square and re-encoded as
+  a small JPEG before it leaves the PC, then named in a signed record in
+  the feed, so friends who were offline or join later get it too. Each peer
+  checks and re-encodes the copy it fetches and shows only its own; records
+  from anyone but the creator are ignored.
 
 ### Photos, GIFs, videos and link previews
 

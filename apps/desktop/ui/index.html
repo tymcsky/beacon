@@ -630,6 +630,11 @@
       <div class="member-text">
         <div id="ss-name" class="ss-name"></div>
         <div id="ss-creator" class="muted small"></div>
+        <div id="ss-photo-actions" class="photo-actions ss-photo-actions" hidden>
+          <button type="button" id="ss-photo-pick" class="btn sm">Upload photo</button>
+          <button type="button" id="ss-photo-remove" class="btn ghost sm" hidden>Remove photo</button>
+        </div>
+        <input type="file" id="ss-photo-input" accept="image/jpeg,image/png,image/webp,image/gif" hidden />
       </div>
       <button type="button" id="ss-invite" class="btn sm"><svg class="icon"><use href="#i-user-plus"/></svg> Invite</button>
     </div>
