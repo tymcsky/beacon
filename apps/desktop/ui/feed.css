@@ -341,10 +341,11 @@ dialog.lightbox::backdrop { background: transparent; backdrop-filter: none; }
 .reply-bar strong { color: var(--text); }
 .icon-btn.sm { width: 26px; height: 26px; }
 .reply-bar:not([hidden]) ~ .composer { position: relative; }
-.reply-bar:not([hidden]) + .mention-list + .composer-tray { margin-top: 0; }
+.reply-bar:not([hidden]) + .composer-tray { margin-top: 0; }
 
+.compose-area { position: relative; display: flex; flex-direction: column; }
 .mention-list {
-  position: absolute; left: 16px; right: 16px; bottom: 68px; z-index: 5; list-style: none; margin: 0; padding: 6px;
+  position: absolute; left: 16px; right: 16px; bottom: calc(100% - 4px); z-index: 5; list-style: none; margin: 0; padding: 6px;
   background: var(--bg-2); border: 1px solid var(--bg-3); border-radius: var(--r-md); box-shadow: var(--shadow);
 }
 .mention-option { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: var(--r-sm); cursor: pointer; }
