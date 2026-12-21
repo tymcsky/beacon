@@ -27,6 +27,30 @@ function photo(hash) {
 <path d="M0 90 L50 45 L80 70 L110 40 L160 90 Z" fill="hsl(${h} 40% 15% / .6)"/></svg>`;
 }
 
+// A 2x2 PNG and a second of silence, for scenes that attach files.
+const PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGNk+M/AwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==",
+  "base64",
+);
+const WAV = (() => {
+  const rate = 8000;
+  const b = Buffer.alloc(44 + rate);
+  b.write("RIFF", 0);
+  b.writeUInt32LE(36 + rate, 4);
+  b.write("WAVEfmt ", 8);
+  b.writeUInt32LE(16, 16);
+  b.writeUInt16LE(1, 20);
+  b.writeUInt16LE(1, 22);
+  b.writeUInt32LE(rate, 24);
+  b.writeUInt32LE(rate, 28);
+  b.writeUInt16LE(1, 32);
+  b.writeUInt16LE(8, 34);
+  b.write("data", 36);
+  b.writeUInt32LE(rate, 40);
+  b.fill(128, 44);
+  return b;
+})();
+
 // Each scene opens the app in some state, then does a few clicks.
 const SCENES = {
   "chat": async () => {},
@@ -58,6 +82,38 @@ const SCENES = {
   "empty": { scene: { empty: true }, run: async () => {} },
   "daylight": { theme: "daylight", run: async () => {} },
   "daylight-call": { theme: "daylight", scene: { inCall: true }, run: async (page) => setView(page, "call") },
+  "composer": async (page) => {
+    await page.setInputFiles("#file-input", [
+      { name: "clip.png", mimeType: "image/png", buffer: PNG },
+      { name: "map.png", mimeType: "image/png", buffer: PNG },
+    ]);
+    await page.click("#message-input");
+    await page.keyboard.type("look at this https://example.com/trailer");
+    await page.waitForTimeout(900);
+  },
+  "reply-mention": async (page) => {
+    await page.hover("#messages li.message >> nth=-2");
+    await page.click('#messages .msg-tools [data-act="reply"]');
+    await page.keyboard.type("sure @Ma");
+  },
+  "reply": async (page) => {
+    await page.hover("#messages li.message >> nth=-2");
+    await page.click('#messages .msg-tools [data-act="reply"]');
+    await page.keyboard.type("sure");
+  },
+  "emoji-picker": async (page) => {
+    await page.hover("#messages li.message >> nth=-1");
+    await page.click('#messages .msg-tools [data-act="pick"]');
+  },
+  "soundboard-add": {
+    scene: { inCall: true },
+    run: async (page) => {
+      await setView(page, "call");
+      await page.click("#sb-toggle");
+      await page.setInputFiles("#sb-file", { name: "victory.wav", mimeType: "audio/wav", buffer: WAV });
+    },
+  },
+  "overlay": { page: "overlay.html", size: { width: 420, height: 260 }, run: async () => {} },
   "update": { scene: { update: true }, run: async () => {} },
 };
 
@@ -73,7 +129,8 @@ async function setView(page, view) {
 
 async function shoot(browser, name, out, size) {
   const def = SCENES[name];
-  const { scene = {}, theme, run } = typeof def === "function" ? { run: def } : def;
+  const { scene = {}, theme, run, page: html = "index.html", size: fixed } = typeof def === "function" ? { run: def } : def;
+  if (fixed) size = fixed;
   const page = await browser.newPage({ viewport: size, deviceScaleFactor: 1 });
   page.on("pageerror", (e) => console.error(`[${name}] ${e.message}`));
   // The same moment every run, so two runs' pictures can be compared.
@@ -84,7 +141,7 @@ async function shoot(browser, name, out, size) {
     const hash = new URL(route.request().url()).pathname.slice(1);
     route.fulfill({ contentType: "image/svg+xml", body: photo(hash || "0") });
   });
-  await page.goto("file://" + path.join(UI, "index.html"));
+  await page.goto("file://" + path.join(UI, html));
   await page.waitForTimeout(600);
   await run(page);
   await page.waitForTimeout(400);
