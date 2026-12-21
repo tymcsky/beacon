@@ -224,6 +224,7 @@ dialog.lightbox::backdrop { background: transparent; backdrop-filter: none; }
 .member-text { min-width: 0; }
 .member-list .member-name { display: flex; align-items: center; gap: 6px; }
 .member-name-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#members-online { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .members-note { font-size: 11.5px; color: var(--text-3); padding: 0 8px; }
 
 /* Ours that the other person doesn't have yet. */

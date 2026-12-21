@@ -67,8 +67,8 @@
   border-radius: var(--r-md); background: var(--bg-2); border: 1px solid var(--line);
 }
 .call-bar-info { flex: 1; min-width: 0; text-align: left; display: flex; flex-direction: column; }
-.call-bar-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--green); }
-.call-bar-status .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+.call-bar-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--green); white-space: nowrap; }
+.call-bar-status .dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--green); }
 .call-bar-server { font-size: 12.5px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .call-bar-info:hover .call-bar-server { color: var(--text); }
 .icon-btn.danger:hover:not(:disabled) { color: var(--red); }
@@ -117,7 +117,7 @@ dialog .check { margin: 4px 0; }
 .server.active::before { display: none; }
 .server.active { background: transparent; }
 .server.active:hover { background: var(--bg-2); }
-.channels { display: flex; flex-direction: column; gap: 1px; padding: 2px 0 8px 22px; margin-left: 15px; border-left: 1px solid var(--line); }
+.channels { display: flex; flex-direction: column; gap: 1px; padding: 2px 0 8px 12px; margin-left: 15px; border-left: 1px solid var(--line); }
 .channel {
   position: relative; display: flex; align-items: center; gap: 10px; width: 100%;
   padding: 6px 10px; border-radius: var(--r-sm); color: var(--text-3); text-align: left; font-size: 14px;
