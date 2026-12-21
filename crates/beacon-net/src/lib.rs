@@ -55,6 +55,7 @@ pub mod devices;
 pub mod dm;
 mod event;
 pub mod media;
+pub mod people;
 mod preview;
 mod server_photo;
 mod soundboard;
@@ -68,6 +69,7 @@ pub use chat::{MAX_SEARCH_RESULTS, MentionReason};
 pub use dm::DM_ALPN;
 pub use event::Event;
 pub use media::{MEDIA_ALPN, MediaProgress};
+pub use people::Person;
 pub use status::PeerStatus;
 
 /// ALPN of the history sync protocol.

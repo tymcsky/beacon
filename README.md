@@ -167,10 +167,15 @@ Set `BEACON_LOCAL_ONLY=1` to skip relays and address lookup (LAN only).
 
 ## Direct messages
 
-Anyone in a server with you can message you one to one, from the speech
-bubble on their entry in the members list. Conversations show under
-"Direct messages" in the sidebar, with photos, GIFs, videos and link
+Anyone in a server with you can message you one to one. Conversations show
+under "Direct messages" in the sidebar, with photos, GIFs, videos and link
 previews just like a server's feed.
+
+- **New message.** The + beside "Direct messages", or Ctrl+K from anywhere,
+  opens a list of everyone from all your servers, online first, with what
+  they're doing and which servers you share. Type to search by name or
+  server, pick with the arrow keys and Enter. The speech bubble on someone
+  in a members list does the same for one person.
 
 - **Private by construction.** A conversation never goes through gossip or
   any third peer. Its history is a loro feed held only by the two of you
