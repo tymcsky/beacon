@@ -323,6 +323,11 @@ focused tile and the strip to resize it. Sizes and order last for the
 call; the strip settings are remembered. All of it only changes what you
 see, and a smaller tile asks the sender for the smaller picture.
 
+The call controls float over the bottom of the tiles and fade out when the
+pointer leaves the call or rests for a moment; moving it over the call
+brings them back. They stay while the pointer or keyboard focus is on
+them, or while the soundboard or Layout menu is open.
+
 ### Soundboard
 
 The music note in the call controls opens the server's soundboard: short

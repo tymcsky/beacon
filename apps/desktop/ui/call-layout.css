@@ -110,3 +110,12 @@
 .layout-label { margin-top: 6px; font-size: 12.5px; font-weight: 600; }
 .layout-menu .seg { margin-top: 0; }
 .layout-menu .btn { margin: 4px 0 0 -12px; }
+
+/* The call controls float over the bottom of the tiles and fade out while
+   you watch (call-autohide.js), so the tiles get the whole call view. */
+.call-controls {
+  position: absolute; left: 50%; bottom: 16px; z-index: 4; transform: translateX(-50%);
+  padding: 8px; border-radius: 999px; background: color-mix(in srgb, var(--bg-1) 88%, transparent);
+  box-shadow: var(--shadow); transition: opacity 0.2s, transform 0.2s;
+}
+.call.controls-hidden .call-controls { opacity: 0; pointer-events: none; transform: translate(-50%, 12px); }
