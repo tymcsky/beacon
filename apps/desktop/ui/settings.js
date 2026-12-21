@@ -32,6 +32,8 @@ function openSettingsDialog(pane) {
   $("name-input").value = state.me?.name ?? "";
   renderPhotoField();
   if (pane) showSettingsPane(pane);
+  // Devices can come and go, so the lists are fresh each time it opens.
+  if (typeof CallDevices !== "undefined") CallDevices.load();
   $("name-dialog").showModal();
 }
 
