@@ -1050,9 +1050,8 @@ impl Node {
         preview_urls: &[String],
     ) -> Result<ChatMessage> {
         if let Some(dm) = self.dm(server)? {
-            if !self.are_friends(&dm.peer) {
-                bail!("you can only message friends");
-            }
+            // Writing to someone allows their answers.
+            self.allow_dm(&dm.peer)?;
         } else if !self.servers()?.iter().any(|s| s.id == server) {
             bail!("unknown server {server}");
         }

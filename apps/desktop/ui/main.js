@@ -275,7 +275,7 @@ function renderDms(list) {
     if (state.requests.length) return;
     const hint = document.createElement("p");
     hint.className = "dm-hint";
-    hint.textContent = "Add a friend to message them. You can add people from a beacon's member list too.";
+    hint.textContent = "Message someone from a beacon's member list, or add a friend.";
     list.append(hint);
     return;
   }
@@ -293,20 +293,24 @@ function renderDms(list) {
       name.append(note);
     }
     b.append(newAvatar(f.id, f.name), name);
-    b.addEventListener("click", () =>
-      f.pending ? showNotice(`You can message ${f.name} once they accept your friend request`) : openDm(f.id),
-    );
+    b.addEventListener("click", () => openDm(f.id));
     quietEls.push(b);
   }
   for (const d of state.dms) {
     const active = d.id === state.current;
     const b = document.createElement("button");
-    b.className = "server dm" + (active ? " active" : "") + (state.unread.has(d.id) && !active ? " unread" : "");
+    b.className =
+      "server dm" + (active ? " active" : "") + (d.request ? " request" : "") + (state.unread.has(d.id) && !active ? " unread" : "");
     b.title = `${d.name} · ${d.peer_id}`;
     if (active) b.setAttribute("aria-current", "page");
     const name = document.createElement("span");
     name.className = "server-name";
     name.textContent = d.name;
+    if (d.request) {
+      const note = document.createElement("small");
+      note.textContent = "Message request";
+      name.append(note);
+    }
     b.append(newAvatar(d.peer_id, d.name), name);
     b.addEventListener("click", () => selectServer(d.id, "chat"));
     list.append(b);
@@ -484,7 +488,8 @@ function upsertDm(d) {
 // Opens (or goes to) the conversation with someone in one of our servers.
 const openDm = safe(async (peerId) => {
   const d = await call("open_dm", { peerId });
-  if (!state.dms.some((x) => x.id === d.id)) upsertDm(d);
+  // Opening it also allows their messages, if it was a request.
+  upsertDm(d);
   await selectServer(d.id, "chat");
 });
 
@@ -576,7 +581,9 @@ function renderHeader() {
     avatar($("server-avatar"), d.peer_id, d.name);
     $("server-avatar").hidden = false;
     $("online").replaceChildren(
-      isFriend(d.peer_id)
+      d.request
+        ? `Message request · only you and ${d.name} can see this`
+        : isFriend(d.peer_id)
         ? `Friend · only you and ${d.name} can see this`
         : isAsked(d.peer_id)
           ? `Friend request sent · only you and ${d.name} can see this`
@@ -584,8 +591,8 @@ function renderHeader() {
     );
     $("online").classList.remove("live");
     for (const id of ["invite", "server-options"]) $(id).disabled = true;
-    // Only friends can message each other: anyone else gets a way to become one.
-    const canWrite = isFriend(d.peer_id);
+    // A conversation they started waits for us to allow it before we write.
+    const canWrite = !d.request;
     for (const id of ["message-input", "send", "attach"]) $(id).disabled = !canWrite;
     $("message-input").placeholder = `Message ${d.name}`;
     $("stage").hidden = true;
@@ -593,17 +600,7 @@ function renderHeader() {
     $("messages").hidden = false;
     $("composer").hidden = !canWrite;
     $("dm-locked").hidden = canWrite;
-    if (!canWrite) {
-      const kind = friendAction(d.peer_id, d.name).kind;
-      const [text, action] = {
-        accept: [`${d.name} wants to be friends. Accept to message each other.`, "Accept"],
-        cancel: [`You can message ${d.name} once they accept your friend request.`, "Cancel request"],
-        add: [`You can only message friends. Add ${d.name} as a friend to keep talking.`, "Add as a friend"],
-      }[kind] ?? ["", ""];
-      $("dm-locked-text").textContent = text;
-      $("dm-locked-action").textContent = action;
-      $("dm-locked-action").className = "btn sm " + (kind === "cancel" ? "ghost" : "primary");
-    }
+    $("dm-locked-text").textContent = `${d.name} wants to message you. Allow messages from ${d.name}?`;
     $("app").classList.remove("no-server");
     $("members").hidden = true;
     return;
@@ -945,7 +942,7 @@ function renderMembers() {
     if (!me) {
       const actions = document.createElement("span");
       actions.className = "member-actions";
-      actions.append(memberButton(id, p.name));
+      actions.append(...memberButtons(id, p.name));
       li.append(actions);
       li.tabIndex = 0;
       li.dataset.id = id;
@@ -990,7 +987,6 @@ function openMemberMenu(li, id, name) {
   fb.classList.toggle("accept", act.kind === "accept");
   fb.querySelector("span").textContent = act.short;
   const mb = menu.querySelector('[data-action="message"]');
-  mb.hidden = !isFriend(id);
   mb.querySelector("span").textContent = `Message ${name}`;
   menu.hidden = false;
   // To the left of the members list, level with the person, kept on screen.
@@ -1041,10 +1037,10 @@ function friendButton(id, name) {
   return b;
 }
 
-// Friends get a message button; everyone else a friend button (add, accept,
-// or cancel the request), since only friends can message each other.
-function memberButton(id, name) {
-  return isFriend(id) ? messageButton(id, name) : friendButton(id, name);
+// A message button for everyone, and a friend button (add, accept, or cancel
+// the request) for people who aren't friends yet.
+function memberButtons(id, name) {
+  return isFriend(id) ? [messageButton(id, name)] : [friendButton(id, name), messageButton(id, name)];
 }
 
 // A button that opens a direct message conversation with someone.
@@ -1247,7 +1243,7 @@ function renderSettings(info) {
     li.append(newAvatar(m.id, m.name, "sm"), text);
     const actions = document.createElement("div");
     actions.className = "member-actions";
-    if (m.standing === "joined" && !me) actions.append(memberButton(m.id, m.name));
+    if (m.standing === "joined" && !me) actions.append(...memberButtons(m.id, m.name));
     // The creator can remove anyone but themselves.
     if (mod && !me) {
       const button = (label, action, cls) => {
@@ -1643,10 +1639,27 @@ $("dm-friend").addEventListener("click", () => {
   const d = currentDm();
   if (d) toggleFriend(d.peer_id);
 });
-$("dm-locked-action").addEventListener("click", () => {
+// Answers a message request.
+const answerDm = safe(async (allow) => {
   const d = currentDm();
-  if (d) toggleFriend(d.peer_id);
+  if (!d) return;
+  if (allow) {
+    await call("allow_dm", { peerId: d.peer_id });
+    upsertDm({ ...d, request: false });
+    renderServers();
+    renderHeader();
+    $("message-input").focus();
+    return;
+  }
+  await call("decline_dm", { peerId: d.peer_id });
+  state.dms = state.dms.filter((x) => x.id !== d.id);
+  state.current = state.servers[0]?.id ?? null;
+  renderServers();
+  await selectServer(state.current);
+  showNotice(`Declined messages from ${d.name}`);
 });
+$("dm-locked-action").addEventListener("click", () => answerDm(true));
+$("dm-locked-decline").addEventListener("click", () => answerDm(false));
 
 listen("friends:changed", () => loadFriends());
 listen("friends:request", ({ payload: r }) => {

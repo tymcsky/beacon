@@ -638,18 +638,6 @@ async fn one_account_on_two_pcs_at_once() {
     assert_eq!(got.author, alice);
     recv_body(&mut a_rx, server.id, "from my laptop").await;
 
-    // Bob and Alice are friends; her laptop adds him too, and he says yes
-    // straight away, because he already has Alice.
-    befriend(&b, &a).await;
-    laptop.add_friend(b.id()).unwrap();
-    wait_until("the laptop to be bob's friend", || {
-        laptop.are_friends(&b.id())
-    })
-    .await;
-    // Start listening afresh, so the requests' events can't overflow anyone.
-    let mut a_rx = a.subscribe();
-    let mut l_rx = laptop.subscribe();
-    let mut b_rx = b.subscribe();
     // Bob's direct message reaches both of Alice's PCs.
     let dm = b.open_dm(alice).unwrap();
     b.send(dm.id, "on which pc are you").await.unwrap();
@@ -1541,9 +1529,6 @@ async fn direct_messages_reach_only_the_two_and_wait_for_offline_friends() {
         b.store(|s| s.shares_server(&a.id())).unwrap()
     })
     .await;
-    // Sharing a server isn't enough to write to someone.
-    assert!(b.open_dm(a.id()).is_err());
-    befriend(&b, &a).await;
 
     // Bob writes to Alice; it reaches her and is marked delivered.
     let dm = b.open_dm(a.id()).unwrap();
@@ -1568,8 +1553,6 @@ async fn direct_messages_reach_only_the_two_and_wait_for_offline_friends() {
     let c = node(&dir, "carol").await;
     assert!(c.open_dm(a.id()).is_err());
     c.inner.lookup.add_endpoint_info(a.inner.endpoint.addr());
-    // Even one that pretends Alice accepted it.
-    c.store(|s| s.add_friend(a.id(), "alice", None)).unwrap();
     let (cd, _) = c.store(|s| s.open_dm(a.id())).unwrap();
     c.send(cd.id, "hi, I'm totally bob").await.unwrap();
     assert!(c.dm_sync(cd.id).await.is_err());
@@ -1626,50 +1609,98 @@ async fn friends_message_without_a_shared_server_once_both_add() {
     assert!(a.add_friend_code(&a_code).is_err());
     assert!("beaconnope".parse::<FriendCode>().is_err());
 
-    // Carol adds Alice, but Alice hasn't accepted: Carol can't write yet.
+    // Carol adds Alice, but Alice hasn't added Carol: refused.
     assert_eq!(c.add_friend_code(&a_code).unwrap(), a.id());
     assert_eq!(c.peer_name(&a.id()), "alice");
-    assert!(c.open_dm(a.id()).is_err());
+    let dm = c.open_dm(a.id()).unwrap();
+    c.send(dm.id, "hi?").await.unwrap();
+    assert!(c.dm_sync(dm.id).await.is_err());
     assert!(a.dms().unwrap().is_empty());
 
     // Alice adds Carol back: now they talk, both ways.
     let _ = &c_code;
     wait_request(&mut a_rx, c.id()).await;
     a.accept_friend(c.id()).unwrap();
-    assert!(a.are_friends(&c.id()));
-    wait_until("carol to hear alice accepted", || c.are_friends(&a.id())).await;
-    let dm = c.open_dm(a.id()).unwrap();
-    c.send(dm.id, "hi?").await.unwrap();
+    assert!(a.is_friend(&c.id()));
+    c.dm_sync(dm.id).await.unwrap();
     recv_body(&mut a_rx, dm.id, "hi?").await;
+    // A friend's conversation needs no allowing.
+    assert!(!a.is_dm_request(dm.id));
     a.send(dm.id, "hey carol").await.unwrap();
     recv_body(&mut c_rx, dm.id, "hey carol").await;
 
-    // Alice unfriends Carol: the history stays, but neither can write.
+    // Alice unfriends Carol: their conversation stays, but a stranger's
+    // new one would not be accepted.
     a.remove_friend(&c.id()).unwrap();
     assert!(a.friends().unwrap().is_empty());
-    assert!(a.send(dm.id, "bye").await.is_err());
-    assert_eq!(bodies(&a, dm.id), ["hi?", "hey carol"]);
-    // Carol, who still thinks they're friends, is refused.
     c.send(dm.id, "still here").await.unwrap();
-    assert!(c.dm_sync(dm.id).await.is_err());
-    assert_eq!(bodies(&a, dm.id), ["hi?", "hey carol"]);
+    recv_body(&mut a_rx, dm.id, "still here").await;
 
     a.shutdown().await.unwrap();
     c.shutdown().await.unwrap();
 }
 
-/// Makes `x` and `y` friends: `x` asks, `y` accepts.
-async fn befriend(x: &Node, y: &Node) {
-    x.add_friend(y.id()).unwrap();
-    wait_until("the friend request", || {
-        request_state(y, x.id()) == Some(beacon_store::RequestState::Incoming)
+#[tokio::test(flavor = "multi_thread")]
+async fn first_messages_are_a_request_until_allowed_or_declined() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mut a_rx = a.subscribe();
+    let mut b_rx = b.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut a_rx, server.id).await;
+    wait_until("bob to see alice in the server", || {
+        b.store(|s| s.shares_server(&a.id())).unwrap()
     })
     .await;
-    y.accept_friend(x.id()).unwrap();
-    wait_until("both to be friends", || {
-        x.are_friends(&y.id()) && y.are_friends(&x.id())
+
+    // Bob writes first: for Alice it's a request, for Bob it isn't.
+    let dm = b.open_dm(a.id()).unwrap();
+    b.send(dm.id, "hi alice").await.unwrap();
+    recv_body(&mut a_rx, dm.id, "hi alice").await;
+    assert!(a.is_dm_request(dm.id));
+    assert!(!b.is_dm_request(dm.id));
+
+    // Alice allows it; her answer reaches Bob without him allowing anything.
+    a.allow_dm(&b.id()).unwrap();
+    assert!(!a.is_dm_request(dm.id));
+    a.send(dm.id, "hey bob").await.unwrap();
+    recv_body(&mut b_rx, dm.id, "hey bob").await;
+
+    // Carol writes to Alice, who declines: the conversation is gone, and
+    // nothing more comes from Carol.
+    let c = node(&dir, "carol").await;
+    let mut c_rx = c.subscribe();
+    c.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut c_rx, server.id).await;
+    wait_until("carol to see alice in the server", || {
+        c.store(|s| s.shares_server(&a.id())).unwrap()
     })
     .await;
+    let cd = c.open_dm(a.id()).unwrap();
+    c.send(cd.id, "buy my stuff").await.unwrap();
+    recv_body(&mut a_rx, cd.id, "buy my stuff").await;
+    assert!(a.is_dm_request(cd.id));
+    a.decline_dm(&c.id()).unwrap();
+    assert!(a.dm(cd.id).unwrap().is_none());
+    c.send(cd.id, "please").await.unwrap();
+    assert!(c.dm_sync(cd.id).await.is_err());
+    assert!(a.dm(cd.id).unwrap().is_none());
+
+    // Alice changes her mind and writes to Carol: that undoes the decline.
+    let cd = a.open_dm(c.id()).unwrap();
+    assert!(!a.dm_blocked(&c.id()));
+    a.send(cd.id, "fine, what is it").await.unwrap();
+    recv_body(&mut c_rx, cd.id, "fine, what is it").await;
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    c.shutdown().await.unwrap();
 }
 
 /// Waits for a friend request from `who`.

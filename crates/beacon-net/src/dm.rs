@@ -1,4 +1,5 @@
-//! Direct messages: one-to-one conversations between two friends.
+//! Direct messages: one-to-one conversations between two people who are in
+//! a server together, or are friends.
 //!
 //! A conversation never touches gossip. Its history is a feed like a
 //! server's (signed messages in a CRDT doc, see [`beacon_store`]) that only
@@ -22,12 +23,20 @@
 //! starts), and a timer retries every few minutes while anything is
 //! undelivered.
 //!
-//! Only friends write to each other (see [`crate::friends`]): we start, write
-//! in or sync a conversation only once both sides added each other. On the
-//! receiving end, a friend we added or someone who is in a server with us
-//! can sync one, so all of our PCs get it even before each knows our
-//! friends. Everyone else is refused before anything is read, even in a
-//! conversation we already have.
+//! Only a friend we added (see [`crate::friends`]), someone who is in a
+//! server with us (they posted in it, or their newest join record says they
+//! are in it), or someone we already have a conversation with, can start
+//! one. Everyone else is refused before anything is read.
+//!
+//! # Message requests
+//!
+//! A conversation someone else starts is a request until we allow it (see
+//! [`Node::is_dm_request`]): its messages arrive and can be read, and we
+//! either allow them, which lets the conversation go both ways, or decline,
+//! which deletes it and refuses anything more from them. Writing to someone
+//! allows their answers, so whoever writes first never has to allow the
+//! reply. Friends are allowed from the start. Declining is undone by
+//! writing to them.
 
 use std::{sync::Weak, time::Duration};
 
@@ -55,6 +64,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often undelivered messages are retried.
 const RETRY_EVERY: Duration = Duration::from_secs(120);
+/// Settings that say we allowed, or declined, someone's messages.
+const DM_ALLOWED: &str = "dm.allowed";
+const DM_BLOCKED: &str = "dm.blocked";
 /// Acknowledges that the pushed history was stored.
 const ACK: &[u8] = b"ok";
 
@@ -138,23 +150,91 @@ impl Node {
         self.store(|s| Ok(s.is_dm(id))).unwrap_or(false)
     }
 
-    /// Opens (or returns) the conversation with `peer`, who must be a friend
-    /// to start a new one.
+    /// Opens (or returns) the conversation with `peer`, who must be in a
+    /// server with us or a friend. Opening it allows their messages.
     pub fn open_dm(&self, peer: PublicKey) -> Result<Dm> {
         if peer == self.id() {
             bail!("you can't message yourself");
         }
         let id = beacon_core::dm_id(&self.id(), &peer);
         if let Some(dm) = self.dm(id)? {
+            self.allow_dm(&peer)?;
             return Ok(dm);
         }
-        if !self.are_friends(&peer) {
-            bail!("you can only message friends");
+        if !self.may_message_us(&peer)? {
+            bail!("you can only message friends and people who are in a beacon with you");
         }
+        self.allow_dm(&peer)?;
         let (dm, _) = self.store(|s| s.open_dm(peer))?;
         // Picks up anything they sent before we opened it on our side.
         self.spawn_dm_sync(dm.id);
         Ok(dm)
+    }
+
+    /// True when `id` is a conversation `peer` started that we haven't
+    /// allowed yet.
+    pub fn is_dm_request(&self, id: ServerId) -> bool {
+        match self.dm(id) {
+            Ok(Some(dm)) => !self.dm_allowed(&dm.peer),
+            _ => false,
+        }
+    }
+
+    /// True when we take messages from `peer`: they're a friend, we allowed
+    /// them, or we wrote to them (on any of our PCs).
+    pub fn dm_allowed(&self, peer: &PublicKey) -> bool {
+        if self.are_friends(peer) || self.dm_flag(DM_ALLOWED, peer) {
+            return true;
+        }
+        let me = self.id();
+        let id = beacon_core::dm_id(&me, peer);
+        self.is_dm(id) && self.store(|s| s.last_sent_by(id, &me)).unwrap_or(0) > 0
+    }
+
+    /// True when we declined `peer`'s messages and haven't written to them
+    /// since.
+    pub fn dm_blocked(&self, peer: &PublicKey) -> bool {
+        self.dm_flag(DM_BLOCKED, peer)
+    }
+
+    /// Allows `peer`'s messages: their request becomes a conversation, and
+    /// a decline is undone.
+    pub fn allow_dm(&self, peer: &PublicKey) -> Result<()> {
+        self.set_dm_flag(DM_BLOCKED, peer, false)?;
+        self.set_dm_flag(DM_ALLOWED, peer, true)?;
+        let id = beacon_core::dm_id(&self.id(), peer);
+        if self.is_dm(id) {
+            // Anything they sent while we hadn't answered, both ways.
+            self.spawn_dm_sync(id);
+        }
+        Ok(())
+    }
+
+    /// Declines `peer`'s messages: deletes the conversation, and refuses
+    /// anything more from them until we write to them.
+    pub fn decline_dm(&self, peer: &PublicKey) -> Result<()> {
+        self.set_dm_flag(DM_ALLOWED, peer, false)?;
+        self.set_dm_flag(DM_BLOCKED, peer, true)?;
+        let id = beacon_core::dm_id(&self.id(), peer);
+        if self.is_dm(id) {
+            self.close_dm(id)?;
+        }
+        Ok(())
+    }
+
+    fn dm_flag(&self, kind: &str, peer: &PublicKey) -> bool {
+        self.setting(&format!("{kind}.{peer}"))
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == b"1")
+    }
+
+    fn set_dm_flag(&self, kind: &str, peer: &PublicKey, on: bool) -> Result<()> {
+        let key = format!("{kind}.{peer}");
+        if !on && self.setting(&key)?.is_none() {
+            return Ok(());
+        }
+        self.set_setting(&key, if on { b"1" } else { b"0" })
     }
 
     /// Deletes a conversation and its history from this device. The other
@@ -244,8 +324,8 @@ impl Node {
         let Some(dm) = self.dm(id)? else {
             return Ok(());
         };
-        if !self.are_friends(&dm.peer) {
-            bail!("not friends");
+        if self.dm_blocked(&dm.peer) {
+            bail!("we declined their messages");
         }
         let endpoints = self.endpoints_of(&dm.peer);
         let results =
@@ -311,9 +391,9 @@ impl Node {
             };
             write_frame(&mut send, &postcard::to_stdvec(&hello)?).await?;
             let reply: Reply = postcard::from_bytes(&read_frame(&mut recv, MAX_HISTORY).await?)?;
-            // A sync that began before an unfriending takes nothing after it.
-            if with.is_none() && !self.dm(id)?.is_some_and(|d| self.are_friends(&d.peer)) {
-                bail!("not friends");
+            // A sync that began before a decline takes nothing after it.
+            if with.is_none() && !self.dm(id)?.is_some_and(|d| !self.dm_blocked(&d.peer)) {
+                bail!("we declined their messages");
             }
             if !reply.history.is_empty() {
                 self.import_dm(id, &reply.history)?;
@@ -364,7 +444,10 @@ impl Node {
         let own_pc = caller == me;
         let id = beacon_core::dm_id(&me, &peer);
         let existed = self.is_dm(id);
-        if !own_pc && !self.may_message_us(&peer)? {
+        if !own_pc && self.dm_blocked(&peer) {
+            bail!("we declined their messages");
+        }
+        if !existed && !own_pc && !self.may_message_us(&peer)? {
             bail!("not a friend or in a server with us");
         }
         let reply = if existed {
