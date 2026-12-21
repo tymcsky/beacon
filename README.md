@@ -208,6 +208,10 @@ While you're in the call, anyone connected to you in it is listed as in it
 too, so the list beside the call always matches the people on screen, even
 if some of their announcements get lost on the way.
 
+Beacon has no system title bar. Drag the top bar or the logo to move the
+window, double-click there to maximize it, and use the minimize, maximize and
+close buttons at the top right.
+
 Closing the window keeps Beacon, and the call, running in the tray (the
 hidden icons by the clock on Windows). Left-click the icon to open Beacon;
 right-click it to leave the call or quit. Settings has a switch to make the
