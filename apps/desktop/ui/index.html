@@ -231,31 +231,34 @@
       </div>
       <ol class="messages" id="messages" aria-live="polite"></ol>
       <div id="dm-note" class="dm-note" role="status" hidden></div>
-      <div id="reply-bar" class="reply-bar" hidden>
-        <svg class="icon sm"><use href="#i-reply"/></svg>
-        <span>Replying to <strong id="reply-name"></strong></span>
-        <button id="reply-cancel" class="icon-btn sm" type="button" title="Cancel reply (Esc)" aria-label="Cancel reply"><svg class="icon sm"><use href="#i-x"/></svg></button>
+      <!-- Everything under the feed; the @ list opens above all of it. -->
+      <div class="compose-area">
+        <ul id="mention-list" class="mention-list" role="listbox" aria-label="People to mention" hidden></ul>
+        <div id="reply-bar" class="reply-bar" hidden>
+          <svg class="icon sm"><use href="#i-reply"/></svg>
+          <span>Replying to <strong id="reply-name"></strong></span>
+          <button id="reply-cancel" class="icon-btn sm" type="button" title="Cancel reply (Esc)" aria-label="Cancel reply"><svg class="icon sm"><use href="#i-x"/></svg></button>
+        </div>
+        <div id="composer-tray" class="composer-tray" hidden>
+          <div id="pending-media" class="pending-media"></div>
+          <div id="pending-previews" class="pending-previews"></div>
+        </div>
+        <div id="dm-locked" class="dm-locked" role="status" hidden>
+          <span id="dm-locked-text"></span>
+          <button id="dm-locked-decline" class="btn sm ghost" type="button">Decline</button>
+          <button id="dm-locked-action" class="btn sm primary" type="button">Allow</button>
+        </div>
+        <form class="composer" id="composer">
+          <button id="attach" class="attach" type="button" title="Add photos, GIFs or videos" aria-label="Add photos, GIFs or videos" disabled>
+            <svg class="icon"><use href="#i-attach"/></svg>
+          </button>
+          <input id="file-input" type="file" accept="image/*,video/*" multiple hidden />
+          <input id="message-input" placeholder="Message" aria-label="Message" maxlength="4000" autocomplete="off" disabled />
+          <button id="send" class="send" type="submit" title="Send" aria-label="Send" disabled>
+            <svg class="icon"><use href="#i-send"/></svg>
+          </button>
+        </form>
       </div>
-      <ul id="mention-list" class="mention-list" role="listbox" aria-label="People to mention" hidden></ul>
-      <div id="composer-tray" class="composer-tray" hidden>
-        <div id="pending-media" class="pending-media"></div>
-        <div id="pending-previews" class="pending-previews"></div>
-      </div>
-      <div id="dm-locked" class="dm-locked" role="status" hidden>
-        <span id="dm-locked-text"></span>
-        <button id="dm-locked-decline" class="btn sm ghost" type="button">Decline</button>
-        <button id="dm-locked-action" class="btn sm primary" type="button">Allow</button>
-      </div>
-      <form class="composer" id="composer">
-        <button id="attach" class="attach" type="button" title="Add photos, GIFs or videos" aria-label="Add photos, GIFs or videos" disabled>
-          <svg class="icon"><use href="#i-attach"/></svg>
-        </button>
-        <input id="file-input" type="file" accept="image/*,video/*" multiple hidden />
-        <input id="message-input" placeholder="Message" aria-label="Message" maxlength="4000" autocomplete="off" disabled />
-        <button id="send" class="send" type="submit" title="Send" aria-label="Send" disabled>
-          <svg class="icon"><use href="#i-send"/></svg>
-        </button>
-      </form>
       <div id="drop-zone" class="drop-zone" hidden>
         <div class="drop-card">
           <svg class="icon"><use href="#i-attach"/></svg>
