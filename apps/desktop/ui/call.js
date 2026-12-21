@@ -7,8 +7,10 @@
 // Loaded after main.js, whose helpers ($, call, state, newAvatar, ...) it
 // uses, and after log.js, video_send.js, video_recv.js and the call-*.js
 // scripts: call-state.js (shared state), call-share.js (share dialog),
-// call-devices.js (voice and video settings), call-overlay.js (in-game
-// overlay) and call-ptt.js (push-to-talk).
+// call-tile-label.js (tile labels and per-person volume), call-sizes.js
+// (telling friends how large we show them), call-devices.js
+// (voice and video settings), call-overlay.js (in-game overlay) and
+// call-ptt.js (push-to-talk).
 
 const CallUI = (() => {
   const TRACKS = ["camera", "screen"];
@@ -17,6 +19,7 @@ const CallUI = (() => {
   const stopTrack = VideoSend.stop;
 
   const st = CallState;
+  const { peerVolume, applyPeerVolume, setPeerVolume, fillLabel } = CallTileLabel;
 
   const videoSupported = typeof VideoEncoder !== "undefined" && typeof VideoDecoder !== "undefined";
 
@@ -37,7 +40,8 @@ const CallUI = (() => {
   // ---- tiles ----
 
   const tiles = new Map(); // "id:person" | "id:screen" -> element
-  const layoutUI = CallLayout.create({ box: $("tiles"), tiles, wantedTiles, render, resized: () => sizesChanged() });
+  const sizes = CallSizes.create({ tiles });
+  const layoutUI = CallLayout.create({ box: $("tiles"), tiles, wantedTiles, render, resized: () => sizes.changed() });
 
   function makeTile(key, { id, name, screen, mine }) {
     const el = document.createElement("div");
@@ -132,116 +136,6 @@ const CallUI = (() => {
     render();
   }
 
-  // ---- per-person volume, only for us ----
-
-  // kind: "voice" for the person, "screen" for the sound of their screenshare.
-  const volKey = (id, kind = "voice") => (kind === "screen" ? `beacon.svol.${id}` : `beacon.vol.${id}`);
-
-  function peerVolume(id, kind = "voice") {
-    try {
-      const v = JSON.parse(localStorage.getItem(volKey(id, kind)));
-      if (v && typeof v.volume === "number") return { volume: v.volume, muted: !!v.muted };
-    } catch {
-      // unset or damaged: defaults
-    }
-    return { volume: 1, muted: false };
-  }
-
-  function applyPeerVolume(id, kind = "voice") {
-    const v = peerVolume(id, kind);
-    const cmd = kind === "screen" ? "set_screen_volume" : "set_peer_volume";
-    call(cmd, { peerId: id, volume: v.muted ? 0 : v.volume }).catch(() => {});
-  }
-
-  function setPeerVolume(id, change, kind = "voice") {
-    const v = { ...peerVolume(id, kind), ...change };
-    if (v.volume === 1 && !v.muted) localStorage.removeItem(volKey(id, kind));
-    else localStorage.setItem(volKey(id, kind), JSON.stringify(v));
-    applyPeerVolume(id, kind);
-    render();
-  }
-
-  const GRADE_TEXT = { good: "Good connection", fair: "Fair connection", poor: "Poor connection" };
-
-  function kbps(n) {
-    return n >= 1000 ? `${(n / 1000).toFixed(1)} Mbps` : `${n} kbps`;
-  }
-
-  // One line per fact, for the tooltip and the stats overlay.
-  function qualityLines(p) {
-    const q = p.quality;
-    const how = p.relayed ? "Through a relay" : "Direct";
-    if (!q) return [`${how} · ${p.rtt} ms`];
-    const lines = [
-      `${how} · ${q.rtt_ms} ms round trip`,
-      `Down ${kbps(q.recv_kbps)} · Up ${kbps(q.send_kbps)}`,
-      `Packet loss ${q.packet_loss}% · Voice loss in ${q.voice_loss_in}%, out ${q.voice_loss_out}%`,
-    ];
-    const video = [];
-    if (p.state.camera) video.push(`Camera ${q.camera_fps} fps`);
-    if (p.state.screen) video.push(`Screen ${q.screen_fps} fps`);
-    if (q.frames_lost) video.push(`${q.frames_lost} frames lost`);
-    if (video.length) lines.push(video.join(" · "));
-    return lines;
-  }
-
-  // Three bars, colored by how good the link is, plus Direct or Relay.
-  // Clicking them shows or hides the details on every tile.
-  function linkBadge(p) {
-    const grade = p.quality?.grade ?? (p.rtt > 300 ? "poor" : p.rtt > 150 ? "fair" : "good");
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = `link-q ${grade}` + (p.relayed ? " relayed" : "");
-    const bars = document.createElement("span");
-    bars.className = "bars";
-    for (let i = 0; i < 3; i++) bars.append(document.createElement("i"));
-    b.append(bars, p.relayed ? "Relay" : "Direct");
-    const relayNote = p.relayed
-      ? "\nConnected through a relay server, so video is kept at lower quality. " +
-        "It improves on its own if a direct connection is found."
-      : "";
-    b.title = `${GRADE_TEXT[grade]}\n${qualityLines(p).join("\n")}${relayNote}\n\nClick to ${st.showStats ? "hide" : "show"} call stats`;
-    b.setAttribute("aria-label", `${GRADE_TEXT[grade]}, ${p.relayed ? "relayed" : "direct"}. Show or hide call stats`);
-    b.setAttribute("aria-pressed", String(st.showStats));
-    b.addEventListener("click", (e) => {
-      e.stopPropagation();
-      st.showStats = !st.showStats;
-      localStorage.setItem("beacon.callStats", st.showStats ? "1" : "0");
-      renderTiles();
-    });
-    return b;
-  }
-
-  /**
-   * @param {HTMLElement} el
-   * @param {{ name: string, muted: boolean, localMuted?: boolean, peer?: any }} label
-   */
-  function fillLabel(el, { name, muted, localMuted, peer }) {
-    // Tiles re-render on every speaking change: rebuild only when something
-    // shown changed, so the badge's tooltip stays up while hovered.
-    const key = JSON.stringify([name, muted, localMuted, st.showStats, peer && [peer.relayed, peer.rtt, peer.quality, peer.state]]);
-    if (el.dataset.label === key) return;
-    el.dataset.label = key;
-    const label = el.querySelector(".tile-label");
-    label.replaceChildren();
-    if (muted) label.append(svgIcon("mic-off", "muted"));
-    if (localMuted) {
-      const i = svgIcon("volume-off", "local-muted");
-      label.append(i);
-    }
-    label.append(name);
-    if (peer) label.append(linkBadge(peer));
-    let stats = el.querySelector(".tile-stats");
-    if (peer && st.showStats) {
-      if (!stats) {
-        stats = document.createElement("div");
-        stats.className = "tile-stats";
-        el.append(stats);
-      }
-      stats.replaceChildren(...qualityLines(peer).map((t) => Object.assign(document.createElement("div"), { textContent: t })));
-    } else stats?.remove();
-  }
-
   function wantedTiles() {
     const me = state.me;
     const out = [];
@@ -277,7 +171,7 @@ const CallUI = (() => {
     const shape = `${layoutUI.focused()}|${[...tiles.keys()].join()}|${want.map((w) => (w.peer ? w.peer.state[w.screen ? "screen" : "camera"]?.height : "")).join()}`;
     if (shape !== shownShape) {
       shownShape = shape;
-      sizesChanged();
+      sizes.changed();
     }
   }
 
@@ -325,60 +219,6 @@ const CallUI = (() => {
       } else paused?.remove();
     }
   }
-
-  // ---- telling friends how large we show them ----
-  //
-  // Their app sends a small picture for a small tile, and none while we can't
-  // see it (Beacon is minimized, or shows text chat or another server).
-
-  const askedSize = new Map(); // "peer:track" -> pixels
-  let minimized = false;
-
-  // The height their picture fills on this screen, in device pixels.
-  function shownHeight(peer, track, info) {
-    const visible = !document.hidden && !minimized && st.server === state.current;
-    const el = visible && tiles.get(`${peer}:${track === "screen" ? "screen" : "person"}`);
-    const box = el && el.getBoundingClientRect();
-    if (!box || box.width < 1 || box.height < 1) return 0;
-    if (document.fullscreenElement && !document.fullscreenElement.contains(el)) return 0;
-    const height = Math.min(box.height, (box.width * info.height) / info.width);
-    return Math.min(65535, Math.max(1, Math.round(height * devicePixelRatio)));
-  }
-
-  function reportSizes() {
-    if (!st.server) return askedSize.clear();
-    for (const [peer, p] of st.peers) {
-      for (const track of TRACKS) {
-        const key = `${peer}:${track}`;
-        const info = p.state[track];
-        if (!info?.height || !info.width) continue;
-        const height = shownHeight(peer, track, info);
-        const was = askedSize.get(key);
-        // Only changes that matter.
-        if (was !== undefined && (was === 0) === (height === 0) && Math.abs(height - was) <= was * 0.1) continue;
-        askedSize.set(key, height);
-        invoke("set_video_size", { peerId: peer, track, height }).catch(() => askedSize.delete(key));
-      }
-    }
-  }
-
-  // Soon after things change. Hiding waits longer, so a quick look at the chat
-  // doesn't stop the video.
-  let sizeTimer = null;
-  function sizesChanged() {
-    clearTimeout(sizeTimer);
-    const seen = !document.hidden && !minimized && !$("call").hidden && $("call").offsetParent !== null;
-    sizeTimer = setTimeout(reportSizes, seen ? 150 : 3000);
-  }
-
-  new ResizeObserver(sizesChanged).observe($("tiles"));
-  document.addEventListener("visibilitychange", sizesChanged);
-  document.addEventListener("fullscreenchange", sizesChanged);
-  // The webview doesn't count as hidden when the window is minimized.
-  window.__TAURI__.event.listen("tauri://resize", async () => {
-    minimized = await window.__TAURI__.window.getCurrentWindow().isMinimized().catch(() => false);
-    sizesChanged();
-  });
 
   // ---- lobby, controls, sidebar bar ----
 
@@ -515,8 +355,8 @@ const CallUI = (() => {
     st.server = info.server_id;
     recv.pull();
     st.local = info.state;
-    askedSize.clear();
-    sizesChanged();
+    sizes.clear();
+    sizes.changed();
     for (const p of info.peers) {
       applyPeerVolume(p.id);
       applyPeerVolume(p.id, "screen");
@@ -540,7 +380,7 @@ const CallUI = (() => {
     const was = st.server;
     st.server = null;
     st.peers.clear();
-    askedSize.clear();
+    sizes.clear();
     st.local = { muted: false, deafened: false, camera: null, screen: null };
     if (was) await call("leave_call").catch(() => {});
     render();
@@ -616,7 +456,7 @@ const CallUI = (() => {
   });
   listen("call:peer-left", ({ payload }) => {
     st.peers.delete(payload.peer_id);
-    for (const t of TRACKS) askedSize.delete(`${payload.peer_id}:${t}`);
+    sizes.forget(payload.peer_id);
     for (const t of TRACKS) closeDecoder(`${payload.peer_id}:${t}`);
     render();
   });
@@ -677,6 +517,8 @@ const CallUI = (() => {
   }
 
   // ---- start ----
+
+  CallTileLabel.connect({ render, renderTiles });
 
   VideoSend.connect({
     inCall: () => !!st.server,
