@@ -5,24 +5,18 @@
 // video_recv.js. Rust only carries the encoded frames over the network.
 //
 // Loaded after main.js, whose helpers ($, call, state, newAvatar, ...) it
-// uses, and after log.js, video_send.js and video_recv.js.
+// uses, and after log.js, video_send.js, video_recv.js and the call-*.js
+// scripts: call-state.js (shared state), call-share.js (share dialog),
+// call-devices.js (voice and video settings), call-overlay.js (in-game
+// overlay) and call-ptt.js (push-to-talk).
 
 const CallUI = (() => {
   const TRACKS = ["camera", "screen"];
-  const { local, SHARE_PRESETS, DEFAULT_SHARE, CAMERA_PRESETS, shareChoice, cameraChoice } = VideoSend;
+  const { local } = VideoSend;
   const startTrack = VideoSend.start;
   const stopTrack = VideoSend.stop;
 
-  const st = {
-    server: null, // server id of the call we're in
-    local: { muted: false, deafened: false, camera: null, screen: null },
-    peers: new Map(), // id -> { name, state, relayed, rtt, quality, unwatched: Set }
-    presence: new Map(), // server id -> [{ id, name }]
-    speaking: { me: false, peers: new Set() },
-    joining: false,
-    // Connection details on each tile, toggled from the signal bars.
-    showStats: localStorage.getItem("beacon.callStats") === "1",
-  };
+  const st = CallState;
 
   // ---- helpers ----
 
@@ -502,7 +496,7 @@ const CallUI = (() => {
     if (here) renderTiles();
     else renderLobby();
     renderControls();
-    pushOverlay();
+    CallOverlay.push();
   }
 
   // ---- actions ----
@@ -580,7 +574,7 @@ const CallUI = (() => {
 
   async function toggleTrack(kind) {
     if (local[kind]) return stopTrack(kind);
-    if (kind === "screen") return openShareDialog();
+    if (kind === "screen") return CallShare.open();
     try {
       await startTrack(kind);
     } catch (e) {
@@ -588,68 +582,6 @@ const CallUI = (() => {
       showError(e?.message || String(e));
     }
   }
-
-  // ---- screen share quality ----
-
-  const mbps = (bps) => `${(bps / 1e6).toFixed(bps % 1e6 ? 1 : 0)} Mbps`;
-
-  function updateShareNote() {
-    const preset = SHARE_PRESETS[$("share-quality").value] || SHARE_PRESETS[DEFAULT_SHARE];
-    const choice = $("share-bitrate").value;
-    const bps = choice === "auto" ? preset.bps : Number(choice);
-    const watchers = st.peers.size;
-    let note = `Up to ${mbps(bps)} of upload per friend watching. Peer-to-peer means each watcher gets their own copy`;
-    note += watchers > 1 ? `, so ${watchers} watching can use up to ${mbps(bps * watchers)}.` : ".";
-    note += " Beacon lowers it for anyone whose connection can't keep up, and sends nothing to people who aren't watching.";
-    if (choice !== "auto" && bps > preset.bps * 1.5) {
-      note += ` That's well above the ${mbps(preset.bps)} this quality needs, so most of it buys little.`;
-    } else if (choice !== "auto" && bps < preset.bps * 0.5) {
-      note += ` That's tight for this quality: expect blur in fast motion.`;
-    }
-    $("share-note").textContent = note;
-  }
-
-  let screenAudioSupported = false;
-  invoke("screen_audio_supported")
-    .then((ok) => {
-      screenAudioSupported = !!ok;
-    })
-    .catch(() => {});
-
-  function openShareDialog() {
-    $("share-audio-row").hidden = !screenAudioSupported;
-    $("share-audio").checked = localStorage.getItem("beacon.share.audio") !== "0";
-    const choice = shareChoice();
-    $("share-quality").value = choice.quality;
-    $("share-bitrate").value = choice.bitrate;
-    if ($("share-bitrate").value !== choice.bitrate) $("share-bitrate").value = "auto";
-    updateShareNote();
-    $("share-dialog").showModal();
-  }
-
-  $("share-quality").addEventListener("change", updateShareNote);
-  $("share-bitrate").addEventListener("change", updateShareNote);
-  $("share-form").addEventListener("submit", (e) => {
-    e.preventDefault();
-    localStorage.setItem("beacon.share.quality", $("share-quality").value);
-    localStorage.setItem("beacon.share.bitrate", $("share-bitrate").value);
-    localStorage.setItem("beacon.share.audio", $("share-audio").checked ? "1" : "0");
-    const withAudio = screenAudioSupported && $("share-audio").checked;
-    $("share-dialog").close();
-    // Still inside the click, so the screen picker is allowed to open.
-    startTrack("screen")
-      .then(() => {
-        if (!withAudio || !local.screen) return;
-        call("set_screen_audio", { on: true }).catch((err) => {
-          uiLog("warn", `screen audio: ${err}`);
-          showError(`Sharing your screen without sound: ${err}`);
-        });
-      })
-      .catch((err) => {
-        if (err?.name === "NotAllowedError" || err?.name === "AbortError") return; // picker cancelled
-        showError(err?.message || String(err));
-      });
-  });
 
   $("join-call").addEventListener("click", safe(join));
   $("lobby-settings").addEventListener("click", () => $("me").click());
@@ -668,349 +600,6 @@ const CallUI = (() => {
       if (name === "settings") $("me").click();
     }),
   );
-
-  // ---- settings: devices ----
-
-  function fillSelect(select, devices, chosen, defaultLabel) {
-    select.replaceChildren();
-    const def = document.createElement("option");
-    def.value = "";
-    def.textContent = defaultLabel;
-    select.append(def);
-    for (const d of devices) {
-      const o = document.createElement("option");
-      o.value = d.id;
-      o.textContent = d.name;
-      select.append(o);
-    }
-    select.value = devices.some((d) => d.id === chosen) ? chosen : "";
-  }
-
-  async function loadDeviceSettings() {
-    try {
-      const a = await invoke("audio_devices");
-      const named = (list) => {
-        const def = list.find((d) => d.is_default);
-        return def ? `System default (${def.name})` : "System default";
-      };
-      fillSelect($("mic-select"), a.inputs, a.input, named(a.inputs));
-      fillSelect($("speaker-select"), a.outputs, a.output, named(a.outputs));
-    } catch (e) {
-      fillSelect($("mic-select"), [], "", "System default");
-      fillSelect($("speaker-select"), [], "", "System default");
-    }
-    let cams = [];
-    try {
-      cams = (await navigator.mediaDevices.enumerateDevices())
-        .filter((d) => d.kind === "videoinput" && d.deviceId)
-        .map((d, i) => ({ id: d.deviceId, name: d.label || `Camera ${i + 1}` }));
-    } catch {
-      // no camera access
-    }
-    fillSelect($("camera-select"), cams, localStorage.getItem("beacon.camera") ?? "", "System default");
-  }
-
-  async function applyAudioDevices() {
-    const input = localStorage.getItem("beacon.mic") || null;
-    const output = localStorage.getItem("beacon.speaker") || null;
-    const status = await call("set_audio_devices", { input, output });
-    if (status?.audio_error) showError(`Audio problem: ${status.audio_error}`);
-  }
-
-  for (const [id, key] of [
-    ["mic-select", "beacon.mic"],
-    ["speaker-select", "beacon.speaker"],
-  ]) {
-    $(id).addEventListener(
-      "change",
-      safe(async () => {
-        if ($(id).value) localStorage.setItem(key, $(id).value);
-        else localStorage.removeItem(key);
-        await applyAudioDevices();
-      }),
-    );
-  }
-  // Reopens a camera that's on, with the settings as they are now. One at a
-  // time, so quick changes can't leave two captures running.
-  let cameraRestart = Promise.resolve();
-  function restartCamera() {
-    cameraRestart = cameraRestart
-      .catch(() => {})
-      .then(async () => {
-        if (!local.camera) return;
-        await stopTrack("camera");
-        await toggleTrack("camera");
-      });
-    return cameraRestart;
-  }
-
-  $("camera-select").addEventListener(
-    "change",
-    safe(async () => {
-      const v = $("camera-select").value;
-      if (v) localStorage.setItem("beacon.camera", v);
-      else localStorage.removeItem("beacon.camera");
-      await restartCamera();
-    }),
-  );
-
-  function updateCameraNote() {
-    const { quality, bitrate } = cameraChoice();
-    const preset = CAMERA_PRESETS[quality];
-    const bps = bitrate === "auto" ? preset.bps : Number(bitrate);
-    let note = `Up to ${mbps(bps)} of upload per friend watching. Beacon lowers it when a connection can't keep up.`;
-    if (bps < preset.bps * 0.5) note += " That's tight for this quality: expect blur when you move.";
-    note += " If your camera can't do this quality, it uses the closest it can.";
-    $("camera-note").textContent = note;
-  }
-
-  for (const [id, part] of [
-    ["camera-quality", "quality"],
-    ["camera-bitrate", "bitrate"],
-  ]) {
-    const select = $(id);
-    select.value = cameraChoice()[part];
-    if (!select.value) select.value = "auto"; // a saved limit we no longer offer
-    select.addEventListener(
-      "change",
-      safe(async () => {
-        localStorage.setItem(`beacon.camera.${part}`, select.value);
-        updateCameraNote();
-        await restartCamera();
-      }),
-    );
-  }
-  updateCameraNote();
-
-  const uploadLimit = $("upload-limit");
-  uploadLimit.value = localStorage.getItem("beacon.video.upload") ?? "0";
-  if (!uploadLimit.value) uploadLimit.value = "0";
-  const applyUploadLimit = () => invoke("set_upload_limit", { bps: Number(uploadLimit.value) }).catch(() => {});
-  uploadLimit.addEventListener("change", () => {
-    localStorage.setItem("beacon.video.upload", uploadLimit.value);
-    applyUploadLimit();
-  });
-
-  $("me").addEventListener("click", () => loadDeviceSettings());
-
-  const nsInput = $("ns-input");
-  nsInput.checked = localStorage.getItem("beacon.ns") !== "0";
-  nsInput.addEventListener("change", () => {
-    localStorage.setItem("beacon.ns", nsInput.checked ? "1" : "0");
-    call("set_noise_suppression", { on: nsInput.checked }).catch(() => {});
-  });
-
-  const aecInput = $("aec-input");
-  aecInput.checked = localStorage.getItem("beacon.aec") !== "0";
-  aecInput.addEventListener("change", () => {
-    localStorage.setItem("beacon.aec", aecInput.checked ? "1" : "0");
-    call("set_echo_cancellation", { on: aecInput.checked }).catch(() => {});
-  });
-
-  // ---- in-game overlay ----
-  //
-  // A transparent, click-through, always-on-top window (made in Rust) that
-  // lists who's in the call and lights up whoever is talking. We send it the
-  // call's state whenever that changes.
-
-  const CORNERS = ["top-left", "top-right", "bottom-left", "bottom-right"];
-  function loadOverlay() {
-    let saved = {};
-    try {
-      saved = JSON.parse(localStorage.getItem("beacon.overlay") || "{}");
-    } catch {
-      // defaults
-    }
-    return {
-      on: saved.on === true,
-      corner: CORNERS.includes(saved.corner) ? saved.corner : "top-left",
-      only_speaking: saved.only_speaking === true,
-    };
-  }
-  const overlay = loadOverlay();
-
-  function applyOverlay() {
-    localStorage.setItem("beacon.overlay", JSON.stringify(overlay));
-    $("overlay-options").hidden = !overlay.on;
-    lastOverlay = "";
-    pushOverlay();
-    call("set_overlay", { on: overlay.on, corner: overlay.corner }).catch((e) => uiLog("warn", `overlay: ${e}`));
-  }
-
-  let lastOverlay = "";
-  function pushOverlay() {
-    const members = [];
-    if (st.server) {
-      const person = (id, name, speaking, muted) => {
-        const hash = state.avatars.get(id);
-        members.push({ id, name, hue: hue(id), initials: initials(name), photo: hash ? photoUrl(hash) : null, speaking, muted });
-      };
-      if (state.me) {
-        const muted = st.local.muted || st.local.deafened;
-        person(state.me.id, state.me.name, st.speaking.me && !muted, muted);
-      }
-      for (const [id, p] of st.peers) {
-        person(id, p.name, st.speaking.peers.has(id), !!(p.state.muted || p.state.deafened));
-      }
-    }
-    const view = { corner: overlay.corner, only_speaking: overlay.only_speaking, members };
-    const json = JSON.stringify(view);
-    if (json === lastOverlay) return;
-    lastOverlay = json;
-    invoke("overlay_update", { state: view }).catch(() => {});
-  }
-
-  // Speaking dots on the sidebar's list of who's in the call.
-  function renderSidebarSpeaking() {
-    for (const el of /** @type {NodeListOf<HTMLElement>} */ (document.querySelectorAll(".channel-person[data-person]"))) {
-      el.classList.toggle("speaking", isSpeaking(el.dataset.server, el.dataset.person));
-    }
-  }
-
-  function isSpeaking(server, id) {
-    if (!st.server || server !== st.server) return false;
-    if (id === state.me?.id) return st.speaking.me && !st.local.muted && !st.local.deafened;
-    return st.speaking.peers.has(id);
-  }
-
-  {
-    const on = $("overlay-input");
-    const corner = $("overlay-corner");
-    const only = $("overlay-only-speaking");
-    on.checked = overlay.on;
-    corner.value = overlay.corner;
-    only.checked = overlay.only_speaking;
-    $("overlay-options").hidden = !overlay.on;
-    on.addEventListener("change", () => {
-      overlay.on = on.checked;
-      applyOverlay();
-    });
-    corner.addEventListener("change", () => {
-      overlay.corner = corner.value;
-      applyOverlay();
-    });
-    only.addEventListener("change", () => {
-      overlay.only_speaking = only.checked;
-      applyOverlay();
-    });
-  }
-
-  // ---- push-to-talk and key clicks ----
-
-  function loadPtt() {
-    let saved = {};
-    try {
-      saved = JSON.parse(localStorage.getItem("beacon.ptt") || "{}");
-    } catch {
-      // defaults
-    }
-    return {
-      enabled: saved.enabled === true,
-      key: typeof saved.key === "string" ? saved.key : null,
-      release_ms: Number.isFinite(saved.release_ms) ? saved.release_ms : 200,
-      suppress_typing: saved.suppress_typing !== false,
-    };
-  }
-  let ptt = loadPtt();
-
-  function keyName(code) {
-    if (!code) return "Set key";
-    const mouse = { Mouse3: "Middle mouse", Mouse4: "Mouse 4", Mouse5: "Mouse 5" }[code];
-    if (mouse) return mouse;
-    return code
-      .replace(/^Key/, "")
-      .replace(/^Digit/, "")
-      .replace(/^Numpad/, "Num ")
-      .replace(/(Left|Right)$/, " ($1)")
-      .replace("Backquote", "`")
-      .replace("Control", "Ctrl");
-  }
-
-  function renderPtt() {
-    for (const r of /** @type {NodeListOf<HTMLInputElement>} */ (document.querySelectorAll('input[name="input-mode"]'))) r.checked = (r.value === "ptt") === ptt.enabled;
-    $("ptt-options").hidden = !ptt.enabled;
-    $("ptt-key").textContent = keyName(ptt.key);
-    $("ptt-delay").value = ptt.release_ms;
-    $("ptt-delay-value").textContent = `· ${ptt.release_ms} ms`;
-    $("typing-input").checked = ptt.suppress_typing;
-  }
-
-  function savePtt() {
-    localStorage.setItem("beacon.ptt", JSON.stringify(ptt));
-    renderPtt();
-    return call("set_push_to_talk", { config: ptt }).catch(() => {});
-  }
-
-  for (const r of /** @type {NodeListOf<HTMLInputElement>} */ (document.querySelectorAll('input[name="input-mode"]'))) {
-    r.addEventListener("change", () => {
-      ptt.enabled = r.value === "ptt" && r.checked;
-      savePtt();
-      if (ptt.enabled && !ptt.key) listenForKey();
-    });
-  }
-  $("ptt-delay").addEventListener("input", () => {
-    ptt.release_ms = Number($("ptt-delay").value);
-    $("ptt-delay-value").textContent = `· ${ptt.release_ms} ms`;
-  });
-  $("ptt-delay").addEventListener("change", () => savePtt());
-  $("typing-input").addEventListener("change", () => {
-    ptt.suppress_typing = $("typing-input").checked;
-    savePtt();
-  });
-
-  // Rebinding: the next key or mouse button (not the left or right one)
-  // becomes the push-to-talk key. Escape cancels.
-  let keyListener = null;
-  function listenForKey() {
-    if (keyListener) return;
-    const btn = $("ptt-key");
-    btn.classList.add("listening");
-    btn.textContent = "Press a key…";
-    const done = (code) => {
-      window.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("mousedown", onMouse, true);
-      keyListener = null;
-      btn.classList.remove("listening");
-      if (code) ptt.key = code;
-      savePtt();
-    };
-    const onKey = (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      done(e.code === "Escape" ? null : e.code);
-    };
-    const onMouse = (e) => {
-      const code = { 1: "Mouse3", 3: "Mouse4", 4: "Mouse5" }[e.button];
-      if (!code) return;
-      e.preventDefault();
-      e.stopPropagation();
-      done(code);
-    };
-    keyListener = { onKey, onMouse };
-    window.addEventListener("keydown", onKey, true);
-    window.addEventListener("mousedown", onMouse, true);
-  }
-  $("ptt-key").addEventListener("click", (e) => {
-    // A click on the button is the left mouse button: not a binding.
-    e.preventDefault();
-    listenForKey();
-  });
-
-  // Keys pressed inside Beacon's window. On Windows Rust watches the
-  // keyboard globally and ignores these; elsewhere this is the only way.
-  const mouseCodes = { 1: "Mouse3", 3: "Mouse4", 4: "Mouse5" };
-  const sendKey = (code, down) => {
-    if (keyListener || !st.server) return;
-    window.__TAURI__.core.invoke("ptt_local_key", { code, down }).catch(() => {});
-  };
-  window.addEventListener("keydown", (e) => !e.repeat && sendKey(e.code, true));
-  window.addEventListener("keyup", (e) => sendKey(e.code, false));
-  window.addEventListener("mousedown", (e) => mouseCodes[e.button] && sendKey(mouseCodes[e.button], true));
-  window.addEventListener("mouseup", (e) => mouseCodes[e.button] && sendKey(mouseCodes[e.button], false));
-  // Losing focus while holding the key must not leave the mic open.
-  window.addEventListener("blur", () => ptt.enabled && ptt.key && sendKey(ptt.key, false));
-
-  renderPtt();
 
   // ---- events from Rust ----
 
@@ -1073,8 +662,8 @@ const CallUI = (() => {
   listen("call:speaking", ({ payload }) => {
     st.speaking = { me: payload.me, peers: new Set(payload.peers) };
     if (st.server === state.current) renderTiles();
-    renderSidebarSpeaking();
-    pushOverlay();
+    CallOverlay.renderSidebarSpeaking();
+    CallOverlay.push();
   });
   listen("call:ended", () => leave());
 
@@ -1114,12 +703,9 @@ const CallUI = (() => {
 
   (async () => {
     // Saved device choices and noise suppression, before any call starts.
-    await applyAudioDevices().catch(() => {});
-    if (!nsInput.checked) await call("set_noise_suppression", { on: false }).catch(() => {});
-    if (!aecInput.checked) await call("set_echo_cancellation", { on: false }).catch(() => {});
-    await call("set_push_to_talk", { config: ptt }).catch(() => {});
-    await applyUploadLimit();
-    if (overlay.on) applyOverlay();
+    await CallDevices.applySaved();
+    await CallPtt.applySaved();
+    CallOverlay.applySaved();
     // After a reload while in a call, pick it up again. Our encoders are
     // gone, so turn our video off.
     const info = await invoke("current_call").catch(() => null);
@@ -1136,7 +722,8 @@ const CallUI = (() => {
     onServer,
     render,
     presence: (id) => st.presence.get(id) ?? [],
-    isSpeaking,
+    isSpeaking: CallOverlay.isSpeaking,
     serverId: () => st.server,
+    toggleTrack,
   };
 })();
