@@ -54,12 +54,16 @@
     <symbol id="i-smile" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M8 14a5 5 0 0 0 8 0"/></g><circle cx="9" cy="9.5" r="1.2" fill="currentColor"/><circle cx="15" cy="9.5" r="1.2" fill="currentColor"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></symbol>
     <symbol id="i-sounds" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></g></symbol>
+    <symbol id="i-win-min" viewBox="0 0 10 10"><path d="M0 5.5h10" fill="none" stroke="currentColor" stroke-width="1"/></symbol>
+    <symbol id="i-win-max" viewBox="0 0 10 10"><rect x="0.5" y="0.5" width="9" height="9" rx="1" fill="none" stroke="currentColor" stroke-width="1"/></symbol>
+    <symbol id="i-win-restore" viewBox="0 0 10 10"><g fill="none" stroke="currentColor" stroke-width="1"><rect x="0.5" y="2.5" width="7" height="7" rx="1"/><path d="M2.5 2.5V1.5a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-1"/></g></symbol>
+    <symbol id="i-win-close" viewBox="0 0 10 10"><path d="M0.5 0.5l9 9M9.5 0.5l-9 9" fill="none" stroke="currentColor" stroke-width="1"/></symbol>
     <symbol id="i-volume" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></g></symbol>
   </svg>
 
   <div class="app" id="app">
     <aside class="sidebar" aria-label="Beacons">
-      <div class="brand">
+      <div class="brand" data-window-drag>
         <svg class="brand-mark"><use href="#i-logo"/></svg>
         <span class="brand-name">BEACON</span>
       </div>
@@ -110,7 +114,7 @@
       </div>
     </aside>
 
-    <header class="topbar">
+    <header class="topbar" data-window-drag>
       <span id="server-avatar" class="avatar square"></span>
       <div class="topbar-title">
         <h1 class="title"><span id="server-name">Welcome to Beacon</span></h1>
@@ -134,6 +138,18 @@
         </button>
         <button id="toggle-members" class="icon-btn" title="Show members" aria-label="Show members" aria-pressed="true">
           <svg class="icon"><use href="#i-users"/></svg>
+        </button>
+      </div>
+      <!-- Beacon draws its own window buttons: the system title bar is off. -->
+      <div class="window-controls" id="window-controls">
+        <button id="window-min" class="window-btn" title="Minimize" aria-label="Minimize">
+          <svg><use href="#i-win-min"/></svg>
+        </button>
+        <button id="window-max" class="window-btn" title="Maximize" aria-label="Maximize">
+          <svg><use href="#i-win-max"/></svg>
+        </button>
+        <button id="window-close" class="window-btn close" title="Close" aria-label="Close">
+          <svg><use href="#i-win-close"/></svg>
         </button>
       </div>
     </header>
@@ -715,6 +731,7 @@
   </dialog>
 
   <script src="main.js"></script>
+  <script src="window-controls.js"></script>
   <script src="media.js"></script>
   <script src="chat.js"></script>
   <script src="log.js"></script>

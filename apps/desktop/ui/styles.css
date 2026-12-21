@@ -44,6 +44,10 @@
   --members-w: 240px;
   --chat-dock-w: 360px; /* text feed width while in a call */
   --topbar-h: 68px;
+  --window-btn-h: 32px;
+  --window-btn-w: 46px;
+  --close-hover: #c42b1c;   /* the system close button's red */
+  --on-close-hover: #ffffff;
 }
 
 * { box-sizing: border-box; }
@@ -254,6 +258,17 @@ button:disabled { cursor: default; }
 .subtitle .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-3); }
 .subtitle.live .dot { background: var(--green); }
 .topbar-actions { display: flex; gap: 4px; }
+
+/* Minimize, maximize and close, flush with the window's top right corner
+   where the system title bar had them. */
+.window-controls { display: flex; align-self: flex-start; margin-right: -16px; }
+.window-btn {
+  display: grid; place-items: center; width: var(--window-btn-w); height: var(--window-btn-h);
+  color: var(--text-2); transition: background 0.12s, color 0.12s;
+}
+.window-btn svg { width: 10px; height: 10px; }
+.window-btn:hover { background: var(--bg-3); color: var(--text); }
+.window-btn.close:hover { background: var(--close-hover); color: var(--on-close-hover); }
 
 .menu {
   position: absolute; top: 58px; left: 70px; z-index: 10; min-width: 210px;
