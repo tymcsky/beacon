@@ -28,6 +28,7 @@ use beacon_core::{
 };
 pub mod backup;
 mod members;
+mod sounds;
 pub use backup::{BackupError, Identity};
 
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
@@ -65,6 +66,12 @@ pub enum Error {
     UnknownMessage(MessageId),
     #[error("only the person who sent a message can do that")]
     NotAuthor,
+    #[error("the soundboard is full ({} sounds)", beacon_core::MAX_SOUNDS)]
+    SoundboardFull,
+    #[error("only the person who added a sound, or the server's owner, can remove it")]
+    NotSoundOwner,
+    #[error("unknown sound {0}")]
+    UnknownSound(beacon_core::SoundId),
     #[error(transparent)]
     Core(#[from] beacon_core::Error),
 }
@@ -90,6 +97,8 @@ pub struct Imported {
     /// Valid edits, reactions, pins and message extras that this peer had
     /// not seen before, oldest first. Their messages may not have arrived.
     pub new_actions: Vec<MessageAction>,
+    /// True when a soundboard sound was added or removed.
+    pub sounds_changed: bool,
 }
 
 /// Where someone stands in a server, from their join and leave records and
@@ -1518,9 +1527,11 @@ impl Store {
         let feed = self.feed(server)?;
         let counts = |doc: &LoroDoc| (doc.get_map(MEMBERS).len(), doc.get_map(MODERATION).len());
         let before = counts(&feed.doc);
+        let sounds_before = feed.doc.get_map(sounds::SOUNDS).len();
         let status = feed.doc.import(bytes)?;
         let pending = status.pending.is_some();
         let members_changed = counts(&feed.doc) != before;
+        let sounds_changed = feed.doc.get_map(sounds::SOUNDS).len() != sounds_before;
         let (scan, repair) = self.scan(server)?;
         let mod_repair = if members_changed {
             self.repair_moderation(server)?
@@ -1535,6 +1546,7 @@ impl Store {
             repair,
             members_changed,
             mod_repair,
+            sounds_changed,
         })
     }
 

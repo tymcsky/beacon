@@ -43,6 +43,11 @@ pub(super) enum Control {
         track: Track,
         height: u16,
     },
+    /// The sender played this sound from the server's board. Versions from
+    /// before the soundboard skip it.
+    Sound {
+        id: beacon_core::SoundId,
+    },
 }
 
 pub(super) async fn write_control(send: &mut SendStream, msg: &Control) -> Result<()> {
@@ -181,6 +186,7 @@ pub(super) async fn control_reader(
                 link.remote_loss.store(percent as u32, Ordering::Relaxed);
                 call.update_audio_loss();
             }
+            Control::Sound { id } => call.on_sound(link.id, id),
         }
     }
 }

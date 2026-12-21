@@ -56,6 +56,7 @@ pub mod dm;
 mod event;
 pub mod media;
 mod preview;
+mod soundboard;
 pub use beacon_store::{Dm, FeedMessage, MessageState, Reaction, RosterEntry, Standing};
 pub mod status;
 pub use call::{
@@ -1169,6 +1170,9 @@ impl Node {
         if imported.members_changed {
             let _ = self.inner.events.send(Event::Members { server });
             self.check_standing(server);
+        }
+        if imported.sounds_changed {
+            let _ = self.inner.events.send(Event::Sounds { server });
         }
         self.announce_imported(server, &imported);
         if let Some(repair) = imported.repair {
