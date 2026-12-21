@@ -49,6 +49,12 @@ impl<K: Eq + Hash> Coalesce<K> {
             }
         }
     }
+
+    /// True when nothing is running.
+    #[cfg(test)]
+    pub(crate) fn idle(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
 }
 
 #[cfg(test)]
