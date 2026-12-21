@@ -2214,3 +2214,107 @@ async fn a_left_server_is_not_heard_from_again() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+
+/// With three friends watching a screen, the sharer sends
+/// the full picture to one of them, which forwards it to the other two.
+/// When that friend leaves, the others get it straight from the sharer
+/// again.
+#[tokio::test(flavor = "multi_thread")]
+async fn screen_goes_through_a_friend() {
+    let dir = tempfile::tempdir().unwrap();
+    let sharer = node(&dir, "sharer").await;
+    let server = sharer.create_server("squad").await.unwrap();
+    let mut rx = sharer.subscribe();
+    let ticket = sharer.ticket(server.id).unwrap().to_string();
+    let mut watchers = vec![];
+    for name in ["w1", "w2", "w3"] {
+        let w = node(&dir, name).await;
+        w.join(&ticket).await.unwrap();
+        watchers.push(w);
+    }
+    wait_online(&mut rx, server.id).await;
+
+    let a_call = sharer
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    let mut calls = vec![];
+    for w in &watchers {
+        let sink = Arc::new(Collect::default());
+        let call = w.join_call(server.id, sink.clone()).await.unwrap();
+        calls.push((call, sink));
+    }
+    wait_until("everyone linked", || {
+        a_call.peers().len() == 3 && calls.iter().all(|(c, _)| c.peers().len() == 3)
+    })
+    .await;
+
+    a_call.set_state(MediaState {
+        screen: Some(TrackInfo {
+            codec: "vp8".into(),
+            width: 1920,
+            height: 1080,
+        }),
+        ..Default::default()
+    });
+    wait_until("a hub with two watchers behind it", || {
+        a_call.share_hub().is_some_and(|(_, via)| via.len() == 2)
+    })
+    .await;
+    let (hub, via) = a_call.share_hub().unwrap();
+    assert!(!via.contains(&hub));
+
+    // Every watcher gets the sharer's frames, in order, as the sharer's.
+    let mut ts = 0;
+    let got_all = |calls: &Vec<(Call, Arc<Collect>)>, since: usize| {
+        calls
+            .iter()
+            .all(|(_, sink)| sink.video.lock().unwrap().len() > since)
+    };
+    wait_until("frames everywhere", || {
+        ts += 1;
+        a_call.send_video(video(Track::Screen, ts % 10 == 1, ts));
+        got_all(&calls, 3)
+    })
+    .await;
+    for (call, sink) in &calls {
+        let me = watchers
+            .iter()
+            .find(|w| call.peers().iter().all(|p| p.0.id != w.id()));
+        let me = me.unwrap().id();
+        let expected = (me != hub).then_some(hub);
+        assert_eq!(call.screen_via(sharer.id()), expected);
+        let frames = sink.video.lock().unwrap().clone();
+        assert!(frames.iter().all(|(from, _)| *from == sharer.id()));
+        let stamps: Vec<_> = frames.iter().map(|(_, f)| f.timestamp_us).collect();
+        assert!(stamps.windows(2).all(|w| w[0] < w[1]), "{stamps:?}");
+        assert!(frames[0].1.keyframe);
+    }
+
+    // The hub leaves: the other two go back to getting it directly.
+    let hub_at = watchers.iter().position(|w| w.id() == hub).unwrap();
+    let (_, _) = calls.remove(hub_at);
+    watchers[hub_at].leave_call();
+    wait_until("no hub with one watcher fewer than needed", || {
+        a_call.share_hub().is_none()
+    })
+    .await;
+    let before: Vec<_> = calls
+        .iter()
+        .map(|(_, s)| s.video.lock().unwrap().len())
+        .collect();
+    wait_until("frames directly again", || {
+        ts += 1;
+        a_call.send_video(video(Track::Screen, ts % 10 == 1, ts));
+        calls
+            .iter()
+            .zip(&before)
+            .all(|((_, s), n)| s.video.lock().unwrap().len() > n + 3)
+    })
+    .await;
+
+    sharer.shutdown().await.unwrap();
+    for w in watchers {
+        w.shutdown().await.unwrap();
+    }
+}

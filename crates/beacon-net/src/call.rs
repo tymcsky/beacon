@@ -48,6 +48,9 @@
 //! up, halving its frame rate without breaking the stream. Peers reached
 //! only through a relay get a lower bitrate cap, since public relays are
 //! rate limited; once iroh finds a direct path the cap lifts.
+//!
+//! With the setting on, a screen with several watchers can go through one
+//! of them, which forwards it to the rest: see `call/relay.rs`.
 
 use std::{
     collections::{BTreeMap, HashMap, hash_map},
@@ -70,13 +73,15 @@ mod control;
 mod leave;
 mod presence;
 mod recv;
+mod relay;
 mod send;
 mod soundboard;
 
 use control::{Control, control_reader, control_writer, read_control, write_control};
 pub(crate) use presence::{Presence, PresenceEntry, presence_loop};
 use recv::{Layer, TrackRx, frame_acceptor};
-use send::{TrackTx, frame_deadline, plan_track, send_frame};
+use relay::{LinkRelay, ORIGIN_LEN, RELAYED_SCREEN, Relay};
+use send::{Admit, Route, TrackTx, plan_track};
 
 /// ALPN of call connections.
 pub const CALL_ALPN: &[u8] = b"beacon/call/0";
@@ -451,6 +456,7 @@ impl Node {
             decoders: Default::default(),
             common_decoders: Default::default(),
             sounds: Default::default(),
+            relay: Default::default(),
             tasks: Mutex::new(Vec::new()),
             ended: AtomicBool::new(false),
             rt: self.inner.rt.clone(),
@@ -589,6 +595,7 @@ pub(crate) struct CallState {
     decoders: Mutex<Vec<String>>,
     common_decoders: Mutex<Option<Option<Vec<String>>>>,
     sounds: soundboard::CallSounds,
+    relay: Relay,
     tasks: Mutex<Vec<AbortOnDropHandle<()>>>,
     /// We left: no new links, though the app may still hold the call.
     ended: AtomicBool,
@@ -708,6 +715,9 @@ impl Call {
             rx.wanted = on;
             rx.reset();
         }
+        if track == Track::Screen {
+            self.0.reset_relayed(peer, on);
+        }
     }
 
     /// Asks a peer for a keyframe, e.g. after our decoder failed.
@@ -715,6 +725,10 @@ impl Call {
         if let Some(link) = self.0.links.lock().unwrap().get(&peer) {
             link.shared.rx[track.idx()].lock().unwrap().reset();
             let _ = link.shared.control.try_send(Control::Keyframe { track });
+        }
+        if track == Track::Screen {
+            let wanted = self.0.wants_screen(peer);
+            self.0.reset_relayed(peer, wanted);
         }
     }
 
@@ -839,6 +853,10 @@ impl CallState {
                 .collect();
             plan[track.idx()] = plan_track(now, &watchers, low.as_ref(), track.min_bps(), max);
         }
+        self.plan_relay(&links);
+        // Watchers served through a hub cost us no copy.
+        let full = &mut plan[Track::Screen.idx()][Rendition::Full.idx()].1;
+        *full = full.saturating_sub(self.relayed_copies());
         let limit = self.upload_limit.load(Ordering::Relaxed) as f64;
         let total: f64 = plan
             .iter()
@@ -872,68 +890,6 @@ impl CallState {
                 }
             }
         }
-    }
-
-    /// Sends a frame to one peer, if it is watching and can take it.
-    fn offer(self: &Arc<Self>, link: &Arc<LinkShared>, frame: &Arc<VideoFrame>) {
-        let ti = frame.track.idx();
-        if !link.watching[ti].load(Ordering::Relaxed) {
-            return;
-        }
-        let (id, gen_rx) = {
-            let mut tx = link.tx[ti].lock().unwrap();
-            if tx.hidden() {
-                return;
-            }
-            if frame.rendition == tx.rendition {
-                if tx.active != tx.rendition {
-                    // Moving to this rendition, from its next keyframe on.
-                    if !frame.keyframe {
-                        drop(tx);
-                        self.request_keyframe(frame.track, frame.rendition);
-                        return;
-                    }
-                    tx.active = tx.rendition;
-                    // Its frames are of another size: learn anew how long
-                    // they take.
-                    tx.min_ack = None;
-                }
-            } else if frame.rendition != tx.active || tx.need_key {
-                // Until then the old one goes on, unless it's broken off.
-                return;
-            }
-            if tx.need_key {
-                if !frame.keyframe {
-                    drop(tx);
-                    self.request_keyframe(frame.track, frame.rendition);
-                    return;
-                }
-                tx.need_key = false;
-            }
-            let backed_up = tx
-                .inflight
-                .first_key_value()
-                .is_some_and(|(_, sent)| sent.elapsed() > BACKLOG_AGE);
-            if backed_up && frame.layer > 0 && !frame.keyframe {
-                // Nothing depends on enhancement-layer frames: skip them.
-                return;
-            }
-            let id = tx.next_id;
-            tx.next_id = tx.next_id.wrapping_add(1);
-            tx.inflight.insert(id, Instant::now());
-            (id, tx.cancel.subscribe())
-        };
-        let rtt = Duration::from_millis(link.rtt_ms.load(Ordering::Relaxed) as u64);
-        let deadline = frame_deadline(frame, link.tx[ti].lock().unwrap().est_bps, rtt);
-        let task = send_frame(
-            Arc::downgrade(self),
-            link.clone(),
-            frame.clone(),
-            id,
-            deadline,
-            gen_rx,
-        );
-        self.rt.spawn(task);
     }
 
     /// Adds a connected peer. `canonical` is whether the lower id dialed:
@@ -994,6 +950,7 @@ impl CallState {
             audio_loss: Mutex::new(LossMeter::default()),
             remote_loss: AtomicU32::new(0),
             decoders: Mutex::new(None),
+            relay: LinkRelay::default(),
         });
         let me = Arc::downgrade(self);
         let tasks = vec![
@@ -1012,6 +969,7 @@ impl CallState {
             .try_send(Control::State(self.local.lock().unwrap().clone()));
         let families = self.decoders.lock().unwrap().clone();
         let _ = shared.control.try_send(Control::Decoders { families });
+        let _ = shared.control.try_send(Control::Relay(self.relay.caps()));
         update_path(&shared);
         let relayed = shared.relayed.load(Ordering::Relaxed);
         let rtt_ms = shared.rtt_ms.load(Ordering::Relaxed);
@@ -1023,6 +981,7 @@ impl CallState {
             },
         );
         drop(links);
+        self.refresh_forwarding();
         info!(peer = %peer.fmt_short(), canonical, "call link up");
         if !rejoined {
             self.emit(CallEvent::PeerJoined { peer, name });
@@ -1046,6 +1005,7 @@ impl CallState {
         if removed.is_some() {
             info!(peer = %peer.fmt_short(), "call link down");
             self.wants.lock().unwrap().retain(|(p, _), _| *p != peer);
+            self.relay_peer_left(peer);
             self.emit(CallEvent::PeerLeft { peer });
             self.links_changed();
             self.update_audio_loss();
@@ -1083,6 +1043,7 @@ struct LinkShared {
     remote_loss: AtomicU32,
     /// Codec families this peer decodes, once it said.
     decoders: Mutex<Option<Vec<String>>>,
+    relay: LinkRelay,
 }
 
 /// Counts voice packets lost on a link. Senders stop sending between words,
@@ -1304,6 +1265,7 @@ async fn rate_tick(call: Weak<CallState>) {
         tick.tick().await;
         let Some(call) = call.upgrade() else { return };
         call.update_bitrates();
+        call.report_relay_rates();
     }
 }
 
@@ -1594,6 +1556,7 @@ async fn link_closed(call: Weak<CallState>, link: Arc<LinkShared>) {
 
 #[cfg(test)]
 mod tests {
+    use super::send::frame_deadline;
     use super::*;
 
     fn frame(key: bool) -> VideoFrame {

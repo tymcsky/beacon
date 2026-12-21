@@ -326,6 +326,16 @@ Built for low latency and low bandwidth:
   weak.
 - **An upload limit** for all video together can be set in Settings, under
   Video, to leave room for the game.
+- **Screenshares pass through a friend.** When 3 or more people watch the
+  full picture, the sharer sends it to the watcher with the best direct
+  link, and that friend's PC forwards each frame to the others, pacing each link as the sharer would.
+  The sharer uploads one copy of the full picture instead of one per watcher
+  (a 1080p60 share to 4 friends: about 4.5 Mbps instead of 18 on H.264).
+  The small version, watchers on older versions, and anyone whose link from
+  that friend is weak still get it straight from the sharer. Each watcher
+  takes the share only from the friend the sharer named. If that friend
+  leaves or hides the share, everyone gets it directly again from the next
+  keyframe. Keyframe requests still go to the sharer.
 - **Nothing is sent that nobody watches.** Receivers subscribe per track;
   when nobody watches a camera or screen, its encoder pauses. You can stop
   watching a screenshare from its tile.

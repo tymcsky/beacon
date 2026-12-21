@@ -6,6 +6,9 @@ use std::collections::BTreeSet;
 
 use super::*;
 
+/// Least time between our keyframe requests for one stream.
+const KEY_REQUEST_GAP: Duration = Duration::from_millis(300);
+
 /// Whether other frames depend on a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Layer {
@@ -192,25 +195,24 @@ pub(super) async fn recv_frame(call: Weak<CallState>, link: Arc<LinkShared>, mut
     if recv.read_exact(&mut header).await.is_err() {
         return;
     }
-    let Some(track) = Track::from_u8(header[0]) else {
+    let Some(call) = call.upgrade() else { return };
+    let Some((track, route)) = frame_route(&call, &link, header[0], &mut recv).await else {
         return;
     };
     let flags = header[1];
     let layer = header[2];
-    let id = u32::from_le_bytes(header[3..7].try_into().unwrap());
-    let timestamp_us = u64::from_le_bytes(header[7..15].try_into().unwrap());
+    let id = u32::from_le_bytes(header[3..7].try_into().expect("4 bytes"));
+    let timestamp_us = u64::from_le_bytes(header[7..15].try_into().expect("8 bytes"));
     let keyframe = flags & 1 != 0;
-    link.rx[track.idx()]
-        .lock()
-        .unwrap()
-        .receiving
-        .insert(id, keyframe);
+    with_rx(&link, track, route, |rx| rx.receiving.insert(id, keyframe));
     let data = recv.read_to_end(MAX_FRAME).await;
     let rtt = Duration::from_millis(link.rtt_ms.load(Ordering::Relaxed).min(1000) as u64);
     let mut want_key = false;
-    let Some(call) = call.upgrade() else { return };
-    {
-        let mut rx = link.rx[track.idx()].lock().unwrap();
+    let from = match route {
+        Route::Direct => link.id,
+        Route::Relayed { origin } => origin,
+    };
+    let shown = with_rx(&link, track, route, |rx| {
         rx.receiving.remove(&id);
         // Forget streams that never finished (they were reset, or the
         // connection is going away) once they are far behind.
@@ -220,19 +222,15 @@ pub(super) async fn recv_frame(call: Weak<CallState>, link: Arc<LinkShared>, mut
         let ready = match data {
             Ok(data) => {
                 link.stats.frames_rx.fetch_add(1, Ordering::Relaxed);
-                rx.accept(
-                    id,
-                    VideoFrame {
-                        track,
-                        rendition: Rendition::Full,
-                        keyframe,
-                        layer,
-                        timestamp_us,
-                        data: Bytes::from(data),
-                    },
-                    REORDER_WAIT + rtt,
-                    &mut want_key,
-                )
+                let frame = VideoFrame {
+                    track,
+                    rendition: Rendition::Full,
+                    keyframe,
+                    layer,
+                    timestamp_us,
+                    data: Bytes::from(data),
+                };
+                rx.accept(id, frame, REORDER_WAIT + rtt, &mut want_key)
             }
             Err(_) => {
                 link.stats.frames_rx_lost.fetch_add(1, Ordering::Relaxed);
@@ -241,21 +239,99 @@ pub(super) async fn recv_frame(call: Weak<CallState>, link: Arc<LinkShared>, mut
             }
         };
         // Still under the lock: each frame has its own task, and after it two
-        // of them could hand their frames over in the wrong order.
+        // of them could hand their frames over in the wrong order. Forwarding
+        // too, for the same reason.
+        let shown = ready.len() as u32;
         for frame in ready {
-            link.frames_shown[frame.track.idx()].fetch_add(1, Ordering::Relaxed);
-            call.sink.video(link.id, frame);
+            let frame = Arc::new(frame);
+            if route == Route::Direct && track == Track::Screen {
+                call.forward(&link, &frame);
+            }
+            call.sink.video(from, Arc::unwrap_or_clone(frame));
         }
-    }
+        shown
+    })
+    .unwrap_or(0);
+    count_shown(&call, from, track, shown);
     if want_key {
-        let mut rx = link.rx[track.idx()].lock().unwrap();
+        ask_keyframe(&call, &link, track, route);
+    }
+}
+
+/// Which track a frame is of and whose it is, from its header's first byte
+/// (and, for a forwarded frame, the sharer's id after the header). `None`
+/// for a frame to drop: one of a kind we don't know, a screen that should
+/// come by another way now, or one forwarded by someone the sharer didn't
+/// name as its hub.
+async fn frame_route(
+    call: &CallState,
+    link: &LinkShared,
+    first: u8,
+    recv: &mut RecvStream,
+) -> Option<(Track, Route)> {
+    if first == RELAYED_SCREEN {
+        let mut origin = [0u8; ORIGIN_LEN];
+        recv.read_exact(&mut origin).await.ok()?;
+        let origin = PublicKey::from_bytes(&origin).ok()?;
+        let named = call.relay.via(origin) == Some(link.id);
+        return named.then_some((Track::Screen, Route::Relayed { origin }));
+    }
+    let track = Track::from_u8(first)?;
+    // A share we now get through a hub: frames still on their way directly
+    // would mix with the hub's.
+    if track == Track::Screen && call.relay.via(link.id).is_some() {
+        return None;
+    }
+    Some((track, Route::Direct))
+}
+
+/// Runs `f` on the state of receiving `track` by `route` from this peer, if
+/// we still expect it.
+fn with_rx<R>(
+    link: &LinkShared,
+    track: Track,
+    route: Route,
+    f: impl FnOnce(&mut TrackRx) -> R,
+) -> Option<R> {
+    match route {
+        Route::Direct => Some(f(&mut link.rx[track.idx()].lock().unwrap())),
+        Route::Relayed { origin } => link.relay.rx.lock().unwrap().get_mut(&origin).map(f),
+    }
+}
+
+/// Counts frames shown for the link quality of whoever they came from.
+fn count_shown(call: &CallState, from: PublicKey, track: Track, shown: u32) {
+    if shown == 0 {
+        return;
+    }
+    if let Some(l) = call.links.lock().unwrap().get(&from) {
+        l.shared.frames_shown[track.idx()].fetch_add(shown, Ordering::Relaxed);
+    }
+}
+
+/// Asks for a keyframe to go on with, at most every 300 ms. Always of the
+/// sharer: a hub only forwards.
+fn ask_keyframe(call: &CallState, link: &LinkShared, track: Track, route: Route) {
+    let due = with_rx(link, track, route, |rx| {
         let due = rx
             .last_key_request
-            .is_none_or(|t| t.elapsed() > Duration::from_millis(300));
+            .is_none_or(|t| t.elapsed() > KEY_REQUEST_GAP);
         if due {
             rx.last_key_request = Some(Instant::now());
-            link.stats.keyframes_asked.fetch_add(1, Ordering::Relaxed);
-            let _ = link.control.try_send(Control::Keyframe { track });
         }
+        due
+    });
+    if due != Some(true) {
+        return;
     }
+    link.stats.keyframes_asked.fetch_add(1, Ordering::Relaxed);
+    let control = match route {
+        Route::Direct => link.control.clone(),
+        Route::Relayed { origin } => {
+            let links = call.links.lock().unwrap();
+            let Some(l) = links.get(&origin) else { return };
+            l.shared.control.clone()
+        }
+    };
+    let _ = control.try_send(Control::Keyframe { track });
 }
