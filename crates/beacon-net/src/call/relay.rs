@@ -10,8 +10,8 @@
 //! - Only the full rendition of a screen goes through a hub. Small tiles and
 //!   weak links still get the small one straight from the sharer, and so do
 //!   watchers on versions from before this.
-//! - The hub is the watcher with the best direct link from the sharer that
-//!   has the setting on. It stays unless it stops qualifying, or another is
+//! - The hub is the watcher with the best direct link from the sharer on a
+//!   version that forwards. It stays unless it stops qualifying, or another is
 //!   clearly better after [`HUB_HOLD`]: each change costs a keyframe.
 //! - The hub reports what each of its links can carry
 //!   ([`Control::RelayRates`]), and the sharer plans with those as with any
@@ -22,8 +22,8 @@
 //!   hub only, so no one else can pass frames off as someone's screen. The
 //!   hub itself could alter what it forwards, as any server could.
 //! - Keyframe requests always go straight to the sharer.
-//! - If the hub leaves, hides the screen or turns the setting off, its
-//!   watchers go back to direct from the next keyframe.
+//! - If the hub leaves or hides the screen, its watchers go back to direct
+//!   from the next keyframe.
 
 use super::*;
 
@@ -54,7 +54,8 @@ pub(super) const ORIGIN_LEN: usize = 32;
 pub(super) struct RelayCaps {
     /// It takes them: every version since relaying.
     pub(super) receive: bool,
-    /// It forwards friends' shares (and uses a hub for its own).
+    /// It forwards friends' shares. Every version since relaying does; the
+    /// flag leaves room for one that can't.
     pub(super) forward: bool,
 }
 
@@ -71,8 +72,6 @@ pub(super) struct LinkRelay {
 /// Relaying state of the call.
 #[derive(Default)]
 pub(super) struct Relay {
-    /// The setting: use a hub for our share, and be one for others.
-    enabled: AtomicBool,
     /// As sharer: our hub, if any.
     sharing: Mutex<Option<Sharing>>,
     /// As hub: whose screens we forward.
@@ -135,14 +134,11 @@ pub(super) fn pick_hub(
 }
 
 impl Relay {
-    pub(super) fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
-    }
-
+    /// What we do with forwarded screenshares: take them, and forward them.
     pub(super) fn caps(&self) -> RelayCaps {
         RelayCaps {
             receive: true,
-            forward: self.enabled(),
+            forward: true,
         }
     }
 
@@ -153,23 +149,6 @@ impl Relay {
 }
 
 impl Call {
-    /// Whether to pass our screenshare through the best-connected friend
-    /// when several watch, and to forward friends' shares the same way.
-    pub fn set_share_relay(&self, on: bool) {
-        self.0.relay.enabled.store(on, Ordering::Relaxed);
-        if !on {
-            self.0.relay.forwarding.lock().unwrap().clear();
-        }
-        let caps = self.0.relay.caps();
-        for link in self.0.links.lock().unwrap().values() {
-            if !on {
-                link.shared.relay.tx.lock().unwrap().clear();
-            }
-            let _ = link.shared.control.try_send(Control::Relay(caps));
-        }
-        self.0.update_bitrates();
-    }
-
     /// The friend our screen goes through now, for tests.
     #[cfg(test)]
     pub(crate) fn share_hub(&self) -> Option<(PublicKey, Vec<PublicKey>)> {
@@ -216,7 +195,7 @@ impl CallState {
     /// Picks our screen's hub, if one is worth it, after the renditions are.
     pub(super) fn plan_relay(&self, links: &[Arc<LinkShared>]) {
         let sharing_screen = self.local.lock().unwrap().screen.is_some();
-        let watchers: Vec<Watcher> = if self.relay.enabled() && sharing_screen {
+        let watchers: Vec<Watcher> = if sharing_screen {
             links.iter().filter_map(|l| screen_watcher(l)).collect()
         } else {
             vec![]

@@ -326,11 +326,9 @@ Built for low latency and low bandwidth:
   weak.
 - **An upload limit** for all video together can be set in Settings, under
   Video, to leave room for the game.
-- **Screenshares can pass through a friend** (Settings, Video, "Pass
-  screenshares through a friend"; off by default while it is new). With it on
-  and 3 or more people watching the full picture, the sharer sends it to the
-  watcher with the best direct link who also has it on, and that friend's
-  PC forwards each frame to the others, pacing each link as the sharer would.
+- **Screenshares pass through a friend.** When 3 or more people watch the
+  full picture, the sharer sends it to the watcher with the best direct
+  link, and that friend's PC forwards each frame to the others, pacing each link as the sharer would.
   The sharer uploads one copy of the full picture instead of one per watcher
   (a 1080p60 share to 4 friends: about 4.5 Mbps instead of 18 on H.264).
   The small version, watchers on older versions, and anyone whose link from
