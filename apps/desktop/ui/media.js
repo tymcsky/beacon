@@ -38,13 +38,6 @@ const MediaUI = (() => {
   const kindOf = (mime) =>
     mime === "image/gif" ? "gif" : mime.startsWith("video/") ? "video" : "image";
 
-  function el(tag, cls, text) {
-    const e = document.createElement(tag);
-    if (cls) e.className = cls;
-    if (text != null) e.textContent = text;
-    return e;
-  }
-
   // Links in messages open in the default browser, never inside Beacon.
   // Links that look like a way to deliver malware or fake a site ask first.
   function openLink(url) {

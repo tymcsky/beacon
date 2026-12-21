@@ -65,6 +65,18 @@ function showError(e) {
   timers.error = setTimeout(() => (el.hidden = true), 6000);
 }
 
+// A new element with a class and text, both optional. Text goes in as text,
+// never as HTML.
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+// Escapes a string for use inside a RegExp.
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 async function call(cmd, args, options) {
   try {
     return await invoke(cmd, args, options);
