@@ -50,6 +50,7 @@ use tracing::{debug, warn};
 pub mod avatar;
 pub mod call;
 pub mod chat;
+mod coalesce;
 mod congestion;
 pub mod devices;
 pub mod dm;
@@ -272,8 +273,8 @@ struct Inner {
     call: Mutex<Option<Arc<call::CallState>>>,
     presence: Mutex<HashMap<ServerId, HashMap<PublicKey, call::PresenceEntry>>>,
     presence_task: Mutex<Option<AbortOnDropHandle<()>>>,
-    /// Conversations with a sync running, and whether to run another after.
-    dm_syncs: Mutex<HashMap<(ServerId, dm::With), bool>>,
+    /// Conversations with a sync running.
+    dm_syncs: coalesce::Coalesce<(ServerId, dm::With)>,
     dm_task: Mutex<Option<AbortOnDropHandle<()>>>,
     avatar_fetches: avatar::Fetching,
     server_photo_fetches: server_photo::Fetching,
@@ -377,7 +378,7 @@ impl Node {
                 call: Mutex::new(None),
                 presence: Mutex::new(HashMap::new()),
                 presence_task: Mutex::new(None),
-                dm_syncs: Mutex::new(HashMap::new()),
+                dm_syncs: Default::default(),
                 dm_task: Mutex::new(None),
                 avatar_fetches: Default::default(),
                 server_photo_fetches: Default::default(),
