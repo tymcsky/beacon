@@ -70,12 +70,54 @@ enum Download {
     Done(Result<(), String>),
 }
 
+/// Downloads running, by blob, so fetches of one blob share a transfer.
+#[derive(Default)]
+struct Downloads(Mutex<HashMap<BlobHash, watch::Receiver<Download>>>);
+
+/// A download this fetch started and must finish.
+struct Started {
+    h: BlobHash,
+    tx: watch::Sender<Download>,
+}
+
+impl Downloads {
+    /// Joins the running download of `h`, or starts one when there is
+    /// none. Returns where its outcome arrives, and, when this call started
+    /// it, the handle to finish it with.
+    fn join(&self, h: BlobHash) -> (watch::Receiver<Download>, Option<Started>) {
+        let mut running = self.0.lock().unwrap();
+        if let Some(rx) = running.get(&h) {
+            return (rx.clone(), None);
+        }
+        let (tx, rx) = watch::channel(Download::Running);
+        running.insert(h, rx.clone());
+        (rx, Some(Started { h, tx }))
+    }
+
+    /// Ends a download and tells everyone who joined it how it went.
+    ///
+    /// The entry goes in the same step as the outcome, and only if it is
+    /// still this download's. Done apart, a fetch in between found the
+    /// finished entry and started a second transfer, whose entry the first
+    /// then removed, so a third fetch started yet another.
+    fn finish(&self, started: Started, result: Result<(), String>) {
+        let mut running = self.0.lock().unwrap();
+        if running
+            .get(&started.h)
+            .is_some_and(|rx| rx.same_channel(&started.tx.subscribe()))
+        {
+            running.remove(&started.h);
+        }
+        let _ = started.tx.send(Download::Done(result));
+    }
+}
+
 pub(crate) struct Media {
     pub(crate) store: BlobStore,
     /// Keeps the on-disk store's actor alive.
     _fs: Option<FsStore>,
     downloader: Downloader,
-    downloads: Mutex<HashMap<BlobHash, watch::Receiver<Download>>>,
+    downloads: Downloads,
     previews: Mutex<Vec<LinkPreview>>,
     http: reqwest::Client,
 }
@@ -104,7 +146,7 @@ impl Media {
             store,
             _fs: fs,
             downloader,
-            downloads: Mutex::new(HashMap::new()),
+            downloads: Downloads::default(),
             previews: Mutex::new(Vec::new()),
             http: preview::client()?,
         })
@@ -206,18 +248,8 @@ impl Node {
         if self.media_size(h).await?.is_some() {
             return Ok(());
         }
-        let (mut rx, start) = {
-            let mut downloads = self.media().downloads.lock().unwrap();
-            match downloads.get(&h) {
-                Some(rx) if matches!(*rx.borrow(), Download::Running) => (rx.clone(), None),
-                _ => {
-                    let (tx, rx) = watch::channel(Download::Running);
-                    downloads.insert(h, rx.clone());
-                    (rx, Some(tx))
-                }
-            }
-        };
-        if let Some(tx) = start {
+        let (mut rx, start) = self.media().downloads.join(h);
+        if let Some(started) = start {
             let node = self.clone();
             let providers = self.providers(server, author);
             tokio::spawn(async move {
@@ -225,8 +257,8 @@ impl Node {
                 if let Err(err) = &result {
                     debug!(%h, "media download failed: {err:#}");
                 }
-                let _ = tx.send(Download::Done(result.map_err(|e| format!("{e:#}"))));
-                node.media().downloads.lock().unwrap().remove(&h);
+                let result = result.map_err(|e| format!("{e:#}"));
+                node.media().downloads.finish(started, result);
             });
         }
         let state = rx
@@ -424,5 +456,49 @@ impl Node {
             bail!("unknown server {server}");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn done(rx: &watch::Receiver<Download>) -> bool {
+        matches!(*rx.borrow(), Download::Done(Ok(())))
+    }
+
+    #[test]
+    fn fetches_of_one_blob_share_one_download_at_a_time() {
+        let downloads = Downloads::default();
+        let h = BlobHash([7; 32]);
+        let (first_rx, first) = downloads.join(h);
+        let (joined_rx, again) = downloads.join(h);
+        assert!(first.is_some() && again.is_none());
+
+        downloads.finish(first.unwrap(), Ok(()));
+        assert!(done(&first_rx) && done(&joined_rx));
+
+        // Once it's over, the next fetch starts anew, and the one after
+        // shares that: never a finished entry joined, nor a third transfer.
+        let (second_rx, second) = downloads.join(h);
+        assert!(!done(&second_rx));
+        let (_, third) = downloads.join(h);
+        assert!(second.is_some() && third.is_none());
+    }
+
+    #[test]
+    fn a_stale_finish_leaves_the_newer_download() {
+        let downloads = Downloads::default();
+        let h = BlobHash([7; 32]);
+        let (_, first) = downloads.join(h);
+        let first = first.unwrap();
+        // Another download took the entry over (as a fetch could, when the
+        // finished one was still listed).
+        let (tx, rx) = watch::channel(Download::Running);
+        downloads.0.lock().unwrap().insert(h, rx);
+        downloads.finish(first, Ok(()));
+        let (_, started) = downloads.join(h);
+        assert!(started.is_none(), "the newer download was forgotten");
+        drop(tx);
     }
 }
