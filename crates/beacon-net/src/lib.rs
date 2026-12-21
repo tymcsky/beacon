@@ -53,13 +53,9 @@ pub mod chat;
 mod congestion;
 pub mod devices;
 pub mod dm;
-pub mod friends;
 pub mod media;
 mod preview;
-pub use beacon_store::{
-    Dm, FeedMessage, Friend, FriendRequest, MessageState, Reaction, RequestState, RosterEntry,
-    Standing,
-};
+pub use beacon_store::{Dm, FeedMessage, MessageState, Reaction, RosterEntry, Standing};
 pub mod status;
 pub use call::{
     CALL_ALPN, Call, CallEvent, CallPeer, Grade, LinkQuality, LowRendition, MediaSink, MediaState,
@@ -67,7 +63,6 @@ pub use call::{
 };
 pub use chat::{MAX_SEARCH_RESULTS, MentionReason};
 pub use dm::DM_ALPN;
-pub use friends::FriendCode;
 pub use media::{MEDIA_ALPN, MediaProgress};
 pub use status::PeerStatus;
 
@@ -106,11 +101,6 @@ pub enum Event {
     /// The other person in a conversation got our messages up to its new
     /// [`Dm::delivered_ms`].
     DmDelivered { dm: ServerId },
-    /// Our friend list or friend requests changed.
-    Friends,
-    /// Someone asked to be our friend. Sent once per request, after
-    /// [`Event::Friends`]; see [`Node::accept_friend`].
-    FriendRequest { peer: PublicKey, name: String },
     /// A message was edited, reacted to, pinned or unpinned, by us or by a
     /// peer. Carries its new state.
     MessageChanged(FeedMessage),
@@ -371,10 +361,6 @@ struct Inner {
     /// Conversations with a sync running, and whether to run another after.
     dm_syncs: Mutex<HashMap<(ServerId, dm::With), bool>>,
     dm_task: Mutex<Option<AbortOnDropHandle<()>>>,
-    /// Resends unanswered friend requests.
-    friend_task: Mutex<Option<AbortOnDropHandle<()>>>,
-    /// People we are sending a friend request (or our answer) to right now.
-    friend_asks: Mutex<std::collections::HashSet<PublicKey>>,
     avatar_fetches: avatar::Fetching,
     statuses: status::Statuses,
     /// The runtime the node started on, for work started from other
@@ -478,8 +464,6 @@ impl Node {
                 presence_task: Mutex::new(None),
                 dm_syncs: Mutex::new(HashMap::new()),
                 dm_task: Mutex::new(None),
-                friend_task: Mutex::new(None),
-                friend_asks: Mutex::new(Default::default()),
                 avatar_fetches: Default::default(),
                 statuses: Default::default(),
                 rt: tokio::runtime::Handle::current(),
@@ -496,10 +480,6 @@ impl Node {
             .accept(MEDIA_ALPN, node.inner.media.protocol())
             .accept(DM_ALPN, dm::DmHandler(Arc::downgrade(&node.inner)))
             .accept(
-                friends::FRIEND_ALPN,
-                friends::FriendHandler(Arc::downgrade(&node.inner)),
-            )
-            .accept(
                 devices::LINK_ALPN,
                 devices::LinkHandler(Arc::downgrade(&node.inner)),
             )
@@ -509,8 +489,6 @@ impl Node {
         *node.inner.presence_task.lock().unwrap() = Some(AbortOnDropHandle::new(presence));
         let retry = tokio::spawn(dm::retry_loop(Arc::downgrade(&node.inner)));
         *node.inner.dm_task.lock().unwrap() = Some(AbortOnDropHandle::new(retry));
-        let asks = tokio::spawn(friends::retry_loop(Arc::downgrade(&node.inner)));
-        *node.inner.friend_task.lock().unwrap() = Some(AbortOnDropHandle::new(asks));
         node.inner.statuses.start(Arc::downgrade(&node.inner));
 
         let servers = node.store(|s| s.servers())?;
@@ -527,7 +505,6 @@ impl Node {
                 warn!(server = %server.id, "could not record membership: {err:#}");
             }
         }
-        node.remember_friend_addrs();
         // Catch up on direct messages, both ways, with whoever is online.
         for dm in node.dms()? {
             node.spawn_dm_sync(dm.id);
@@ -1050,9 +1027,8 @@ impl Node {
         preview_urls: &[String],
     ) -> Result<ChatMessage> {
         if let Some(dm) = self.dm(server)? {
-            if !self.are_friends(&dm.peer) {
-                bail!("you can only message friends");
-            }
+            // Writing to someone allows their answers.
+            self.allow_dm(&dm.peer)?;
         } else if !self.servers()?.iter().any(|s| s.id == server) {
             bail!("unknown server {server}");
         }
@@ -1091,7 +1067,6 @@ impl Node {
         let _ = tokio::time::timeout(Duration::from_millis(500), self.announce_offline()).await;
         self.inner.presence_task.lock().unwrap().take();
         self.inner.dm_task.lock().unwrap().take();
-        self.inner.friend_task.lock().unwrap().take();
         self.inner.statuses.stop();
         self.inner.topics.lock().unwrap().clear();
         let router = self.inner.router.lock().unwrap().take();

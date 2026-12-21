@@ -313,23 +313,6 @@ impl Activity {
         self.toast(app, conversation_id, &author, &preview(m), true);
     }
 
-    /// Notifies of a friend request, unless you're in Do Not Disturb. It
-    /// also shows in the app, so this only matters while you're away.
-    pub fn on_friend_request(&self, app: &AppHandle, name: &str, peer: &str) {
-        let prefs = self.prefs();
-        if prefs.status == StatusMode::Dnd || window_in_front(app) {
-            return;
-        }
-        let name = beacon_core::display_safe(name, beacon_core::MAX_NAME_CHARS);
-        self.toast(
-            app,
-            &format!("friend:{peer}"),
-            "Friend request",
-            &format!("{name} wants to be friends"),
-            true,
-        );
-    }
-
     /// Takes in who is in a server's call, to notify when friends join.
     pub fn on_call_presence(
         &self,

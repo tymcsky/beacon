@@ -10,7 +10,7 @@
 //! account) has none and needs none.
 //!
 //! Certificates spread on every server topic (like profiles), and travel in
-//! the hello of call and direct message connections and in friend codes, so
+//! the hello of call and direct message connections, so
 //! the other side knows who is calling before anything else happens.
 //!
 //! # Linking a PC
