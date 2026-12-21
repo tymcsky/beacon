@@ -66,6 +66,7 @@ use tracing::info;
 
 mod codecs;
 mod control;
+mod leave;
 mod presence;
 mod soundboard;
 
@@ -446,6 +447,7 @@ impl Node {
             common_decoders: Default::default(),
             sounds: Default::default(),
             tasks: Mutex::new(Vec::new()),
+            ended: AtomicBool::new(false),
             rt: self.inner.rt.clone(),
         });
         *self.inner.call.lock().unwrap() = Some(state.clone());
@@ -466,23 +468,6 @@ impl Node {
             }
         }
         Ok(Call(state))
-    }
-
-    /// Leaves the current call, if any.
-    pub fn leave_call(&self) {
-        let Some(call) = self.inner.call.lock().unwrap().take() else {
-            return;
-        };
-        let server = call.server;
-        for link in call.links.lock().unwrap().values() {
-            link.shared.conn.close(CLOSE_BYE.into(), b"bye");
-        }
-        drop(call);
-        let node = self.clone();
-        self.inner.rt.spawn(async move {
-            node.announce(server, false).await;
-            node.emit_presence(server);
-        });
     }
 
     /// The call we are in, if any.
@@ -600,6 +585,8 @@ pub(crate) struct CallState {
     common_decoders: Mutex<Option<Option<Vec<String>>>>,
     sounds: soundboard::CallSounds,
     tasks: Mutex<Vec<AbortOnDropHandle<()>>>,
+    /// We left: no new links, though the app may still hold the call.
+    ended: AtomicBool,
     rt: tokio::runtime::Handle,
 }
 
@@ -956,6 +943,11 @@ impl CallState {
         canonical: bool,
     ) {
         let mut links = self.links.lock().unwrap();
+        if self.ended.load(Ordering::Relaxed) {
+            // A dial that finished after we left.
+            conn.close(CLOSE_BYE.into(), b"bye");
+            return;
+        }
         let mut rejoined = false;
         if let Some(existing) = links.get(&peer) {
             if !canonical && existing.shared.beats(&conn) {
