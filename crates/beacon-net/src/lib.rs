@@ -53,6 +53,7 @@ pub mod chat;
 mod congestion;
 pub mod devices;
 pub mod dm;
+mod event;
 pub mod media;
 mod preview;
 pub use beacon_store::{Dm, FeedMessage, MessageState, Reaction, RosterEntry, Standing};
@@ -63,6 +64,7 @@ pub use call::{
 };
 pub use chat::{MAX_SEARCH_RESULTS, MentionReason};
 pub use dm::DM_ALPN;
+pub use event::Event;
 pub use media::{MEDIA_ALPN, MediaProgress};
 pub use status::PeerStatus;
 
@@ -91,56 +93,6 @@ const SYNC_RESPONSE_MAGIC: &[u8] = b"beacon-sync-v2\0";
 pub const MAX_SERVER_NAME_CHARS: usize = 100;
 /// How many messages [`Node::messages`] returns by default.
 pub const DEFAULT_HISTORY: usize = 500;
-
-/// Something the UI should know about.
-#[derive(Debug, Clone)]
-pub enum Event {
-    /// A message was added to a feed, by us or by a peer. For a direct
-    /// message, `server` is the conversation's id (see [`Node::dms`]).
-    Message(ChatMessage),
-    /// The other person in a conversation got our messages up to its new
-    /// [`Dm::delivered_ms`].
-    DmDelivered { dm: ServerId },
-    /// A message was edited, reacted to, pinned or unpinned, by us or by a
-    /// peer. Carries its new state.
-    MessageChanged(FeedMessage),
-    /// A message from someone else mentions us, replies to us, or says
-    /// @everyone or @here. Sent once, after its [`Event::Message`].
-    Mention {
-        message: ChatMessage,
-        reason: MentionReason,
-    },
-    /// The number of directly connected peers in a server changed.
-    Peers { server: ServerId, online: usize },
-    /// Something about calls changed.
-    Call(CallEvent),
-    /// A media download made progress.
-    MediaProgress(MediaProgress),
-    /// A server's owner deleted it, so it is gone from this device too.
-    ServerDeleted { server: ServerId, name: String },
-    /// Someone joined, left, was kicked or banned; see [`Node::roster`].
-    Members { server: ServerId },
-    /// The server's creator kicked or banned this peer, so the server is
-    /// gone from this device.
-    Removed {
-        server: ServerId,
-        name: String,
-        banned: bool,
-    },
-    /// Someone's profile photo changed, ours included: the checked copy in
-    /// the media store, or `None` when they removed it.
-    Avatar {
-        peer: PublicKey,
-        photo: Option<beacon_core::BlobHash>,
-    },
-    /// Someone's online status in a server changed; `None` when they went
-    /// offline. See [`Node::statuses`].
-    Status {
-        server: ServerId,
-        peer: PublicKey,
-        status: Option<PeerStatus>,
-    },
-}
 
 /// How the node reaches other peers.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
