@@ -1,14 +1,53 @@
-// Friends' video: encoded frames from Rust, decoded here with WebCodecs and
-// drawn on their tiles' canvases.
+// Friends' video: encoded frames pulled from Rust in batches, decoded here
+// with WebCodecs and drawn on their tiles' canvases.
 //
 // Loaded after main.js, whose helpers (call) it uses, and log.js, and
 // before call.js, which creates it with what it needs to know about the
 // call.
 
 const VideoRecv = (() => {
-  // peer id (32) | track | flags | timestamp (8, LE) | data; Rust's call.rs
-  // writes it.
+  // peer id (32) | track | flags | timestamp (8, LE) | data; Rust's
+  // call/incoming.rs writes it, each frame behind a length (u32, LE).
   const HEADER = 42;
+  const LEN_PREFIX = 4;
+  // Frames waiting in a decoder beyond which it counts as behind. Frames
+  // come in batches, so a short burst over this is normal and clears in
+  // milliseconds; only one that lasts means the decoder can't keep up, and
+  // then a fresh keyframe beats showing old frames late. Resetting at the
+  // first burst asked for a keyframe each time, and keyframes make bursts.
+  const BEHIND_FRAMES = 8;
+  const BEHIND_MS = 1000;
+  // Far enough behind to start over at once.
+  const HOPELESS_FRAMES = 90;
+  // Decoder failures for a stream after which it is decoded in software:
+  // some GPU decoders fail over and over on streams they claim to support.
+  const SOFTWARE_AFTER = 2;
+  // After a failed pull (not in a call any more, or a hiccup).
+  const RETRY_MS = 500;
+
+  // Splits a pulled batch into frames, each a view into it.
+  function unpack(u8) {
+    const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const frames = [];
+    let at = 0;
+    while (at + LEN_PREFIX <= u8.length) {
+      const len = view.getUint32(at, true);
+      at += LEN_PREFIX;
+      if (at + len > u8.length) break;
+      frames.push(u8.subarray(at, at + len));
+      at += len;
+    }
+    return frames;
+  }
+
+  // Whether a decoder with `queued` frames waiting, behind since `since`
+  // (null if it wasn't), should start over; and since when it is behind.
+  function behind(queued, since, now) {
+    if (queued >= HOPELESS_FRAMES) return { reset: true, since: null };
+    if (queued <= BEHIND_FRAMES) return { reset: false, since: null };
+    const start = since ?? now;
+    return { reset: now - start > BEHIND_MS, since: start };
+  }
 
   const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 
@@ -17,7 +56,9 @@ const VideoRecv = (() => {
   // frames are drawn (none while it has no tile).
   function create(hooks) {
     const supported = typeof VideoEncoder !== "undefined" && typeof VideoDecoder !== "undefined";
-    const decoders = new Map(); // "peer:track" -> { decoder, codec, needKey }
+    const decoders = new Map(); // "peer:track" -> { decoder, codec, needKey, behindSince }
+    const failures = new Map(); // "peer:track" -> decoder failures
+    let pulling = false;
 
     function decoderFor(peer, track) {
       const key = `${peer}:${track}`;
@@ -48,13 +89,19 @@ const VideoRecv = (() => {
             frame.close();
           },
           error: (e) => {
-            d.errors = (d.errors ?? 0) + 1;
+            failures.set(key, (failures.get(key) ?? 0) + 1);
             uiLog("warn", `video decoder ${track} (${codec}) failed: ${e?.message || e}`);
             resetDecoder(peer, track);
           },
         });
+        const software = (failures.get(key) ?? 0) >= SOFTWARE_AFTER;
+        if (software) uiLog("info", `decoding ${track} from ${peer.slice(0, 10)} in software`);
         try {
-          d.decoder.configure({ codec, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
+          d.decoder.configure({
+            codec,
+            optimizeForLatency: true,
+            hardwareAcceleration: software ? "prefer-software" : "no-preference",
+          });
         } catch (e) {
           uiLog("warn", `can't decode ${codec}: ${e?.message || e}`);
         }
@@ -88,9 +135,7 @@ const VideoRecv = (() => {
       askKeyframe(peer, track);
     }
 
-    function onVideo(buf) {
-      if (!supported || !hooks.inCall()) return;
-      const u8 = buf instanceof ArrayBuffer ? new Uint8Array(buf) : new Uint8Array(buf.buffer ?? buf, buf.byteOffset ?? 0);
+    function onVideo(u8) {
       if (u8.length < HEADER + 1) return;
       const peer = toHex(u8.subarray(0, 32));
       const track = u8[32] === 1 ? "screen" : "camera";
@@ -104,11 +149,14 @@ const VideoRecv = (() => {
         askKeyframe(peer, track);
         return;
       }
-      if (d.decoder.decodeQueueSize > 6 && !key) {
-        // We fell behind: catch up from a fresh keyframe instead of
-        // showing old frames late.
-        resetDecoder(peer, track);
-        return;
+      if (!key) {
+        const late = behind(d.decoder.decodeQueueSize, d.behindSince, performance.now());
+        d.behindSince = late.since;
+        if (late.reset) {
+          uiLog("info", `${track} decoder from ${peer.slice(0, 10)} fell behind; starting over`);
+          resetDecoder(peer, track);
+          return;
+        }
       }
       d.needKey = false;
       try {
@@ -119,8 +167,33 @@ const VideoRecv = (() => {
       }
     }
 
-    return { onVideo, close, closeAll };
+    // Pulls friends' frames from Rust while we're in a call: each pull
+    // returns all that came during the last, so a busy moment costs one
+    // larger batch, not a backlog of calls.
+    async function pull() {
+      if (pulling || !supported) return;
+      pulling = true;
+      try {
+        while (hooks.inCall()) {
+          let batch;
+          try {
+            batch = new Uint8Array(await window.__TAURI__.core.invoke("video_pull"));
+          } catch {
+            await new Promise((r) => setTimeout(r, RETRY_MS));
+            continue;
+          }
+          if (!hooks.inCall()) break;
+          for (const frame of unpack(batch)) onVideo(frame);
+        }
+      } finally {
+        pulling = false;
+      }
+    }
+
+    return { pull, close, closeAll };
   }
 
-  return { create };
+  return { create, unpack, behind };
 })();
+
+if (typeof module !== "undefined") module.exports = VideoRecv;

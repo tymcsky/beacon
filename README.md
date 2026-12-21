@@ -256,7 +256,13 @@ Built for low latency and low bandwidth:
   frames are taken on a steady beat at the picked frame rate, so capture
   timing wobble doesn't cost frames, and encoded frames reach Rust in
   batches rather than one IPC call each, so the call overhead can't cap the
-  frame rate. Every 10 s the log says what became of each track's frames
+  frame rate. Friends' frames come back the same way: the webview pulls
+  whatever arrived since its last pull in one call, so a busy moment costs
+  one bigger batch instead of a growing backlog. If the webview still can't
+  keep up (over 240 frames or 24 MB waiting), what waits is dropped and each
+  stream restarts from a keyframe instead of playing seconds late. A decoder
+  handed a batch at once is only restarted if it stays behind for a second;
+  one that keeps failing on the GPU switches to software decoding. Every 10 s the log says what became of each track's frames
   (captured, encoded, and why any were skipped).
 - **You pick the webcam quality** in Settings, under Video: 360p30 (0.5 Mbps
   ceiling), 480p30 (0.8), 720p30 (1.5, the default), 720p60 (2.5), 1080p30

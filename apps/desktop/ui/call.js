@@ -8,8 +8,6 @@
 // uses, and after log.js, video_send.js and video_recv.js.
 
 const CallUI = (() => {
-  const { Channel } = window.__TAURI__.core;
-
   const TRACKS = ["camera", "screen"];
   const { local, SHARE_PRESETS, DEFAULT_SHARE, CAMERA_PRESETS, shareChoice, cameraChoice } = VideoSend;
   const startTrack = VideoSend.start;
@@ -531,6 +529,7 @@ const CallUI = (() => {
 
   function enterCall(info) {
     st.server = info.server_id;
+    recv.pull();
     st.local = info.state;
     askedSize.clear();
     sizesChanged();
@@ -1107,10 +1106,6 @@ const CallUI = (() => {
       render();
     },
   });
-
-  const media = new Channel();
-  media.onmessage = recv.onVideo;
-  invoke("call_media", { channel: media });
 
   (async () => {
     // Saved device choices and noise suppression, before any call starts.
