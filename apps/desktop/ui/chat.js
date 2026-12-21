@@ -23,13 +23,6 @@ const ChatUI = (() => {
   let panel = null; // "search" | "pins" while the side panel is open
   let scope = "server";
 
-  const el = (tag, cls, text) => {
-    const e = document.createElement(tag);
-    if (cls) e.className = cls;
-    if (text != null) e.textContent = text;
-    return e;
-  };
-
   // ---- people ----
 
   // Everyone who can be mentioned in the current server, except you.
@@ -57,7 +50,6 @@ const ChatUI = (() => {
     return name.startsWith("#") && !state.members.has(id) ? null : name;
   }
 
-  const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
   // True when `body` has "@name" with nothing word-like right after it.
   function hasAt(body, name) {
