@@ -331,7 +331,7 @@ const CallLayout = (() => {
 
     document.addEventListener("keydown", (e) => {
       if (e.key !== "Escape" || !layout.focus || $("call").hidden) return;
-      if (document.querySelector("dialog[open]") || e.target.closest?.("input, textarea")) return;
+      if (document.querySelector("dialog[open]") || /** @type {Element} */ (e.target).closest?.("input, textarea")) return;
       if (!$("layout-menu").hidden) return;
       setFocus(null);
     });

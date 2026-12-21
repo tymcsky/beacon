@@ -24,6 +24,7 @@ const VideoSend = (() => {
 
   // Set by call.js: whether we're in a call, and what to do with the media
   // state Rust returns after a track starts or stops (none if we just left).
+  /** @type {{ inCall: () => boolean, onState: (state: any) => void }} */
   let hooks = { inCall: () => false, onState: () => {} };
 
   const local = { camera: null, screen: null };
@@ -81,12 +82,20 @@ const VideoSend = (() => {
   const LOW_BASE_FPS = 30;
   const LOW_FAST_BITRATE = 1.5;
 
-  function lowSize(kind, scalable, width, height, fps, maxBitrate) {
-    const low = LOW_RENDITION[kind];
-    const bps = Math.round(low.bps * (fps > LOW_BASE_FPS ? LOW_FAST_BITRATE : 1));
-    if (!scalable || height < low.height * 1.3 || maxBitrate < bps * 1.5) return null;
-    const [w, h] = fit(width, height, low.width, low.height);
-    return { w, h, fps, bps };
+  function lowSize(t) {
+    const low = LOW_RENDITION[t.kind];
+    const share = VideoCodecs.bitrateShare(t.config.codec);
+    const bps = Math.round(low.bps * share * (t.fps > LOW_BASE_FPS ? LOW_FAST_BITRATE : 1));
+    if (!t.scalable || t.height < low.height * 1.3 || t.maxBitrate < bps * 1.5) return null;
+    const [w, h] = fit(t.width, t.height, low.width, low.height);
+    return { w, h, fps: t.fps, bps };
+  }
+
+  // A track's ceiling with the codec it uses now. Auto ceilings are tuned
+  // for H.264 and shrink for codecs that need fewer bits; a limit the
+  // person set is kept as it is.
+  function ceiling(t, codec) {
+    return t.autoBitrate ? Math.round(t.h264Bitrate * VideoCodecs.bitrateShare(codec)) : t.h264Bitrate;
   }
 
   // Even dimensions no larger than max, keeping the aspect ratio.
@@ -161,17 +170,20 @@ const VideoSend = (() => {
     // Never upscale: a 1080p screen shared at "1440p" stays 1080p.
     const [width, height] = fit(s.width || preset.width, s.height || preset.height, preset.width, preset.height);
     const fps = Math.max(1, Math.min(preset.fps, Math.round(s.frameRate || preset.fps)));
-    const maxBitrate = autoBitrate(preset, choice.bitrate, width, height);
+    const h264Bitrate = autoBitrate(preset, choice.bitrate, width, height);
     const hint = camera ? undefined : preset.hint;
     let config;
     try {
       if (hooks.inCall()) allowed = await invoke("common_decoders").catch(() => allowed);
-      config = await pickConfig({ width, height, fps, maxBitrate, hint });
+      config = await pickConfig({ width, height, fps, maxBitrate: h264Bitrate, hint });
     } catch (e) {
       stream.getTracks().forEach((t) => t.stop());
       throw e;
     }
     config.framerate = fps;
+    const autoBitrateOn = choice.bitrate === "auto";
+    const maxBitrate = ceiling({ autoBitrate: autoBitrateOn, h264Bitrate }, config.codec);
+    config.bitrate = maxBitrate;
     uiLog(
       "info",
       `${kind} encoder: ${config.codec} ${width}x${height}@${fps} ${config.hardwareAcceleration} ` +
@@ -187,6 +199,10 @@ const VideoSend = (() => {
       width,
       height,
       maxBitrate,
+      // The ceiling as H.264 would need it, and whether it is ours to tune
+      // (see ceiling).
+      h264Bitrate,
+      autoBitrate: autoBitrateOn,
       hint,
       switching: false,
       h264Only: false,
@@ -272,6 +288,7 @@ const VideoSend = (() => {
   // Temporal layers let a weak link get half the frames instead of a
   // stalled stream, at no cost to the others.
   // `h264Only`: the GPU's AV1 or H.265 encoder failed on this track.
+  /** @param {{ width: number, height: number, fps: number, maxBitrate: number, hint?: string, h264Only?: boolean }} opts */
   function pickConfig({ width, height, fps, maxBitrate, hint, h264Only }) {
     const families = h264Only ? H264_FAMILIES.filter((f) => VideoCodecs.allows(allowed, f)) : allowed;
     return VideoCodecs.pickEncoderConfig({
@@ -305,7 +322,11 @@ const VideoSend = (() => {
       const picked = await pickConfig(t);
       if (t.stopped) return;
       uiLog("info", `${t.kind} encoder: ${t.config.codec} -> ${picked.codec}, which everyone in the call decodes`);
-      const { bitrate, width, height } = t.config;
+      const { width, height } = t.config;
+      // Keep the bitrate where the link put it, in the new codec's terms.
+      const maxBitrate = ceiling(t, picked.codec);
+      const bitrate = Math.round((t.config.bitrate * maxBitrate) / t.maxBitrate);
+      t.maxBitrate = maxBitrate;
       for (const e of [t.encoder, t.low?.encoder]) if (e && e.state !== "closed") e.close();
       t.low = null;
       startEncoder(t, { ...picked, framerate: t.fps, bitrate, width, height });
@@ -330,7 +351,7 @@ const VideoSend = (() => {
 
   // Sets up the encoder for a track's small version. Going without is fine.
   async function startLow(t) {
-    const size = lowSize(t.kind, t.scalable, t.width, t.height, t.fps, t.maxBitrate);
+    const size = lowSize(t);
     if (!size) return;
     // The codec friends were told about must do for both.
     const { scalabilityMode, ...base } = t.config;
@@ -411,7 +432,7 @@ const VideoSend = (() => {
       const reader = new MediaStreamTrackProcessor({ track: t.track }).readable.getReader();
       t.reader = reader;
       while (!t.stopped) {
-        const { value, done } = await reader.read().catch(() => ({ done: true }));
+        const { value, done } = await reader.read().catch(() => ({ done: true, value: undefined }));
         if (done) break;
         encode(value);
       }
@@ -542,6 +563,7 @@ const VideoSend = (() => {
       invoke("set_decoders", { families }).catch(() => {});
     });
     listen("call:decoders", ({ payload }) => setAllowed(payload));
+    VideoCodecs.probeEncoders().catch(() => {});
   }
 
   // Rust asked for a keyframe of one rendition of a track.
@@ -563,5 +585,7 @@ const VideoSend = (() => {
     stop: stopTrack,
     setBitrate,
     forceKey,
+    // An auto ceiling as a new track will likely send it, for settings notes.
+    autoCeiling: (bps) => Math.round((bps * VideoCodecs.likelyShare(allowed)) / 1e5) * 1e5,
   };
 })();

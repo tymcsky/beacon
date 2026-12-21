@@ -90,7 +90,7 @@ const CallLayoutDrag = (() => {
       }
       drag.ghost.style.transform = `translate(${dx}px, ${dy}px) scale(1.03)`;
 
-      const over = document.elementFromPoint(e.clientX, e.clientY)?.closest("#tiles .tile");
+      const over = /** @type {HTMLElement | null | undefined} */ (document.elementFromPoint(e.clientX, e.clientY)?.closest("#tiles .tile"));
       if (!over || over === drag.el || over.getAnimations().length) {
         if (!over || over !== drag.drop) setDropTarget(null);
         return;
