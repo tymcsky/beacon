@@ -55,6 +55,9 @@ const SCENES = {
   "in-call": { scene: { inCall: true }, run: async (page) => setView(page, "call") },
   "soundboard": { scene: { inCall: true }, run: async (page) => (await setView(page, "call"), page.click("#sb-toggle")) },
   "call-settings": { scene: { inCall: true }, run: async (page) => (await setView(page, "call"), page.click('.ctrl[data-ctrl="settings"]')) },
+  "empty": { scene: { empty: true }, run: async () => {} },
+  "daylight": { theme: "daylight", run: async () => {} },
+  "daylight-call": { theme: "daylight", scene: { inCall: true }, run: async (page) => setView(page, "call") },
   "update": { scene: { update: true }, run: async () => {} },
 };
 
@@ -70,12 +73,13 @@ async function setView(page, view) {
 
 async function shoot(browser, name, out, size) {
   const def = SCENES[name];
-  const { scene = {}, run } = typeof def === "function" ? { run: def } : def;
+  const { scene = {}, theme, run } = typeof def === "function" ? { run: def } : def;
   const page = await browser.newPage({ viewport: size, deviceScaleFactor: 1 });
   page.on("pageerror", (e) => console.error(`[${name}] ${e.message}`));
   // The same moment every run, so two runs' pictures can be compared.
   await page.clock.setFixedTime(new Date("2026-12-18T19:30:00"));
   await page.addInitScript(`window.__BEACON_SCENE__ = ${JSON.stringify(scene)};\n${MOCK}`);
+  if (theme) await page.addInitScript(`localStorage.setItem("beacon.theme", ${JSON.stringify(theme)})`);
   await page.route(/^http:\/\/beacon-media\.localhost\//, (route) => {
     const hash = new URL(route.request().url()).pathname.slice(1);
     route.fulfill({ contentType: "image/svg+xml", body: photo(hash || "0") });

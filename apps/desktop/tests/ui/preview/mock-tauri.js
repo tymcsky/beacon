@@ -169,8 +169,8 @@
     }),
     avatars: () => people.filter((p) => p.photo).map((p) => ({ id: p.id, hash: p.photo })),
     server_photos: () => servers.filter((s) => s.photo).map((s) => ({ id: s.id, hash: s.photo })),
-    list_servers: () => servers.map(({ id, name, online, owned }) => ({ id, name, online, owned })),
-    list_dms: () => [dm, dmRequest],
+    list_servers: () => (scene.empty ? [] : servers).map(({ id, name, online, owned }) => ({ id, name, online, owned })),
+    list_dms: () => (scene.empty ? [] : [dm, dmRequest]),
     messages: ({ serverId }) => feedOf(serverId),
     statuses: ({ serverId }) => {
       const s = findServer(serverId);
