@@ -337,7 +337,8 @@ everyone. Keys 1-9 play the first nine while it's open.
 - **Adding a sound**: pick any audio (or video) file the app can play. It
   is decoded to 48 kHz mono, silence at the ends is trimmed, the level is
   evened out (peak about -6 dBFS, so it sits under voices), and it is
-  encoded as music-mode Opus. Sounds are at most 5 seconds and 64 KB, a
+  encoded as music-mode Opus. While naming it, the play button lets you
+  listen to it first; only you hear that, in or out of a call. Sounds are at most 5 seconds and 64 KB, a
   board holds at most 48, and names are up to 32 characters.
 - **Sync**: each sound is a signed record in the server's feed, naming its
   clip's BLAKE3 hash, so the board syncs like chat history. Clips travel

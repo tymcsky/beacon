@@ -63,3 +63,6 @@
   background: var(--bg-2); border: 1px solid var(--bg-3); box-shadow: var(--shadow);
   pointer-events: none;
 }
+
+#sb-preview { width: 30px; height: 30px; background: var(--bg-3); color: var(--text); }
+#sb-preview[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
