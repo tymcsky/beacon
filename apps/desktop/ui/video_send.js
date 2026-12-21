@@ -244,17 +244,9 @@ const VideoSend = (() => {
       stats: newStats(),
       stopped: false,
       encoder: null,
+      failures: [], // when the encoder failed, for recovering
     };
-    t.encoder = new VideoEncoder({
-      output: (chunk, meta) => sendChunk(t, chunk, meta),
-      error: (e) => {
-        console.error(`${kind} encoder`, e);
-        uiLog("error", `${kind} encoder stopped: ${e?.message || e}`);
-        showError(`Video encoder stopped: ${e.message || e}`);
-        stopTrack(kind);
-      },
-    });
-    t.encoder.configure(config);
+    startEncoder(t, config);
     await startLow(t);
     local[kind] = t;
     track.addEventListener("ended", () => stopTrack(kind)); // e.g. "Stop sharing"
@@ -269,6 +261,45 @@ const VideoSend = (() => {
     hooks.onState(state);
     await offerLow(t);
     pump(t);
+  }
+
+  // A failed encoder (a GPU driver hiccup, or a reconfigure it didn't
+  // like) is started again with the same settings, then in software, before
+  // the track is given up: ending a share over one bad moment was worse.
+  // Friends' decoders know the codec already, and a keyframe restarts them.
+  const MAX_RECOVERIES = 3;
+  const RECOVERY_WINDOW_MS = 60_000;
+
+  function startEncoder(t, config) {
+    t.encoder = new VideoEncoder({
+      output: (chunk, meta) => sendChunk(t, chunk, meta),
+      error: (e) => recoverEncoder(t, e),
+    });
+    t.encoder.configure(config);
+    t.config = config;
+    t.forceKey = true;
+  }
+
+  function recoverEncoder(t, e) {
+    if (t.stopped) return;
+    const message = e?.message || e;
+    const now = performance.now();
+    t.failures = t.failures.filter((at) => now - at < RECOVERY_WINDOW_MS);
+    t.failures.push(now);
+    if (t.failures.length > MAX_RECOVERIES) {
+      console.error(`${t.kind} encoder`, e);
+      uiLog("error", `${t.kind} encoder stopped: ${message}`);
+      showError(`Video encoder stopped: ${message}`);
+      stopTrack(t.kind);
+      return;
+    }
+    const software = t.failures.length > 1;
+    uiLog("warn", `${t.kind} encoder failed (${message}); starting it again${software ? " in software" : ""}`);
+    try {
+      startEncoder(t, software ? { ...t.config, hardwareAcceleration: "prefer-software" } : t.config);
+    } catch (err) {
+      recoverEncoder(t, err);
+    }
   }
 
   // Sets up the encoder for a track's small version. Going without is fine.
