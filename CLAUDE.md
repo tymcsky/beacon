@@ -30,7 +30,7 @@ cargo fmt --all                                   # format
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace                            # all tests
 cargo test -p beacon-net                          # one crate
-node --test "apps/desktop/tests/ui/*.test.js"     # UI logic tests (no browser)
+cd apps/desktop && npm ci && npm run check        # UI type check and logic tests (no browser)
 cd apps/desktop/src-tauri && cargo tauri dev      # run the app
 BEACON_DB=/tmp/alice.db cargo tauri dev           # second local identity
 ```
@@ -129,10 +129,9 @@ code, Rust and JS alike, not counting tests.
 - A new file must stay under the hard limit.
 - Several existing files are already over it (`beacon-store/src/lib.rs`,
   `beacon-net/src/call.rs`, `beacon-core/src/lib.rs`, `beacon-net/src/lib.rs`,
-  `beacon-media/src/audio.rs`, `src-tauri/src/lib.rs`, and in the UI
-  `call.js` and `main.js`). Do not make them longer. When a change adds real
-  code to one of them, move the area you are working in into its own module
-  first, in a separate commit with no behaviour change, then make the change.
+  `beacon-media/src/audio.rs` and `src-tauri/src/lib.rs`). Do not make them
+  longer. When a change adds real code to one of them, move the area you are
+  working in into its own module first, in a separate commit with no behaviour change, then make the change.
 - Split by responsibility, not by line count: one module per concept
   (e.g. `call/signaling.rs`, `call/video.rs`, `call/state.rs`), with `mod.rs`
   or the parent file holding only the public surface and wiring.
@@ -174,6 +173,10 @@ code, Rust and JS alike, not counting tests.
 
 - Plain scripts loaded from `index.html`, no framework or build step. Keep it that way unless the
   change is discussed first.
+- `npm run typecheck` (in `apps/desktop`) checks the scripts with TypeScript
+  without compiling anything. Fix what it reports rather than silencing it;
+  add a JSDoc `@type` or `@param` where it can't infer a type, and declare
+  shared globals in `apps/desktop/types/`.
 - Same size limits as above. Split by feature (`chat.js`, `call.js`,
   `media.js`) and pull shared helpers into a common module rather than
   copying them between files.

@@ -1,6 +1,7 @@
-// Replies, @mentions, edits, reactions, pins and search.
+// Replies, @mentions, edits, reactions and pins. Search and the pinned list
+// are in chat-panel.js.
 //
-// main.js draws each message, then calls ChatUI.decorate() to add what this
+// feed.js draws each message, then calls ChatUI.decorate() to add what this
 // file owns: the quote of the message it replies to, mention highlights,
 // "(edited)", reactions and the pin note. Hovering a message shows a small
 // toolbar to react, reply, edit (your own) and pin. The node sends
@@ -20,15 +21,6 @@ const ChatUI = (() => {
   const shown = new Map(); // message id -> its latest dto, in the current feed
   let replyTo = null; // { id, name } while composing a reply
   const picked = new Map(); // lowercased name -> id, picked from the @ list
-  let panel = null; // "search" | "pins" while the side panel is open
-  let scope = "server";
-
-  const el = (tag, cls, text) => {
-    const e = document.createElement(tag);
-    if (cls) e.className = cls;
-    if (text != null) e.textContent = text;
-    return e;
-  };
 
   // ---- people ----
 
@@ -57,7 +49,6 @@ const ChatUI = (() => {
     return name.startsWith("#") && !state.members.has(id) ? null : name;
   }
 
-  const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
   // True when `body` has "@name" with nothing word-like right after it.
   function hasAt(body, name) {
@@ -92,7 +83,7 @@ const ChatUI = (() => {
       q.append(el("span", "reply-text muted", "A message that hasn't synced here yet"));
       q.disabled = true;
     }
-    q.addEventListener("click", () => jump(r.id));
+    q.addEventListener("click", () => ChatPanel.jump(r.id));
     return q;
   }
 
@@ -200,7 +191,7 @@ const ChatUI = (() => {
   // Redraws a message's text, reply, reactions and pin after it changed.
   function update(m) {
     if (m.server_id !== state.current) return;
-    const li = document.querySelector(`#messages li[data-id="${CSS.escape(m.id)}"]`);
+    const li = /** @type {HTMLElement | null} */ (document.querySelector(`#messages li[data-id="${CSS.escape(m.id)}"]`));
     if (!li) return;
     if (li.querySelector(".edit-box")) {
       // Being edited here: keep the box, apply the rest once it closes.
@@ -230,7 +221,7 @@ const ChatUI = (() => {
   const setPinned = safe(async (m, pinned) => {
     const dto = await call("set_pinned", { serverId: m.server_id, messageId: m.id, pinned });
     update(dto);
-    if (panel === "pins") refreshPanel();
+    ChatPanel.refreshPins();
   });
 
   function setReply(m) {
@@ -437,7 +428,7 @@ const ChatUI = (() => {
     pickerFor = null;
   }
   document.addEventListener("mousedown", (e) => {
-    if (!$("emoji-picker").hidden && !e.target.closest("#emoji-picker, .reaction.add, .msg-tools [data-act=pick]")) closePicker();
+    if (!$("emoji-picker").hidden && !/** @type {Element} */ (e.target).closest("#emoji-picker, .reaction.add, .msg-tools [data-act=pick]")) closePicker();
   });
 
   // ---- @ autocomplete in the composer ----
@@ -550,164 +541,13 @@ const ChatUI = (() => {
     }
   });
 
-  // ---- jumping to a message ----
-
-  function flash(li) {
-    li.scrollIntoView({ block: "center", behavior: "smooth" });
-    li.classList.remove("flash");
-    void li.offsetWidth;
-    li.classList.add("flash");
-    setTimeout(() => li.classList.remove("flash"), 2000);
-  }
-
-  function jump(id) {
-    const li = document.querySelector(`#messages li[data-id="${CSS.escape(id)}"]`);
-    if (li) flash(li);
-    else showError("That message is older than what's loaded here.");
-  }
-
-  const jumpTo = safe(async (m) => {
-    if (m.server_id !== state.current || state.view !== "chat") await selectServer(m.server_id, "chat");
-    jump(m.id);
-  });
-
-  // ---- side panel: search and pins ----
-
-  function setScope(s) {
-    scope = s;
-    for (const b of $("search-scope").querySelectorAll("[data-scope]")) {
-      b.setAttribute("aria-checked", String(b.dataset.scope === s));
-    }
-  }
-
-  function openPanel(mode) {
-    if (!state.current) return;
-    if (panel === mode) return closePanel();
-    panel = mode;
-    $("app").classList.add("panel-open");
-    $("side-panel").hidden = false;
-    $("side-title").textContent = mode === "search" ? "Search" : "Pinned messages";
-    $("search-form").hidden = mode !== "search";
-    $("search-scope").hidden = mode !== "search";
-    $("open-search").setAttribute("aria-pressed", String(mode === "search"));
-    $("open-pins").setAttribute("aria-pressed", String(mode === "pins"));
-    if (mode === "search") {
-      $("search-input").focus();
-      $("search-input").select();
-    }
-    refreshPanel();
-  }
-
-  function closePanel() {
-    panel = null;
-    $("app").classList.remove("panel-open");
-    $("side-panel").hidden = true;
-    $("open-search").setAttribute("aria-pressed", "false");
-    $("open-pins").setAttribute("aria-pressed", "false");
-  }
-
-  function resultItem(m, terms) {
-    const li = el("li", "result");
-    const head = el("div", "result-head");
-    head.append(newAvatar(m.author_id, m.author_name, "xs"), el("span", "author", m.author_name), el("time", null, fmtTime(m.sent_at_ms)));
-    if (m.server_id !== state.current) {
-      const s = state.servers.find((x) => x.id === m.server_id);
-      if (s) head.append(el("span", "result-server", s.name));
-    }
-    const body = el("div", "result-body");
-    const text = m.body || (m.attachments?.length ? `${m.attachments.length} attachment${m.attachments.length === 1 ? "" : "s"}` : "");
-    // Highlights the words searched for.
-    const words = terms.filter((t) => !t.includes(":")).map(escapeRe);
-    if (words.length) {
-      const re = new RegExp(`(${words.join("|")})`, "giu");
-      let last = 0;
-      for (const match of text.matchAll(re)) {
-        body.append(text.slice(last, match.index), el("mark", null, match[0]));
-        last = match.index + match[0].length;
-      }
-      body.append(text.slice(last));
-    } else {
-      body.textContent = text;
-    }
-    li.append(head, body);
-    if (panel === "pins") {
-      const unpin = el("button", "icon-btn sm result-unpin");
-      unpin.type = "button";
-      unpin.title = "Unpin";
-      unpin.setAttribute("aria-label", "Unpin");
-      unpin.append(svgIcon("x"));
-      unpin.addEventListener("click", (e) => {
-        e.stopPropagation();
-        setPinned(m, false);
-      });
-      li.append(unpin);
-    }
-    li.tabIndex = 0;
-    li.addEventListener("click", () => jumpTo(m));
-    li.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") jumpTo(m);
-    });
-    return li;
-  }
-
-  let searchSeq = 0;
-  const refreshPanel = safe(async () => {
-    const out = $("side-results");
-    const seq = ++searchSeq;
-    const server = state.current;
-    let results = [];
-    let empty = "";
-    let terms = [];
-    $("search-help").hidden = panel !== "search";
-    if (panel === "pins") {
-      results = await call("pinned_messages", { serverId: server });
-      empty = "Nothing is pinned yet. Hover a message and click the pin to keep it here for everyone.";
-    } else if (panel === "search") {
-      const query = $("search-input").value.trim();
-      terms = query.toLowerCase().split(/\s+/).filter(Boolean);
-      if (query) {
-        results = await call("search_messages", { serverId: scope === "all" ? null : server, query });
-        empty = "No messages match.";
-      }
-      $("search-help").hidden = !!query;
-    }
-    if (seq !== searchSeq) return;
-    out.replaceChildren();
-    if (!results.length && empty) out.append(el("li", "side-empty", empty));
-    if (results.length && panel === "search") {
-      const n = results.length;
-      out.append(el("li", "side-count", `${n === 200 ? "200+" : n} result${n === 1 ? "" : "s"}`));
-    }
-    for (const m of results) out.append(resultItem(m, terms));
-  });
-
-  let searchTimer;
-  $("search-input").addEventListener("input", () => {
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(refreshPanel, 180);
-  });
-  $("search-form").addEventListener("submit", (e) => {
-    e.preventDefault();
-    refreshPanel();
-  });
-  $("search-scope").addEventListener("click", (e) => {
-    const b = e.target.closest("[data-scope]");
-    if (!b) return;
-    setScope(b.dataset.scope);
-    refreshPanel();
-  });
-  $("open-search").addEventListener("click", () => openPanel("search"));
-  $("open-pins").addEventListener("click", () => openPanel("pins"));
-  $("side-close").addEventListener("click", closePanel);
-
   document.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && state.current) {
       e.preventDefault();
-      if (panel !== "search") openPanel("search");
-      else $("search-input").select();
+      ChatPanel.focusSearch();
     } else if (e.key === "Escape") {
       if (!$("emoji-picker").hidden) closePicker();
-      else if (panel && !document.querySelector("dialog[open]") && document.activeElement !== input) closePanel();
+      else if (ChatPanel.isOpen() && !document.querySelector("dialog[open]") && document.activeElement !== input) ChatPanel.close();
     }
   });
 
@@ -715,7 +555,7 @@ const ChatUI = (() => {
 
   listen("chat:update", ({ payload: m }) => {
     update(m);
-    if (panel === "pins" && m.server_id === state.current) refreshPanel();
+    ChatPanel.onUpdate(m);
   });
 
   // Called by main.js when the shown server changes.
@@ -726,9 +566,10 @@ const ChatUI = (() => {
     closeMentions();
     closePicker();
     tools.remove();
-    if (!id) closePanel();
-    else if (panel) refreshPanel();
+    ChatPanel.onServer(id);
   }
+
+  ChatPanel.connect({ setPinned });
 
   return { decorate, update, takeCompose, onServer, mentionIds };
 })();
