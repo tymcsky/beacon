@@ -41,3 +41,11 @@ test("codec families are what friends' apps name", () => {
   assert.ok(VideoCodecs.allows(null, "av01.0.08M.08"));
   assert.ok(!VideoCodecs.allows(["avc1"], "av01.0.08M.08"));
 });
+
+test("AV1 and H.265 get a smaller share of H.264's bitrate", () => {
+  assert.equal(VideoCodecs.bitrateShare("avc1.64002A"), 1);
+  assert.equal(VideoCodecs.bitrateShare("vp8"), 1);
+  assert.ok(VideoCodecs.bitrateShare("av01.0.09M.08") < VideoCodecs.bitrateShare("hvc1.1.6.L123.B0"));
+  assert.ok(VideoCodecs.bitrateShare("hvc1.1.6.L123.B0") < 1);
+  assert.equal(VideoCodecs.bitrateShare("hev1.1.6.L123.B0"), VideoCodecs.bitrateShare("hvc1.1.6.L123.B0"));
+});
