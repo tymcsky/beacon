@@ -2,7 +2,28 @@
 //! stream, and frames are handed on in order, waiting a moment for a gap to
 //! fill and asking for a keyframe when it won't.
 
+use std::collections::BTreeSet;
+
 use super::*;
+
+/// Whether other frames depend on a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Layer {
+    /// A keyframe or a base-layer frame: the frames after it refer to it.
+    Base,
+    /// A frame of a higher temporal layer that no other frame refers to.
+    Enhancement,
+}
+
+impl Layer {
+    pub(super) fn of(keyframe: bool, temporal_layer: u8) -> Self {
+        if keyframe || temporal_layer == 0 {
+            Layer::Base
+        } else {
+            Layer::Enhancement
+        }
+    }
+}
 
 /// Receiving one track from one peer, in order.
 pub(super) struct TrackRx {
@@ -12,6 +33,9 @@ pub(super) struct TrackRx {
     pub(super) receiving: BTreeMap<u32, bool>,
     pub(super) next: Option<u32>,
     pub(super) held: BTreeMap<u32, VideoFrame>,
+    /// Frames lost on the way that nothing depends on, which the frames
+    /// after them don't wait for.
+    pub(super) skipped: BTreeSet<u32>,
     pub(super) gap_since: Option<Instant>,
     pub(super) last_key_request: Option<Instant>,
 }
@@ -23,6 +47,7 @@ impl Default for TrackRx {
             receiving: BTreeMap::new(),
             next: None,
             held: BTreeMap::new(),
+            skipped: BTreeSet::new(),
             gap_since: None,
             last_key_request: None,
         }
@@ -34,6 +59,7 @@ impl TrackRx {
         // `receiving` stays: those streams are still arriving.
         self.next = None;
         self.held.clear();
+        self.skipped.clear();
         self.gap_since = None;
     }
 
@@ -103,25 +129,42 @@ impl TrackRx {
 
     fn drain(&mut self, out: &mut Vec<VideoFrame>) {
         while let Some(next) = self.next {
-            let Some(f) = self.held.remove(&next) else {
+            if let Some(f) = self.held.remove(&next) {
+                out.push(f);
+            } else if !self.skipped.remove(&next) {
                 break;
-            };
-            out.push(f);
+            }
             self.next = Some(next.wrapping_add(1));
         }
     }
 
-    /// Frame `id` was lost in transit (the sender gave up on it).
-    pub(super) fn lost(&mut self, id: u32, want_key: &mut bool) {
+    /// Frame `id` was lost in transit (the sender gave up on it), and
+    /// returns the frames now ready to decode.
+    ///
+    /// A lost frame of an enhancement temporal layer is just skipped:
+    /// nothing refers to it, and the sender goes on without a keyframe.
+    /// After any other loss the sender's next frame is a keyframe, so we
+    /// drop what we hold and wait for it.
+    pub(super) fn lost(&mut self, id: u32, layer: Layer) -> Vec<VideoFrame> {
+        let mut out = vec![];
+        let Some(next) = self.next else {
+            return out;
+        };
         // One we had already skipped past doesn't matter.
-        if let Some(next) = self.next
-            && id < next
-            && next - id < u32::MAX / 2
-        {
-            return;
+        if id < next && next - id < u32::MAX / 2 {
+            return out;
         }
-        self.reset();
-        *want_key = true;
+        match layer {
+            Layer::Enhancement if self.skipped.len() < MAX_HELD_FRAMES => {
+                self.skipped.insert(id);
+                self.drain(&mut out);
+                if self.held.is_empty() {
+                    self.gap_since = None;
+                }
+            }
+            _ => self.reset(),
+        }
+        out
     }
 }
 
@@ -194,10 +237,7 @@ pub(super) async fn recv_frame(call: Weak<CallState>, link: Arc<LinkShared>, mut
             Err(_) => {
                 link.stats.frames_rx_lost.fetch_add(1, Ordering::Relaxed);
                 link.meter.lock().unwrap().frames_lost += 1;
-                // The sender gave up on this frame (deadline): the next one
-                // it sends will be a keyframe, so just wait for it.
-                rx.lost(id, &mut false);
-                vec![]
+                rx.lost(id, Layer::of(keyframe, layer))
             }
         };
         // Still under the lock: each frame has its own task, and after it two

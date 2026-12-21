@@ -301,7 +301,10 @@ Built for low latency and low bandwidth:
 - **One QUIC stream per video frame.** A frame not acknowledged within its
   deadline (300 ms, keyframes 800 ms) is reset instead of queueing behind
   newer ones; frames that depended on it are cancelled and the next frame to
-  that peer is a keyframe. Receivers reorder briefly and ask for a keyframe
+  that peer is a keyframe. A late frame that nothing refers to (every other
+  frame of a 60 fps stream with two temporal layers) is just skipped on both
+  ends: no keyframe, so one bad moment on one link doesn't send a big frame
+  to everyone watching. Receivers reorder briefly and ask for a keyframe
   when they can't go on.
 - **Bitrate follows the link.** Per peer and track, the sender watches how
   long frames take to be acknowledged; a rise over the fastest time seen

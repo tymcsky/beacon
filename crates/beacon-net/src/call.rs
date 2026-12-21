@@ -24,7 +24,8 @@
 //! - **video** as one unidirectional stream per encoded frame. A frame that
 //!   isn't acknowledged within its deadline is reset rather than left to
 //!   clog the link, the frames that depended on it are cancelled, and the
-//!   next frame to that peer is a keyframe.
+//!   next frame to that peer is a keyframe; one that nothing refers to (an
+//!   enhancement temporal layer) is just skipped.
 //!
 //! # Staying fast on a bad link
 //!
@@ -74,7 +75,7 @@ mod soundboard;
 
 use control::{Control, control_reader, control_writer, read_control, write_control};
 pub(crate) use presence::{Presence, PresenceEntry, presence_loop};
-use recv::{TrackRx, frame_acceptor};
+use recv::{Layer, TrackRx, frame_acceptor};
 use send::{TrackTx, frame_deadline, plan_track, send_frame};
 
 /// ALPN of call connections.
@@ -1709,11 +1710,56 @@ mod tests {
         let mut rx = TrackRx::default();
         let mut want = false;
         rx.accept(5, frame(true), REORDER_WAIT, &mut want);
-        rx.lost(3, &mut want);
-        assert!(!want);
+        assert!(rx.lost(3, Layer::Base).is_empty());
         assert_eq!(rx.accept(6, frame(false), REORDER_WAIT, &mut want).len(), 1);
-        rx.lost(7, &mut want);
+        assert!(!want);
+        // A real loss: the sender's next frame is a keyframe, so a delta
+        // that comes instead needs one.
+        rx.lost(7, Layer::Base);
+        rx.accept(8, frame(false), REORDER_WAIT, &mut want);
         assert!(want);
+    }
+
+    /// A lost frame nothing refers to (an odd frame with two temporal
+    /// layers) is skipped: the frames after it play at once, and nobody
+    /// asks for a keyframe. Before, every such loss cost a keyframe for
+    /// everyone watching.
+    #[test]
+    fn lost_enhancement_frame_is_skipped() {
+        let mut rx = TrackRx::default();
+        let mut want = false;
+        rx.accept(0, frame(true), REORDER_WAIT, &mut want);
+        assert!(
+            rx.accept(2, frame(false), REORDER_WAIT, &mut want)
+                .is_empty()
+        );
+        let out = rx.lost(1, Layer::of(false, 1));
+        assert_eq!(out.len(), 1, "frame 2 waited only for frame 1");
+        // Lost before the frames after it arrive: they don't wait either.
+        assert!(rx.lost(3, Layer::of(false, 1)).is_empty());
+        assert_eq!(
+            rx.accept(4, frame(false), Duration::ZERO, &mut want).len(),
+            1
+        );
+        assert!(!want);
+    }
+
+    #[test]
+    fn late_enhancement_frame_needs_no_keyframe() {
+        let now = Instant::now();
+        let mut tx = TrackTx {
+            need_key: false,
+            est_bps: 1e6,
+            ..Default::default()
+        };
+        tx.inflight.insert(1, now);
+        tx.inflight.insert(2, now);
+        let cancelled = tx.cancel.subscribe();
+        tx.on_enhancement_loss(now + Duration::from_secs(1), 1, 80e3);
+        assert!(!tx.need_key);
+        assert!(!cancelled.has_changed().unwrap(), "frames in flight go on");
+        assert_eq!(tx.inflight.keys().collect::<Vec<_>>(), [&2]);
+        assert!(tx.est_bps < 1e6, "the link is still backed up");
     }
 
     #[test]
