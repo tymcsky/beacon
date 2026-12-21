@@ -8,6 +8,7 @@ function renderServers() {
   const list = $("server-list");
   list.replaceChildren();
   const callServer = typeof CallUI !== "undefined" ? CallUI.serverId() : null;
+  if (!state.servers.length) list.append(el("p", "dm-hint", "None yet. Make one with New Beacon, or join with a friend's invite."));
   for (const s of state.servers) {
     const active = s.id === state.current;
     const open = state.expanded.has(s.id);
