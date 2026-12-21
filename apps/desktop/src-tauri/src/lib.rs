@@ -841,7 +841,7 @@ pub fn run() {
             call::set_audio_devices,
             call::start_video,
             call::stop_video,
-            call::outgoing::video_frame,
+            call::outgoing::video_frames,
             call::set_low_rendition,
             call::set_upload_limit,
             call::set_video_size,
