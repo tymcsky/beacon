@@ -7,9 +7,9 @@
 // drop before encoding if the encoder or the hand-off lags) -> VideoEncoder
 // -> Outbox, which hands frames to Rust in order.
 //
-// Loaded after main.js, whose helpers (call, invoke, showError) it uses,
-// log.js, video_outbox.js and video_codecs.js, and before call.js, which shows the tracks
-// and connects it to the call.
+// Loaded after main.js, whose helpers (call, invoke, listen, showError) it
+// uses, log.js, video_outbox.js and video_codecs.js, and before call.js,
+// which shows the tracks and connects it to the call.
 
 const VideoSend = (() => {
   const TRACK_ID = { camera: 0, screen: 1 };
@@ -27,6 +27,10 @@ const VideoSend = (() => {
   let hooks = { inCall: () => false, onState: () => {} };
 
   const local = { camera: null, screen: null };
+  // Codec families everyone else in the call decodes; null while alone.
+  let allowed = null;
+  // What every version decodes, and what a track falls back to.
+  const H264_FAMILIES = ["avc1", "vp8"];
 
   // Screen share presets. Bitrates are the "auto" ceilings: enough for clean
   // H.264 at that pixel rate with realtime/VBR encoding, without spending upload
@@ -158,11 +162,11 @@ const VideoSend = (() => {
     const [width, height] = fit(s.width || preset.width, s.height || preset.height, preset.width, preset.height);
     const fps = Math.max(1, Math.min(preset.fps, Math.round(s.frameRate || preset.fps)));
     const maxBitrate = autoBitrate(preset, choice.bitrate, width, height);
+    const hint = camera ? undefined : preset.hint;
     let config;
     try {
-      // Temporal layers let a weak link get half the frames instead of a
-      // stalled stream, at no cost to the others.
-      config = await VideoCodecs.pickEncoderConfig(width, height, fps, maxBitrate, fps > 30, camera ? undefined : preset.hint);
+      if (hooks.inCall()) allowed = await invoke("common_decoders").catch(() => allowed);
+      config = await pickConfig({ width, height, fps, maxBitrate, hint });
     } catch (e) {
       stream.getTracks().forEach((t) => t.stop());
       throw e;
@@ -183,6 +187,9 @@ const VideoSend = (() => {
       width,
       height,
       maxBitrate,
+      hint,
+      switching: false,
+      h264Only: false,
       // Text stays at full size (blurry text is worse than a low frame
       // rate); everything else may step down on a weak link.
       scalable: camera || preset.hint !== "detail",
@@ -247,12 +254,78 @@ const VideoSend = (() => {
       return;
     }
     const software = t.failures.length > 1;
+    if (software && !H264_FAMILIES.includes(VideoCodecs.family(t.config.codec))) {
+      // No software AV1 or H.265 encoder is worth the CPU: use H.264.
+      uiLog("warn", `${t.kind} ${t.config.codec} encoder failed (${message}); moving to H.264`);
+      t.h264Only = true;
+      switchCodec(t);
+      return;
+    }
     uiLog("warn", `${t.kind} encoder failed (${message}); starting it again${software ? " in software" : ""}`);
     try {
       startEncoder(t, software ? { ...t.config, hardwareAcceleration: "prefer-software" } : t.config);
     } catch (err) {
       recoverEncoder(t, err);
     }
+  }
+
+  // Temporal layers let a weak link get half the frames instead of a
+  // stalled stream, at no cost to the others.
+  // `h264Only`: the GPU's AV1 or H.265 encoder failed on this track.
+  function pickConfig({ width, height, fps, maxBitrate, hint, h264Only }) {
+    const families = h264Only ? H264_FAMILIES.filter((f) => VideoCodecs.allows(allowed, f)) : allowed;
+    return VideoCodecs.pickEncoderConfig({
+      width,
+      height,
+      framerate: fps,
+      bitrate: maxBitrate,
+      layers: fps > 30,
+      contentHint: hint,
+      allowed: families,
+    });
+  }
+
+  // Someone joined, left or said what they decode. A track whose codec a
+  // friend can't decode moves to one they all can; one that could do better
+  // keeps going (it would cost everyone a restart, for a while).
+  function setAllowed(families) {
+    allowed = families ?? null;
+    for (const t of Object.values(local)) {
+      if (t && !VideoCodecs.allows(allowed, t.config.codec)) switchCodec(t);
+    }
+  }
+
+  // Starts a track's encoders over with a codec everyone decodes, at the
+  // size and bitrate it has now, and tells friends: their decoders start
+  // over with it from the keyframe that follows.
+  async function switchCodec(t) {
+    if (t.switching) return;
+    t.switching = true;
+    try {
+      const picked = await pickConfig(t);
+      if (t.stopped) return;
+      uiLog("info", `${t.kind} encoder: ${t.config.codec} -> ${picked.codec}, which everyone in the call decodes`);
+      const { bitrate, width, height } = t.config;
+      for (const e of [t.encoder, t.low?.encoder]) if (e && e.state !== "closed") e.close();
+      t.low = null;
+      startEncoder(t, { ...picked, framerate: t.fps, bitrate, width, height });
+      await startLow(t);
+      const state = await call("start_video", {
+        track: t.kind,
+        codec: picked.codec,
+        width: t.width,
+        height: t.height,
+        maxBitrate: t.maxBitrate,
+      });
+      hooks.onState(state);
+      await offerLow(t);
+    } catch (e) {
+      uiLog("warn", `${t.kind} encoder can't switch codec: ${e?.message || e}`);
+    } finally {
+      t.switching = false;
+    }
+    // What everyone decodes changed again meanwhile.
+    if (!t.stopped && !VideoCodecs.allows(allowed, t.config.codec)) switchCodec(t);
   }
 
   // Sets up the encoder for a track's small version. Going without is fine.
@@ -459,6 +532,16 @@ const VideoSend = (() => {
   // Takes in-call state from, and gives it back to, call.js.
   function connect(h) {
     hooks = h;
+  }
+
+  // Tell Rust what we decode, so friends pick a codec we can show, and
+  // follow what everyone else decodes.
+  if (supported) {
+    VideoCodecs.decodable().then((families) => {
+      uiLog("info", `video decoders: ${families.join(", ")}`);
+      invoke("set_decoders", { families }).catch(() => {});
+    });
+    listen("call:decoders", ({ payload }) => setAllowed(payload));
   }
 
   // Rust asked for a keyframe of one rendition of a track.

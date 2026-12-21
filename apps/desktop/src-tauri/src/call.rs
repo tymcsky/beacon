@@ -177,8 +177,6 @@ pub struct CallDto {
     input: Option<String>,
     output: Option<String>,
     audio_error: Option<String>,
-    /// Codec families everyone else decodes (`None`: anything goes).
-    decoders: Option<Vec<String>>,
 }
 
 fn call_dto(
@@ -204,7 +202,6 @@ fn call_dto(
         input,
         output,
         audio_error,
-        decoders: active.call.common_decoders(),
     }
 }
 
