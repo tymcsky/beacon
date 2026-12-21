@@ -252,7 +252,7 @@ function renderDms(list) {
   if (!state.dms.length) {
     const hint = document.createElement("p");
     hint.className = "dm-hint";
-    hint.textContent = "Message someone from a beacon's member list.";
+    hint.textContent = "Message someone from a Beacon's member list.";
     list.append(hint);
     return;
   }
@@ -973,9 +973,9 @@ function renderSettings(info) {
   $("ss-name").textContent = info.name;
   const creator = info.members.find((m) => m.id === info.creator_id);
   $("ss-creator").textContent = info.legacy
-    ? "Made before Beacon kept track of who made beacons"
+    ? "Made before Beacon kept track of who made Beacons"
     : info.creator_id === state.me?.id
-      ? "You made this beacon"
+      ? "You made this Beacon"
       : `Made by ${creator?.name ?? `#${info.creator_id.slice(0, 6)}`}`;
   const joined = info.members.filter((m) => m.standing === "joined");
   const gone = info.members.filter((m) => m.standing === "left" || m.standing === "kicked");
@@ -1039,13 +1039,13 @@ function renderSettings(info) {
   }
   $("ss-delete-row").hidden = !info.can_delete;
   $("ss-delete-why").textContent = info.legacy
-    ? "This beacon is from before Beacon kept track of who made it, so it lets whoever posted first delete it. That's you. Deletes it and its history for everyone, and friends who are offline lose it the next time they connect. This can't be undone."
+    ? "This Beacon is from before Beacon kept track of who made it, so it lets whoever posted first delete it. That's you. Deletes it and its history for everyone, and friends who are offline lose it the next time they connect. This can't be undone."
     : "Deletes it and its history for everyone. Friends who are offline lose it the next time they connect. This can't be undone.";
   const noDelete = $("ss-no-delete");
   noDelete.hidden = info.can_delete;
   noDelete.textContent = info.legacy
-    ? "This beacon is from before Beacon kept track of who made it. Whoever posted first in it can delete it for everyone."
-    : "Only the person who made this beacon can delete it for everyone.";
+    ? "This Beacon is from before Beacon kept track of who made it. Whoever posted first in it can delete it for everyone."
+    : "Only the person who made this Beacon can delete it for everyone.";
   renderMembers();
 }
 
@@ -1450,7 +1450,7 @@ listen("server:members", ({ payload }) => {
 listen("server:removed", async ({ payload }) => {
   if (!state.servers.some((s) => s.id === payload.server_id)) return;
   await removeServer(payload.server_id);
-  const name = payload.name || "a beacon";
+  const name = payload.name || "a Beacon";
   showError(
     payload.banned
       ? `You were banned from ${name}.`
@@ -1461,7 +1461,7 @@ listen("server:removed", async ({ payload }) => {
 listen("server:deleted", async ({ payload }) => {
   if (!state.servers.some((s) => s.id === payload.server_id)) return;
   await removeServer(payload.server_id);
-  showError(`${payload.name || "A beacon"} was deleted by the person who made it.`);
+  showError(`${payload.name || "A Beacon"} was deleted by the person who made it.`);
 });
 
 // ---- updates ----
