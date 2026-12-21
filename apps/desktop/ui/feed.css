@@ -249,6 +249,8 @@ dialog.lightbox::backdrop { background: transparent; backdrop-filter: none; }
 .dm-btn .icon { width: 17px; height: 17px; }
 .member:hover .dm-btn, .dm-btn:focus-visible { opacity: 1; }
 .member:not(:hover) .member-actions:not(:focus-within) { background: transparent; }
+/* Room for the button, so it doesn't sit on top of their status. */
+.member-list .member:is(:hover, :focus-within):has(.member-actions) .member-text { padding-right: 32px; }
 
 /* ---- replies, mentions, edits, reactions, pins ---- */
 
