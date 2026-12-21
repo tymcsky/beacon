@@ -273,6 +273,8 @@ struct Inner {
     call: Mutex<Option<Arc<call::CallState>>>,
     presence: Mutex<HashMap<ServerId, HashMap<PublicKey, call::PresenceEntry>>>,
     presence_task: Mutex<Option<AbortOnDropHandle<()>>>,
+    /// History syncs running, by server and peer.
+    syncs: coalesce::Coalesce<(ServerId, EndpointId)>,
     /// Conversations with a sync running.
     dm_syncs: coalesce::Coalesce<(ServerId, dm::With)>,
     dm_task: Mutex<Option<AbortOnDropHandle<()>>>,
@@ -378,6 +380,7 @@ impl Node {
                 call: Mutex::new(None),
                 presence: Mutex::new(HashMap::new()),
                 presence_task: Mutex::new(None),
+                syncs: Default::default(),
                 dm_syncs: Default::default(),
                 dm_task: Mutex::new(None),
                 avatar_fetches: Default::default(),

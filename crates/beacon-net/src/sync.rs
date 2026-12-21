@@ -15,6 +15,12 @@ const MAX_SYNC_REQUEST: usize = 64 * 1024;
 const MAX_SYNC_RESPONSE: usize = 64 * 1024 * 1024;
 /// How long a sync answer waits for the requester to hang up.
 const SYNC_LINGER: Duration = Duration::from_secs(60);
+/// How long to try reaching a peer to sync with.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long one sync may take once connected, either way. Generous, since
+/// a newcomer may fetch a lot of history over a slow relay; it's there so a
+/// peer that stops reading or answering can't hold a sync open for good.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(300);
 /// Starts a sync response from a peer that knows about deleted servers.
 /// Older peers send bare history, which never starts with these bytes.
 const SYNC_RESPONSE_MAGIC: &[u8] = b"beacon-sync-v2\0";
@@ -57,17 +63,27 @@ impl Node {
     /// Fetches from `peer` the history of `server` that we lack.
     pub(crate) async fn sync_with(&self, server: ServerId, peer: EndpointId) -> Result<()> {
         let version = self.store(|s| s.version(server))?;
-        let conn = self.inner.endpoint.connect(peer, SYNC_ALPN).await?;
-        let (mut send, mut recv) = conn.open_bi().await?;
         let request = postcard::to_stdvec(&SyncRequest {
             server,
             version,
             flags: SYNC_V2,
         })?;
-        send.write_all(&request).await?;
-        send.finish()?;
-        let response = recv.read_to_end(MAX_SYNC_RESPONSE).await?;
+        let conn = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            self.inner.endpoint.connect(peer, SYNC_ALPN),
+        )
+        .await
+        .map_err(|_| anyhow!("peer not reachable"))??;
+        let response = tokio::time::timeout(SYNC_TIMEOUT, async {
+            let (mut send, mut recv) = conn.open_bi().await?;
+            send.write_all(&request).await?;
+            send.finish()?;
+            anyhow::Ok(recv.read_to_end(MAX_SYNC_RESPONSE).await?)
+        })
+        .await
+        .map_err(|_| anyhow!("sync timed out"));
         conn.close(0u32.into(), b"done");
+        let response = response??;
         let history = match response.strip_prefix(SYNC_RESPONSE_MAGIC) {
             Some(rest) => match postcard::from_bytes::<SyncResponse>(rest)? {
                 SyncResponse::History(history) => history,
@@ -94,10 +110,22 @@ impl Node {
     }
 }
 
+/// Syncs `server` with `peer` in the background. While one runs with them,
+/// further requests make it run once more afterwards rather than open more
+/// connections that would each fetch the same history.
 pub(crate) fn spawn_sync(node: Node, server: ServerId, peer: EndpointId) {
-    tokio::spawn(async move {
-        if let Err(err) = node.sync_with(server, peer).await {
-            debug!(%server, peer = %peer.fmt_short(), "sync failed: {err:#}");
+    let key = (server, peer);
+    if !node.inner.syncs.start(key) {
+        return;
+    }
+    node.inner.rt.clone().spawn(async move {
+        loop {
+            if let Err(err) = node.sync_with(server, peer).await {
+                debug!(%server, peer = %peer.fmt_short(), "sync failed: {err:#}");
+            }
+            if !node.inner.syncs.finished(&key) {
+                return;
+            }
         }
     });
 }
@@ -166,8 +194,11 @@ impl ProtocolHandler for SyncHandler {
         let response = node.sync_response(&request, &conn.remote_id());
         match response {
             Ok(bytes) => {
-                send.write_all(&bytes)
+                // A requester that stops reading can't keep this, and the
+                // history it holds, around for good.
+                tokio::time::timeout(SYNC_TIMEOUT, send.write_all(&bytes))
                     .await
+                    .map_err(AcceptError::from_err)?
                     .map_err(AcceptError::from_err)?;
                 send.finish()?;
                 // Give the peer time to read it, but don't wait forever on

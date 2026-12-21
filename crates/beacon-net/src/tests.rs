@@ -2142,3 +2142,40 @@ async fn leaving_a_server_mid_call_leaves_its_call_for_everyone() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+
+/// A burst of reasons to sync with one peer (neighbors, updates that build
+/// on missing history, timers) makes one or two syncs, not a connection
+/// and a full history download for each.
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_requests_with_one_peer_share_a_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mut b_rx = b.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut b_rx, server.id).await;
+    wait_until("the first syncs", || b.inner.syncs.idle()).await;
+
+    let metrics = b.inner.endpoint.metrics().socket.clone();
+    let (opened, closed) = (
+        metrics.num_conns_opened.get(),
+        metrics.num_conns_closed.get(),
+    );
+    for _ in 0..30 {
+        spawn_sync(b.clone(), server.id, a.endpoint_id());
+    }
+    // Done once every connection it opened has closed again.
+    let made = || metrics.num_conns_opened.get() - opened;
+    wait_until("the burst of syncs", || {
+        b.inner.syncs.idle() && made() > 0 && metrics.num_conns_closed.get() - closed >= made()
+    })
+    .await;
+    let made = made();
+    assert!(made <= 2, "{made} connections for one burst of syncs");
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
