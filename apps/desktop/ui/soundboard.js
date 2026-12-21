@@ -287,6 +287,7 @@ const Soundboard = (() => {
 
   // ---- who played what ----
 
+  let toastTimer = 0;
   function onPlayed({ payload }) {
     if (payload.server_id !== inCall()) return;
     const btn = grid.querySelector(`.sb-sound[data-id="${payload.sound_id}"]`);
@@ -298,8 +299,8 @@ const Soundboard = (() => {
     const toast = $("sb-toast");
     toast.textContent = `${payload.who} played ${payload.name}`;
     toast.hidden = false;
-    clearTimeout(onPlayed.timer);
-    onPlayed.timer = setTimeout(() => (toast.hidden = true), 2500);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (toast.hidden = true), 2500);
   }
 
   // Fetch the board's clips ahead, so sounds play the moment they're pressed.
@@ -321,7 +322,7 @@ const Soundboard = (() => {
 
   document.addEventListener("keydown", (e) => {
     if (panel.hidden || e.ctrlKey || e.altKey || e.metaKey) return;
-    if (e.target.closest("input, textarea, select")) return;
+    if (/** @type {Element} */ (e.target).closest("input, textarea, select")) return;
     if (e.key === "Escape") {
       open(false);
       return;

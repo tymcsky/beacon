@@ -1,0 +1,6 @@
+{
+  // The in-game overlay page (overlay.html) shares no scripts with the main window.
+  "extends": "./tsconfig.json",
+  "include": ["ui/overlay.js", "types/tauri.d.ts"],
+  "exclude": []
+}

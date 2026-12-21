@@ -64,7 +64,7 @@ const CallUI = (() => {
     const el = document.createElement("div");
     el.className = "tile" + (screen ? " screen" : " cam") + (mine ? " mine" : "");
     el.dataset.key = key;
-    el.style.setProperty("--hue", hue(id));
+    el.style.setProperty("--hue", String(hue(id)));
     if (!screen) tilePhoto(el, id);
     el.append(newAvatar(id, mine ? state.me?.name ?? name : name));
     if (mine) {
@@ -233,6 +233,10 @@ const CallUI = (() => {
     return b;
   }
 
+  /**
+   * @param {HTMLElement} el
+   * @param {{ name: string, muted: boolean, localMuted?: boolean, peer?: any }} label
+   */
   function fillLabel(el, { name, muted, localMuted, peer }) {
     // Tiles re-render on every speaking change: rebuild only when something
     // shown changed, so the badge's tooltip stays up while hovered.
@@ -446,6 +450,7 @@ const CallUI = (() => {
   }
 
   function renderControls() {
+    /** @type {(name: string) => HTMLButtonElement} */
     const ctrl = (name) => document.querySelector(`.ctrl[data-ctrl="${name}"]`);
     const mic = ctrl("mic");
     mic.classList.toggle("off", st.local.muted);
@@ -479,7 +484,7 @@ const CallUI = (() => {
       setIcon(m, st.local.muted ? "mic-off" : "mic");
       m.title = st.local.muted ? "Unmute" : "Mute";
     }
-    for (const el of document.querySelectorAll("#server-list .server")) {
+    for (const el of /** @type {NodeListOf<HTMLElement>} */ (document.querySelectorAll("#server-list .server"))) {
       el.classList.toggle("in-call", el.dataset.id === st.server);
     }
   }
@@ -857,7 +862,7 @@ const CallUI = (() => {
 
   // Speaking dots on the sidebar's list of who's in the call.
   function renderSidebarSpeaking() {
-    for (const el of document.querySelectorAll(".channel-person[data-person]")) {
+    for (const el of /** @type {NodeListOf<HTMLElement>} */ (document.querySelectorAll(".channel-person[data-person]"))) {
       el.classList.toggle("speaking", isSpeaking(el.dataset.server, el.dataset.person));
     }
   }
@@ -922,7 +927,7 @@ const CallUI = (() => {
   }
 
   function renderPtt() {
-    for (const r of document.querySelectorAll('input[name="input-mode"]')) r.checked = (r.value === "ptt") === ptt.enabled;
+    for (const r of /** @type {NodeListOf<HTMLInputElement>} */ (document.querySelectorAll('input[name="input-mode"]'))) r.checked = (r.value === "ptt") === ptt.enabled;
     $("ptt-options").hidden = !ptt.enabled;
     $("ptt-key").textContent = keyName(ptt.key);
     $("ptt-delay").value = ptt.release_ms;
@@ -936,7 +941,7 @@ const CallUI = (() => {
     return call("set_push_to_talk", { config: ptt }).catch(() => {});
   }
 
-  for (const r of document.querySelectorAll('input[name="input-mode"]')) {
+  for (const r of /** @type {NodeListOf<HTMLInputElement>} */ (document.querySelectorAll('input[name="input-mode"]'))) {
     r.addEventListener("change", () => {
       ptt.enabled = r.value === "ptt" && r.checked;
       savePtt();
