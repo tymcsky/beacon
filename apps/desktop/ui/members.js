@@ -236,10 +236,16 @@ function messageButton(id, name) {
 }
 
 // The text chat and the call each remember whether the members list shows.
+// The call starts without it, so video gets the room.
 const membersKey = () => (state.view === "call" ? "beacon.members.call" : "beacon.members");
 
+function membersShown() {
+  const saved = localStorage.getItem(membersKey());
+  return saved === null ? state.view !== "call" : saved !== "0";
+}
+
 function renderMembersToggle() {
-  const shown = localStorage.getItem(membersKey()) !== "0";
+  const shown = membersShown();
   $("app").classList.toggle("no-members", !shown);
   $("toggle-members").setAttribute("aria-pressed", String(shown));
   $("toggle-members").title = shown ? "Hide members" : "Show members";

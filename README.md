@@ -360,6 +360,10 @@ pointer leaves the call or rests for a moment; moving it over the call
 brings them back. They stay while the pointer or keyboard focus is on
 them, or while the soundboard or Layout menu is open.
 
+The members list starts hidden in a call, so the video gets the room; the
+people button in the top bar shows it, and the call remembers your choice
+separately from the text chat.
+
 ### Soundboard
 
 The music note in the call controls opens the server's soundboard: short
