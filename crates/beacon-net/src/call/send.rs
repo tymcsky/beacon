@@ -200,12 +200,24 @@ impl TrackTx {
 
     /// A frame missed its deadline.
     pub(super) fn on_loss(&mut self, now: Instant, min: f64) {
-        if now.duration_since(self.last_decrease) > Duration::from_millis(200) {
-            self.decrease(now, 0.6, min);
-        }
+        self.back_off(now, min);
         self.need_key = true;
         self.inflight.clear();
         self.cancel.send_modify(|g| *g += 1);
+    }
+
+    /// Frame `id`, which no other frame refers to, missed its deadline. The
+    /// link is still backed up, but the frames after it decode without it:
+    /// no keyframe, and those in flight go on.
+    pub(super) fn on_enhancement_loss(&mut self, now: Instant, id: u32, min: f64) {
+        self.back_off(now, min);
+        self.inflight.remove(&id);
+    }
+
+    fn back_off(&mut self, now: Instant, min: f64) {
+        if now.duration_since(self.last_decrease) > Duration::from_millis(200) {
+            self.decrease(now, 0.6, min);
+        }
     }
 }
 
@@ -341,6 +353,10 @@ pub(super) async fn send_frame(
         Outcome::Late => {
             link.stats.frames_late.fetch_add(1, Ordering::Relaxed);
             debug!(peer = %link.id.fmt_short(), ?track, id, "frame missed its deadline");
+            if Layer::of(frame.keyframe, frame.layer) == Layer::Enhancement {
+                tx.on_enhancement_loss(Instant::now(), id, min);
+                return;
+            }
             tx.on_loss(Instant::now(), min);
             let rendition = tx.rendition;
             drop(tx);
