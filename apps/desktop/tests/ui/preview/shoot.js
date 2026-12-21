@@ -44,6 +44,12 @@ const SCENES = {
   "new-beacon": async (page) => page.click("#add-server"),
   "new-message": async (page) => page.keyboard.press("Control+K"),
   "settings": async (page) => page.click("#me"),
+  ...Object.fromEntries(
+    ["appearance", "voice", "video", "overlay", "notifications", "app"].map((pane) => [
+      `settings-${pane}`,
+      async (page) => (await page.click("#me"), page.click(`.prefs-nav [data-pane="${pane}"]`)),
+    ]),
+  ),
   "server-settings": async (page) => page.click("#server-options"),
   "call-lobby": async (page) => setView(page, "call"),
   "in-call": { scene: { inCall: true }, run: async (page) => setView(page, "call") },
