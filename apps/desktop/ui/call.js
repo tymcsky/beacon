@@ -222,20 +222,31 @@ const CallUI = (() => {
 
   // ---- lobby, controls, sidebar bar ----
 
+  // Whether we're in this server's call on another of our devices.
+  function onOtherDevice(server) {
+    return !st.server && (st.presence.get(server) ?? []).some((p) => p.id === state.me?.id);
+  }
+
+  // What joining the call does, for the line under the lobby's title.
+  function lobbyHint(server, count) {
+    if (onOtherDevice(server)) return "You're in it on another device. Move it here to carry on from this one.";
+    const here = state.servers.find((s) => s.id === st.server);
+    if (here && here.id !== server) return `Joining leaves your call in ${here.name}.`;
+    const other = state.servers.find((s) => onOtherDevice(s.id));
+    if (other) return `Joining leaves your call in ${other.name} on your other device.`;
+    if (count === 0) return "Start it, and friends can hop in when they're ready.";
+    return "Talk, turn on your camera or share your screen.";
+  }
+
   function renderLobby() {
     const server = state.current;
     const peers = st.presence.get(server) ?? [];
     const count = peers.length;
     $("lobby-title").textContent =
       count === 0 ? "No one's in the call" : count === 1 ? "1 person in the call" : `${count} people in the call`;
-    const elsewhere = st.server && st.server !== server ? state.servers.find((s) => s.id === st.server) : null;
-    $("lobby-sub").textContent = elsewhere
-      ? `Joining leaves your call in ${elsewhere.name}.`
-      : count === 0
-        ? "Start it, and friends can hop in when they're ready."
-        : "Talk, turn on your camera or share your screen.";
+    $("lobby-sub").textContent = lobbyHint(server, count);
     $("join-call").disabled = st.joining;
-    $("join-call").textContent = count === 0 ? "Start call" : "Join call";
+    $("join-call").textContent = onOtherDevice(server) ? "Move call here" : count === 0 ? "Start call" : "Join call";
     const people = $("lobby-people");
     people.replaceChildren();
     if (count === 0) {
@@ -491,6 +502,10 @@ const CallUI = (() => {
     CallOverlay.push();
   });
   listen("call:ended", () => leave());
+  listen("call:moved", async () => {
+    await leave();
+    showNotice("Your call moved to your other device");
+  });
 
   // Called by main.js when the shown server changes.
   async function onServer(id) {

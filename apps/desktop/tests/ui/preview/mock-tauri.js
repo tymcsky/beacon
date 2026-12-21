@@ -208,7 +208,12 @@
     current_call: () => current,
     join_call: ({ serverId }) => (current = callInfo(serverId)),
     leave_call: () => (current = null),
-    call_presence: ({ serverId }) => (serverId === squad.id ? callPeers.map(({ id, name }) => ({ id, name })) : []),
+    call_presence: ({ serverId }) => {
+      if (serverId !== squad.id) return [];
+      // Our other device is in the call, and this one isn't.
+      const us = scene.callElsewhere ? [{ id: me.id, name: me.name }] : [];
+      return [...us, ...callPeers.map(({ id, name }) => ({ id, name }))];
+    },
     audio_devices: () => ({
       inputs: [
         { id: "yeti", name: "Microphone (Blue Yeti)", is_default: true },

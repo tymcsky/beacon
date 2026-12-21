@@ -5,6 +5,8 @@ use std::time::Duration;
 use super::*;
 use beacon_core::PublicKey;
 
+mod our_devices;
+
 const WAIT: Duration = Duration::from_secs(20);
 
 /// Logs at the level the app does, so what only runs when logging is on is

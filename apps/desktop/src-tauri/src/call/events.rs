@@ -1,7 +1,7 @@
 //! Call events from the node, forwarded to the UI (and to the audio engine,
 //! for the ones it needs).
 
-use beacon_core::PublicKey;
+use beacon_core::{PublicKey, ServerId};
 use beacon_net::{CallEvent, LinkQuality, MediaState};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -142,11 +142,22 @@ pub fn emit_event(handle: &AppHandle, app: &CallApp, event: CallEvent) -> tauri:
         }
         CallEvent::Decoders { families } => handle.emit("call:decoders", families),
         CallEvent::Ended { server } => {
-            let mut active = app.active.lock().unwrap();
-            if active.as_ref().is_some_and(|a| a.call.server() == server) {
-                active.take();
-            }
+            app.drop_call(server);
             handle.emit("call:ended", server.to_string())
+        }
+        CallEvent::Moved { server } => {
+            app.drop_call(server);
+            handle.emit("call:moved", server.to_string())
+        }
+    }
+}
+
+impl CallApp {
+    /// Stops our side of a call the node already ended.
+    fn drop_call(&self, server: ServerId) {
+        let mut active = self.active.lock().unwrap();
+        if active.as_ref().is_some_and(|a| a.call.server() == server) {
+            active.take();
         }
     }
 }

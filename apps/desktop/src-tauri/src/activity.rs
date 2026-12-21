@@ -12,6 +12,8 @@
 //! may be hostile, so notifications are rate limited, show only recent
 //! messages (not history that syncs in later), and carry display-safe text.
 
+mod devices;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Mutex,
@@ -55,7 +57,8 @@ pub enum StatusMode {
     Invisible,
 }
 
-/// Settings for status and notifications, saved on this device.
+/// Settings for status and notifications. All but `close_to_tray` are the
+/// same on each of the account's devices.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -131,15 +134,12 @@ const UNREAD_KEY: &str = "desktop.unread";
 
 impl Activity {
     pub fn load(node: &Node) -> Self {
-        fn read<T: serde::de::DeserializeOwned + Default>(node: &Node, key: &str) -> T {
-            node.setting(key)
-                .ok()
-                .flatten()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default()
+        fn read<T: serde::de::DeserializeOwned>(node: &Node, key: &str) -> Option<T> {
+            let bytes = node.setting(key).ok()??;
+            serde_json::from_slice(&bytes).ok()
         }
-        let prefs = read(node, PREFS_KEY);
-        let unread = read(node, UNREAD_KEY);
+        let prefs = devices::load_prefs(node, read(node, PREFS_KEY));
+        let unread = read(node, UNREAD_KEY).unwrap_or_default();
         Self {
             inner: Mutex::new(Inner {
                 prefs,
@@ -163,6 +163,13 @@ impl Activity {
 
     pub(crate) fn set_wake(&self, tx: std::sync::mpsc::Sender<()>) {
         *self.wake.lock().unwrap() = Some(tx);
+    }
+
+    /// Makes the status loop look at the settings again.
+    fn wake_status(&self) {
+        if let Some(tx) = self.wake.lock().unwrap().as_ref() {
+            let _ = tx.send(());
+        }
     }
 
     /// Saves unread counts now.
@@ -226,6 +233,16 @@ impl Activity {
         }
     }
 
+    /// Marks a feed read, here and on the account's other devices.
+    fn mark_read(&self, app: &AppHandle, node: &Node, id: &str) {
+        self.forget(app, id);
+        if let Ok(feed) = id.parse()
+            && let Err(e) = node.mark_read(feed)
+        {
+            tracing::debug!("could not mark a feed read: {e:#}");
+        }
+    }
+
     /// Shows the number of unread mentions on the taskbar or dock icon.
     fn set_badge(&self, app: &AppHandle, total: u32) {
         {
@@ -272,7 +289,7 @@ impl Activity {
         let me = node.display_name().unwrap_or_default();
         // Not a server: a direct message, which always counts as a mention.
         let mention = server.is_none() || beacon_core::mentions(&m.body, &me);
-        if self.reading(app, &id) {
+        if self.reading(app, &id) || devices::seen_elsewhere(node, m) {
             return;
         }
         self.set_unread(app, &id, |u| {
@@ -521,12 +538,9 @@ pub fn set_prefs(
     activity: State<'_, Activity>,
     prefs: Prefs,
 ) -> CmdResult<()> {
-    let bytes = serde_json::to_vec(&prefs).map_err(err)?;
-    node.set_setting(PREFS_KEY, &bytes).map_err(err)?;
+    devices::save_prefs(&node, &prefs).map_err(err)?;
     activity.inner.lock().unwrap().prefs = prefs;
-    if let Some(tx) = activity.wake.lock().unwrap().as_ref() {
-        let _ = tx.send(());
-    }
+    activity.wake_status();
     Ok(())
 }
 
@@ -535,6 +549,7 @@ pub fn set_prefs(
 #[tauri::command]
 pub fn set_viewing(
     app: AppHandle,
+    node: State<'_, Node>,
     activity: State<'_, Activity>,
     id: Option<String>,
     view: String,
@@ -548,12 +563,12 @@ pub fn set_viewing(
         };
     }
     if chat && let Some(id) = id {
-        activity.forget(&app, &id);
+        activity.mark_read(&app, &node, &id);
     }
 }
 
 /// Marks a server's or conversation's messages read.
 #[tauri::command]
-pub fn mark_read(app: AppHandle, activity: State<'_, Activity>, id: String) {
-    activity.forget(&app, &id);
+pub fn mark_read(app: AppHandle, node: State<'_, Node>, activity: State<'_, Activity>, id: String) {
+    activity.mark_read(&app, &node, &id);
 }

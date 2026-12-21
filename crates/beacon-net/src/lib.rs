@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
+pub mod account;
 pub mod avatar;
 pub mod call;
 pub mod chat;
@@ -62,6 +63,7 @@ mod server_photo;
 mod servers;
 mod soundboard;
 mod sync;
+pub use account::ACCOUNT_ALPN;
 pub use beacon_store::{Dm, FeedMessage, MessageState, Reaction, RosterEntry, Standing};
 pub mod status;
 pub use call::{
@@ -87,6 +89,9 @@ const BOOTSTRAP_PEERS: usize = 8;
 /// How long a peer stays on a deleted server's topic, so gossip can pass the
 /// deletion on before it goes.
 const DELETE_LINGER: Duration = Duration::from_secs(5);
+/// How long quitting waits for goodbyes to go out: gossip only queues them,
+/// and closing the connections drops what is queued.
+const GOODBYE_LINGER: Duration = Duration::from_millis(250);
 /// Longest server name, in characters. Longer names in invites are cut.
 pub const MAX_SERVER_NAME_CHARS: usize = 100;
 /// How many messages [`Node::messages`] returns by default.
@@ -282,6 +287,7 @@ struct Inner {
     avatar_fetches: avatar::Fetching,
     server_photo_fetches: server_photo::Fetching,
     statuses: status::Statuses,
+    account_sync: account::AccountSync,
     /// The runtime the node started on, for work started from other
     /// threads (UI commands, audio callbacks).
     rt: tokio::runtime::Handle,
@@ -387,6 +393,7 @@ impl Node {
                 avatar_fetches: Default::default(),
                 server_photo_fetches: Default::default(),
                 statuses: Default::default(),
+                account_sync: Default::default(),
                 rt: tokio::runtime::Handle::current(),
             }),
         };
@@ -401,6 +408,10 @@ impl Node {
             .accept(MEDIA_ALPN, node.inner.media.protocol())
             .accept(DM_ALPN, dm::DmHandler(Arc::downgrade(&node.inner)))
             .accept(
+                ACCOUNT_ALPN,
+                account::AccountHandler(Arc::downgrade(&node.inner)),
+            )
+            .accept(
                 devices::LINK_ALPN,
                 devices::LinkHandler(Arc::downgrade(&node.inner)),
             )
@@ -412,9 +423,10 @@ impl Node {
         *node.inner.dm_task.lock().unwrap() = Some(AbortOnDropHandle::new(retry));
         node.inner.statuses.start(Arc::downgrade(&node.inner));
 
+        node.seed_account()?;
         let servers = node.store(|s| s.servers())?;
         for server in servers {
-            let peers = node.store(|s| s.peers(server.id, BOOTSTRAP_PEERS))?;
+            let peers = node.known_peers(server.id);
             // Ask directly too: if the server was deleted while we were
             // away, the others have left its topic and only a sync tells us.
             for peer in &peers {
@@ -426,6 +438,7 @@ impl Node {
                 warn!(server = %server.id, "could not record membership: {err:#}");
             }
         }
+        node.inner.account_sync.start(Arc::downgrade(&node.inner));
         // Catch up on direct messages, both ways, with whoever is online.
         for dm in node.dms()? {
             node.spawn_dm_sync(dm.id);
@@ -485,7 +498,11 @@ impl Node {
         if name.is_empty() {
             bail!("name can't be empty");
         }
-        self.store(|s| s.set_display_name(name))
+        if self.store(|s| s.display_name())?.as_deref() == Some(name) {
+            return Ok(());
+        }
+        self.store(|s| s.set_display_name(name))?;
+        self.share_name(name)
     }
 
     pub fn servers(&self) -> Result<Vec<Server>> {
@@ -598,6 +615,8 @@ impl Node {
                 .await;
         }
         let _ = tokio::time::timeout(Duration::from_millis(500), self.announce_offline()).await;
+        // The goodbyes go out while the last account changes do.
+        tokio::join!(tokio::time::sleep(GOODBYE_LINGER), self.stop_account_sync());
         self.inner.presence_task.lock().unwrap().take();
         self.inner.dm_task.lock().unwrap().take();
         self.inner.statuses.stop();
@@ -610,7 +629,14 @@ impl Node {
         Ok(())
     }
 
-    async fn open_topic(&self, server: ServerId, bootstrap: Vec<PublicKey>) -> Result<()> {
+    async fn open_topic(&self, server: ServerId, mut bootstrap: Vec<EndpointId>) -> Result<()> {
+        // Our other devices are in it too, so history moves between them
+        // with no friend online.
+        for device in self.endpoints_of(&self.id()) {
+            if !bootstrap.contains(&device) {
+                bootstrap.push(device);
+            }
+        }
         let topic = self
             .inner
             .gossip
@@ -626,6 +652,23 @@ impl Node {
             },
         );
         Ok(())
+    }
+}
+
+impl Node {
+    /// Who to look for in a server: our own other devices, then peers seen
+    /// there lately.
+    fn known_peers(&self, server: ServerId) -> Vec<EndpointId> {
+        let mut peers = self.endpoints_of(&self.id());
+        for peer in self
+            .store(|s| s.peers(server, BOOTSTRAP_PEERS))
+            .unwrap_or_default()
+        {
+            if !peers.contains(&peer) && peer != self.endpoint_id() {
+                peers.push(peer);
+            }
+        }
+        peers
     }
 }
 
@@ -650,7 +693,7 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
                 if peers.is_empty() {
                     // Alone here: ask peers we have seen before directly, in
                     // case the server was deleted while we were away.
-                    peers = node.store(|s| s.peers(server, BOOTSTRAP_PEERS)).unwrap_or_default();
+                    peers = node.known_peers(server);
                 }
                 for peer in peers {
                     spawn_sync(node.clone(), server, peer);
@@ -694,6 +737,9 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
             }
             GossipEvent::NeighborDown(peer) => {
                 debug!(%server, peer = %peer.fmt_short(), "neighbor down");
+                if node.account_of(&peer) == node.id() {
+                    node.on_own_device_down(server);
+                }
             }
             GossipEvent::Received(msg) => match postcard::from_bytes(&msg.content) {
                 Ok(Wire::Update(update)) => match node.import(server, &update) {
@@ -720,7 +766,12 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
             _ => {}
         }
         let neighbors: Vec<_> = rx.neighbors().collect();
-        let online = neighbors.len();
+        // Our own other devices aren't company.
+        let me = node.id();
+        let online = neighbors
+            .iter()
+            .filter(|n| node.account_of(n) != me)
+            .count();
         inner.neighbors.lock().unwrap().insert(server, neighbors);
         let changed = inner.online.lock().unwrap().insert(server, online) != Some(online);
         if changed {

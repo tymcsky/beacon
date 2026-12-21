@@ -92,7 +92,7 @@ your name and server list, to an (optionally password-encrypted) text file
 in Downloads; restoring one on a new install makes that PC you again and
 rejoins your servers, whose history then syncs back from friends.
 
-### Several PCs
+### Several devices
 
 Settings > Identity > Link another PC makes a one-time code (10 minutes);
 pasting it on another PC makes that PC the same account, with your servers.
@@ -101,6 +101,21 @@ endpoint key of its own so they can be online at the same time. A device
 certificate signed by both keys tells friends which endpoints are you
 (`beacon_net::devices`). Restoring a backup on a second PC works the same
 way.
+
+Your devices connect straight to each other (`beacon_net::account`), so they
+stay in step and share history with no friend online:
+
+- **The same everywhere**: servers you make, join or leave, your name, photo,
+  status and notification settings, whose messages you allowed or declined,
+  conversations you deleted, and what you've read. Each change is an entry
+  that goes only to your own devices, over the `beacon/account/0` ALPN; the
+  newest one wins, so a device that was off catches up when it's back.
+- **One call at a time**: joining a call on a second device moves it there,
+  and to friends you never left.
+- **One status**: you're online while any of your devices is. The one with
+  the most to say (a game, say) speaks for you.
+
+Every device needs a version with this; one that lacks it only syncs chat.
 
 ## Text chat
 

@@ -11,12 +11,9 @@ use super::*;
 impl Node {
     /// Leaves the current call, if any.
     pub fn leave_call(&self) {
-        let Some(call) = self.inner.call.lock().unwrap().take() else {
+        let Some(server) = self.end_call() else {
             return;
         };
-        let server = call.server;
-        call.end();
-        drop(call);
         // Signed now, while the server's topic is still there: leaving or
         // losing the server closes it right after this.
         let goodbye = self.presence_announcement(server, false);
@@ -27,6 +24,26 @@ impl Node {
             }
             node.emit_presence(server);
         });
+    }
+
+    /// Ends our call here because we joined one on another of our devices.
+    /// Says no goodbye: to friends in it we're the same person, still there.
+    pub(crate) fn move_call_away(&self) {
+        let Some(server) = self.end_call() else {
+            return;
+        };
+        let _ = self
+            .inner
+            .events
+            .send(Event::Call(CallEvent::Moved { server }));
+        self.emit_presence(server);
+    }
+
+    /// Stops the current call, if any, and returns its server.
+    fn end_call(&self) -> Option<ServerId> {
+        let call = self.inner.call.lock().unwrap().take()?;
+        call.end();
+        Some(call.server)
     }
 }
 

@@ -43,6 +43,32 @@ listen("presence:me", ({ payload }) => {
   renderActivityPrefs();
 });
 
+// Status and notification settings changed on another of our devices.
+listen("prefs:changed", ({ payload }) => {
+  state.prefs = payload;
+  renderMe();
+  renderActivityPrefs();
+});
+
+// Our name, Beacons or conversations changed on another of our devices.
+listen("account:changed", safe(async () => {
+  const [me, servers, dms] = await Promise.all([invoke("whoami"), invoke("list_servers"), invoke("list_dms")]);
+  // Settings may be open with the old name in it, which closing would save.
+  if ($("name-input").value === state.me?.name) $("name-input").value = me.name;
+  state.me = me;
+  state.servers = servers;
+  state.dms = dms;
+  renderMe();
+  if (currentServer() || currentDm()) {
+    renderServers();
+    renderHeader();
+    return;
+  }
+  // What we were looking at is gone, or this is our first Beacon.
+  state.current = servers[0]?.id ?? null;
+  await selectServer(state.current);
+}));
+
 listen("chat:peers", ({ payload }) => {
   const s = state.servers.find((x) => x.id === payload.server_id);
   if (!s) return;

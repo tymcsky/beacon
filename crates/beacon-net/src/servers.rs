@@ -15,6 +15,7 @@ impl Node {
         self.store(|s| s.add_server(&server))?;
         self.open_topic(server.id, vec![]).await?;
         self.record_membership(server.id, true).await?;
+        self.share_joined(&server)?;
         Ok(server)
     }
 
@@ -28,7 +29,7 @@ impl Node {
                 ticket.server.name
             );
         }
-        let me = self.id();
+        let me = self.endpoint_id();
         let mut peers = Vec::new();
         for addr in ticket.peers {
             if addr.id == me {
@@ -43,8 +44,27 @@ impl Node {
         if self.store(|s| s.is_deleted(server.id))? {
             bail!("{} was deleted by the person who made it", server.name);
         }
+        if self.enter_server(&server, peers.clone()).await? {
+            self.share_joined(&server)?;
+        } else if let Some(topic) = self.inner.topics.lock().unwrap().get(&server.id) {
+            // Already a member: just try the invite's peers too.
+            let sender = topic.sender.clone();
+            tokio::spawn(async move { sender.join_peers(peers).await.ok() });
+        }
+        self.record_membership(server.id, true).await?;
+        self.share_joined(&server)?;
+        Ok(server)
+    }
+
+    /// Adds a server here, looking for its history among `peers`. Returns
+    /// false, and only notes the peers, if it was here already.
+    pub(crate) async fn enter_server(
+        &self,
+        server: &Server,
+        peers: Vec<EndpointId>,
+    ) -> Result<bool> {
         let added = self.store(|s| {
-            let added = s.add_server(&server)?;
+            let added = s.add_server(server)?;
             for peer in &peers {
                 s.add_peer(server.id, *peer)?;
             }
@@ -55,13 +75,14 @@ impl Node {
         }
         if added {
             self.open_topic(server.id, peers).await?;
-        } else if let Some(topic) = self.inner.topics.lock().unwrap().get(&server.id) {
-            // Already a member: just try the invite's peers too.
-            let sender = topic.sender.clone();
-            tokio::spawn(async move { sender.join_peers(peers).await.ok() });
         }
-        self.record_membership(server.id, true).await?;
-        Ok(server)
+        Ok(added)
+    }
+
+    /// Drops a server and its history from this device.
+    pub(crate) fn exit_server(&self, server: ServerId) -> Result<()> {
+        self.forget_server(server, true);
+        self.store(|s| s.remove_server(server))
     }
 
     /// Makes an invite for a server, listing this peer and a few others
@@ -97,7 +118,7 @@ impl Node {
         Ok(ticket)
     }
 
-    /// Leaves a server and deletes its history from this device.
+    /// Leaves a server and deletes its history from all of our devices.
     ///
     /// Before going, it records the leave in the server's feed and sends it
     /// to whoever is online, so friends see you leave; friends who are
@@ -109,8 +130,9 @@ impl Node {
         if let Err(err) = self.record_membership(server, false).await {
             warn!(%server, "could not record leaving: {err:#}");
         }
-        self.forget_server(server, true);
-        self.store(|s| s.remove_server(server))
+        self.exit_server(server)?;
+        self.share_left(server);
+        Ok(())
     }
 
     /// Everyone's newest join or leave record in a server.
@@ -199,6 +221,7 @@ impl Node {
             Ok(d) => self.store(|s| s.delete_server(&d).map(|_| ()))?,
             Err(d) => self.store(|s| s.delete_legacy_server(&d))?,
         }
+        self.share_gone(server);
         Ok(())
     }
 
@@ -230,6 +253,7 @@ impl Node {
         self.forget_server(server, true);
         match self.store(|s| s.delete_legacy_server(&deletion)) {
             Ok(()) => {
+                self.share_gone(server);
                 let _ = self.inner.events.send(Event::ServerDeleted {
                     server,
                     name: info.name,
@@ -257,6 +281,7 @@ impl Node {
         self.forget_server(server, true);
         match self.store(|s| s.delete_server(&deletion)) {
             Ok(true) => {
+                self.share_gone(server);
                 let _ = self.inner.events.send(Event::ServerDeleted {
                     server,
                     name: name.unwrap_or_default(),
@@ -380,11 +405,11 @@ impl Node {
             .and_then(|all| all.into_iter().find(|s| s.id == server))
             .map(|s| s.name)
             .unwrap_or_default();
-        self.forget_server(server, true);
-        if let Err(err) = self.store(|s| s.remove_server(server)) {
+        if let Err(err) = self.exit_server(server) {
             warn!(%server, "could not remove server: {err:#}");
             return;
         }
+        self.share_gone(server);
         let _ = self.inner.events.send(Event::Removed {
             server,
             name,

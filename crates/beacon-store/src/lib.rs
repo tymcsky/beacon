@@ -25,11 +25,13 @@ use beacon_core::{
     ActionKind, BlobHash, ChatMessage, LegacyServerDeletion, MessageAction, MessageId, ModAction,
     ModKind, Profile, PublicKey, SecretKey, Server, ServerDeletion, ServerId, ServerOwner,
 };
+mod account;
 pub mod backup;
 mod devices;
 mod members;
 mod server_photo;
 mod sounds;
+pub use account::AccountEntry;
 pub use backup::{BackupError, Identity};
 
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
@@ -732,6 +734,7 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS devices_account ON devices(account);",
         )?;
+        account::init(&conn)?;
         // Added after the first release: who created each server.
         let has_owner: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('servers') WHERE name = 'owner'")?
