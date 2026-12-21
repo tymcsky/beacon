@@ -305,6 +305,24 @@ immediately, even mid-call, and fall back to the system default if a device
 is unplugged. Each person's tile has a volume slider (0-200%) and a "mute for
 you" button that only changes what you hear, remembered per person.
 
+### Call layout
+
+Tiles sit in a grid of 16:9 cells sized to fill the call view. A
+screenshare you watch starts two cells wide and two tall (one wide for a
+screen taller than it is wide); everything else, including a screenshare
+you aren't watching, takes one cell. Drag a tile to move it, and drag its
+bottom-right corner to make it bigger or smaller in whole cells (or press
+`+` and `-` on a selected tile); double-click the corner to reset it.
+
+Click a tile to focus it: it fills the view and everyone else moves to a
+strip beside it, or below it on a tall or narrow window such as a vertical
+monitor, where the strip takes the room the picture leaves free and becomes
+a small grid. The Layout button in the call controls pins the strip beside
+or below, and resets tile sizes and order. Drag the edge between the
+focused tile and the strip to resize it. Sizes and order last for the
+call; the strip settings are remembered. All of it only changes what you
+see, and a smaller tile asks the sender for the smaller picture.
+
 ### Soundboard
 
 The music note in the call controls opens the server's soundboard: short
