@@ -1049,8 +1049,9 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
         };
         let Some(inner) = inner.upgrade() else { return };
         let node = inner.node();
-        // Deleted, and only lingering so gossip can pass that on.
-        if node.store(|s| s.is_deleted(server)).unwrap_or(false) {
+        // We left or lost the server, and the topic only lingers so gossip
+        // can pass that on: take nothing more from it.
+        if !inner.topics.lock().unwrap().contains_key(&server) {
             continue;
         }
         let event = match event {
