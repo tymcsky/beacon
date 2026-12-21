@@ -125,6 +125,14 @@ const CallDevices = (() => {
     applyUploadLimit();
   });
 
+  const relayInput = $("share-relay-input");
+  relayInput.checked = localStorage.getItem("beacon.share.relay") === "1";
+  const applyShareRelay = () => invoke("set_share_relay", { on: relayInput.checked }).catch(() => {});
+  relayInput.addEventListener("change", () => {
+    localStorage.setItem("beacon.share.relay", relayInput.checked ? "1" : "0");
+    applyShareRelay();
+  });
+
   const nsInput = $("ns-input");
   nsInput.checked = localStorage.getItem("beacon.ns") !== "0";
   nsInput.addEventListener("change", () => {
@@ -145,6 +153,7 @@ const CallDevices = (() => {
     if (!nsInput.checked) await call("set_noise_suppression", { on: false }).catch(() => {});
     if (!aecInput.checked) await call("set_echo_cancellation", { on: false }).catch(() => {});
     await applyUploadLimit();
+    await applyShareRelay();
   }
 
   return { applySaved, load: loadDeviceSettings };

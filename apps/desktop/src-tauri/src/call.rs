@@ -31,6 +31,7 @@ pub mod codecs;
 mod events;
 pub mod incoming;
 pub mod outgoing;
+pub mod relay;
 pub mod soundboard;
 
 pub use events::emit_event;
@@ -89,6 +90,8 @@ pub struct CallApp {
     /// The most upload all our video may use, in bits per second (0: no
     /// limit), for this and later calls.
     upload_limit: AtomicU32,
+    /// Pass screenshares through a friend (see `relay`), for later calls too.
+    share_relay: AtomicBool,
     /// Per-person volume, heard only by us (0 mutes them for us).
     volumes: Mutex<HashMap<PublicKey, f32>>,
     /// Volume of each person's screenshare sound, heard only by us.
@@ -233,6 +236,7 @@ pub async fn join_call(
     });
     let call = node.join_call(server, sink).await.map_err(err)?;
     call.set_upload_limit(app.upload_limit.load(Ordering::Relaxed));
+    call.set_share_relay(app.share_relay.load(Ordering::Relaxed));
     call.set_decoders(app.decoders.lock().unwrap().clone());
     // Don't stay in the call behind the UI's back if this fails: the UI
     // would show us out while friends still see and hear us.

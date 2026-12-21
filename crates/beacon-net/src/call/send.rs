@@ -4,7 +4,33 @@
 
 use super::*;
 
-/// Sending one of our tracks to one peer.
+/// Whose frame goes out on a link: one of our own tracks, or a friend's
+/// screen that we forward (see `relay`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Route {
+    Direct,
+    Relayed { origin: PublicKey },
+}
+
+/// What becomes of a frame offered to one peer.
+pub(super) enum Admit {
+    /// Send it, with this id, cancelled when the receiver's generation moves.
+    Send(u32, watch::Receiver<u64>),
+    /// It can't be decoded there before a keyframe: ask for one.
+    NeedKey,
+    /// Leave it out: the link is backed up and nothing refers to it.
+    Skip,
+}
+
+/// A frame on its way to one peer.
+pub(super) struct Outgoing {
+    pub(super) frame: Arc<VideoFrame>,
+    pub(super) id: u32,
+    pub(super) deadline: Duration,
+    pub(super) route: Route,
+}
+
+/// Sending one track (ours, or one we forward) to one peer.
 pub(super) struct TrackTx {
     pub(super) next_id: u32,
     pub(super) need_key: bool,
@@ -214,10 +240,93 @@ impl TrackTx {
         self.inflight.remove(&id);
     }
 
+    /// Takes a frame to send, once this peer can decode it, and gives it an
+    /// id.
+    pub(super) fn admit(&mut self, frame: &VideoFrame) -> Admit {
+        if self.need_key {
+            if !frame.keyframe {
+                return Admit::NeedKey;
+            }
+            self.need_key = false;
+        }
+        let backed_up = self
+            .inflight
+            .first_key_value()
+            .is_some_and(|(_, sent)| sent.elapsed() > BACKLOG_AGE);
+        if backed_up && Layer::of(frame.keyframe, frame.layer) == Layer::Enhancement {
+            // Nothing depends on enhancement-layer frames: skip them.
+            return Admit::Skip;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.inflight.insert(id, Instant::now());
+        Admit::Send(id, self.cancel.subscribe())
+    }
+
     fn back_off(&mut self, now: Instant, min: f64) {
         if now.duration_since(self.last_decrease) > Duration::from_millis(200) {
             self.decrease(now, 0.6, min);
         }
+    }
+}
+
+impl CallState {
+    /// Sends a frame to one peer, if it is watching and can take it.
+    pub(super) fn offer(self: &Arc<Self>, link: &Arc<LinkShared>, frame: &Arc<VideoFrame>) {
+        let ti = frame.track.idx();
+        if !link.watching[ti].load(Ordering::Relaxed) || self.relays_to(link.id, frame) {
+            return;
+        }
+        let admit = {
+            let mut tx = link.tx[ti].lock().unwrap();
+            if tx.hidden() {
+                return;
+            }
+            if frame.rendition == tx.rendition {
+                if tx.active != tx.rendition {
+                    // Moving to this rendition, from its next keyframe on.
+                    if !frame.keyframe {
+                        drop(tx);
+                        self.request_keyframe(frame.track, frame.rendition);
+                        return;
+                    }
+                    tx.active = tx.rendition;
+                    // Its frames are of another size: learn anew how long
+                    // they take.
+                    tx.min_ack = None;
+                }
+            } else if frame.rendition != tx.active || tx.need_key {
+                // Until then the old one goes on, unless it's broken off.
+                return;
+            }
+            tx.admit(frame)
+        };
+        match admit {
+            Admit::Send(id, cancel) => self.send_to(link, frame, id, Route::Direct, cancel),
+            Admit::NeedKey => self.request_keyframe(frame.track, frame.rendition),
+            Admit::Skip => {}
+        }
+    }
+
+    /// Starts sending an admitted frame to one peer.
+    pub(super) fn send_to(
+        self: &Arc<Self>,
+        link: &Arc<LinkShared>,
+        frame: &Arc<VideoFrame>,
+        id: u32,
+        route: Route,
+        cancel: watch::Receiver<u64>,
+    ) {
+        let rtt = Duration::from_millis(link.rtt_ms.load(Ordering::Relaxed) as u64);
+        let est = with_tx(link, frame.track, route, |tx| tx.est_bps).unwrap_or(0.0);
+        let out = Outgoing {
+            frame: frame.clone(),
+            id,
+            deadline: frame_deadline(frame, est, rtt),
+            route,
+        };
+        let task = send_frame(Arc::downgrade(self), link.clone(), out, cancel);
+        self.rt.spawn(task);
     }
 }
 
@@ -281,25 +390,37 @@ pub(super) fn frame_deadline(frame: &VideoFrame, est_bps: f64, rtt: Duration) ->
         .clamp(KEY_DEADLINE, Duration::from_secs(4))
 }
 
+/// A frame's header on the wire. A relayed one says whose it is after the
+/// usual fields; versions from before relaying drop it unread.
+fn frame_header(out: &Outgoing) -> Vec<u8> {
+    let frame = &out.frame;
+    let mut header = Vec::with_capacity(FRAME_HEADER + ORIGIN_LEN);
+    header.push(match out.route {
+        Route::Direct => frame.track as u8,
+        Route::Relayed { .. } => RELAYED_SCREEN,
+    });
+    header.push(frame.keyframe as u8);
+    header.push(frame.layer);
+    header.extend_from_slice(&out.id.to_le_bytes());
+    header.extend_from_slice(&frame.timestamp_us.to_le_bytes());
+    if let Route::Relayed { origin } = out.route {
+        header.extend_from_slice(origin.as_bytes());
+    }
+    header
+}
+
 pub(super) async fn send_frame(
     call: Weak<CallState>,
     link: Arc<LinkShared>,
-    frame: Arc<VideoFrame>,
-    id: u32,
-    deadline: Duration,
+    out: Outgoing,
     mut cancel: watch::Receiver<u64>,
 ) {
+    let (frame, id) = (out.frame.clone(), out.id);
     let track = frame.track;
     let start = Instant::now();
-    let deadline = start + deadline;
+    let deadline = start + out.deadline;
     let generation = *cancel.borrow_and_update();
-
-    let mut header = [0u8; FRAME_HEADER];
-    header[0] = track as u8;
-    header[1] = frame.keyframe as u8;
-    header[2] = frame.layer;
-    header[3..7].copy_from_slice(&id.to_le_bytes());
-    header[7..15].copy_from_slice(&frame.timestamp_us.to_le_bytes());
+    let header = frame_header(&out);
 
     enum Outcome {
         Acked,
@@ -337,33 +458,57 @@ pub(super) async fn send_frame(
         Err(_) => Outcome::Late,
     };
     let Some(call) = call.upgrade() else { return };
-    let max = {
-        let t = call.tracks[track.idx()].lock().unwrap();
-        t.max_bps(frame.rendition) as f64
+    let max = match out.route {
+        Route::Direct => call.tracks[track.idx()]
+            .lock()
+            .unwrap()
+            .max_bps(frame.rendition) as f64,
+        Route::Relayed { .. } => MAX_TRACK_BPS as f64,
     };
     let min = track.min_bps() as f64;
-    let mut tx = link.tx[track.idx()].lock().unwrap();
-    match outcome {
+    let ask_key = with_tx(&link, track, out.route, |tx| match outcome {
         Outcome::Acked => {
             link.stats.frames_sent.fetch_add(1, Ordering::Relaxed);
             tx.inflight.remove(&id);
             let now = Instant::now();
             tx.on_ack(now, now - start, min, max, frame.keyframe);
+            None
         }
         Outcome::Late => {
             link.stats.frames_late.fetch_add(1, Ordering::Relaxed);
             debug!(peer = %link.id.fmt_short(), ?track, id, "frame missed its deadline");
             if Layer::of(frame.keyframe, frame.layer) == Layer::Enhancement {
                 tx.on_enhancement_loss(Instant::now(), id, min);
-                return;
+                return None;
             }
             tx.on_loss(Instant::now(), min);
-            let rendition = tx.rendition;
-            drop(tx);
-            call.request_keyframe(track, rendition);
+            Some(tx.rendition)
         }
         Outcome::Failed | Outcome::Cancelled => {
             tx.inflight.remove(&id);
+            None
         }
+    });
+    // With the link's lock let go: asking takes others.
+    if let Some(Some(rendition)) = ask_key {
+        match out.route {
+            Route::Direct => call.request_keyframe(track, rendition),
+            Route::Relayed { origin } => call.ask_relayed_keyframe(origin),
+        }
+    }
+}
+
+/// Runs `f` on the state of sending `track` by `route` to this peer, if it
+/// is still being sent.
+pub(super) fn with_tx<R>(
+    link: &LinkShared,
+    track: Track,
+    route: Route,
+    f: impl FnOnce(&mut TrackTx) -> R,
+) -> Option<R> {
+    match route {
+        Route::Direct => Some(f(&mut link.tx[track.idx()].lock().unwrap())),
+        // None once the share stopped being forwarded.
+        Route::Relayed { origin } => link.relay.tx.lock().unwrap().get_mut(&origin).map(f),
     }
 }
