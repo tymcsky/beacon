@@ -1886,3 +1886,67 @@ async fn online_status_and_games_reach_friends() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn soundboard_syncs_and_plays_in_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let server = a.create_server("squad").await.unwrap();
+    let (mut a_rx, mut b_rx) = (a.subscribe(), b.subscribe());
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut a_rx, server.id).await;
+    wait_online(&mut b_rx, server.id).await;
+
+    // Alice adds a sound; Bob's board gets it and he can fetch the clip.
+    let clip = noise(9_000, 7);
+    let sound = a
+        .add_sound(server.id, "  air\u{202e}horn  ", clip.clone().into(), 1200)
+        .await
+        .unwrap();
+    assert_eq!(sound.name, "airhorn");
+    wait_until("bob's board", || {
+        b.sounds(server.id).unwrap() == vec![sound.clone()]
+    })
+    .await;
+    assert_eq!(b.sound_clip(&sound).await.unwrap(), clip);
+    assert!(a.may_remove_sound(&sound));
+    assert!(!b.may_remove_sound(&sound), "only its author or the owner");
+
+    // In a call, playing it reaches Bob as an event naming it and Alice.
+    let a_call = a
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    let _b_call = b
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    wait_until("link", || a_call.peers().len() == 1).await;
+    assert_eq!(a_call.play_sound(sound.id).unwrap(), sound);
+    let e = wait_call_event(&mut b_rx, "the sound", |e| {
+        matches!(e, CallEvent::Sound { .. })
+    })
+    .await;
+    let CallEvent::Sound { peer, sound: heard } = e else {
+        unreachable!()
+    };
+    assert_eq!((peer, heard), (a.id(), sound.clone()));
+
+    // A burst is fine; past it Alice is told to slow down.
+    let mut refused = false;
+    for _ in 0..10 {
+        refused |= a_call.play_sound(sound.id).is_err();
+    }
+    assert!(refused);
+
+    // Removing it takes it off both boards.
+    a.remove_sound(server.id, sound.id).await.unwrap();
+    wait_until("removed for bob", || {
+        b.sounds(server.id).unwrap().is_empty()
+    })
+    .await;
+    assert!(a_call.play_sound(sound.id).is_err());
+}

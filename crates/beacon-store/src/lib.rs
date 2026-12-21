@@ -22,11 +22,13 @@ use std::{
 };
 
 use beacon_core::{
-    ActionKind, BlobHash, ChatMessage, DeviceCert, LegacyServerDeletion, Membership, MessageAction,
-    MessageId, ModAction, ModKind, Profile, PublicKey, SecretKey, Server, ServerDeletion, ServerId,
+    ActionKind, BlobHash, ChatMessage, DeviceCert, LegacyServerDeletion, MessageAction, MessageId,
+    ModAction, ModKind, Profile, PublicKey, SecretKey, Server, ServerDeletion, ServerId,
     ServerOwner,
 };
 pub mod backup;
+mod members;
+mod sounds;
 pub use backup::{BackupError, Identity};
 
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
@@ -64,6 +66,12 @@ pub enum Error {
     UnknownMessage(MessageId),
     #[error("only the person who sent a message can do that")]
     NotAuthor,
+    #[error("the soundboard is full ({} sounds)", beacon_core::MAX_SOUNDS)]
+    SoundboardFull,
+    #[error("only the person who added a sound, or the server's owner, can remove it")]
+    NotSoundOwner,
+    #[error("unknown sound {0}")]
+    UnknownSound(beacon_core::SoundId),
     #[error(transparent)]
     Core(#[from] beacon_core::Error),
 }
@@ -89,6 +97,8 @@ pub struct Imported {
     /// Valid edits, reactions, pins and message extras that this peer had
     /// not seen before, oldest first. Their messages may not have arrived.
     pub new_actions: Vec<MessageAction>,
+    /// True when a soundboard sound was added or removed.
+    pub sounds_changed: bool,
 }
 
 /// Where someone stands in a server, from their join and leave records and
@@ -1517,9 +1527,11 @@ impl Store {
         let feed = self.feed(server)?;
         let counts = |doc: &LoroDoc| (doc.get_map(MEMBERS).len(), doc.get_map(MODERATION).len());
         let before = counts(&feed.doc);
+        let sounds_before = feed.doc.get_map(sounds::SOUNDS).len();
         let status = feed.doc.import(bytes)?;
         let pending = status.pending.is_some();
         let members_changed = counts(&feed.doc) != before;
+        let sounds_changed = feed.doc.get_map(sounds::SOUNDS).len() != sounds_before;
         let (scan, repair) = self.scan(server)?;
         let mod_repair = if members_changed {
             self.repair_moderation(server)?
@@ -1534,6 +1546,7 @@ impl Store {
             repair,
             members_changed,
             mod_repair,
+            sounds_changed,
         })
     }
 
@@ -1861,54 +1874,6 @@ impl Store {
         Ok(hits)
     }
 
-    /// Adds a join or leave record written on this device. Returns the CRDT
-    /// update to broadcast to the other peers.
-    pub fn record_membership(&mut self, record: &Membership) -> Result<Vec<u8>> {
-        record.verify()?;
-        let feed = self.feed(record.server)?;
-        let before = feed.doc.oplog_vv();
-        feed.doc
-            .get_map(MEMBERS)
-            .insert(&record.key(), record.to_bytes())?;
-        feed.doc.commit();
-        let update = feed.doc.export(ExportMode::updates(&before))?;
-        self.persist(record.server)?;
-        Ok(update)
-    }
-
-    /// Each person's newest valid join or leave record in a server, ordered
-    /// by name. People who never wrote one (versions from before records)
-    /// aren't listed.
-    pub fn members(&mut self, server: ServerId) -> Result<Vec<Membership>> {
-        let feed = self.feed(server)?;
-        let LoroValue::Map(map) = feed.doc.get_map(MEMBERS).get_value() else {
-            return Ok(Vec::new());
-        };
-        let mut newest: HashMap<PublicKey, Membership> = HashMap::new();
-        for (key, value) in map.iter() {
-            let LoroValue::Binary(bytes) = value else {
-                continue;
-            };
-            // Anyone can write to the doc: keep only records signed by
-            // their member, for this server, under their own key.
-            let Ok(record) = Membership::from_bytes(bytes) else {
-                continue;
-            };
-            if record.server != server || record.key() != *key {
-                continue;
-            }
-            match newest.get(&record.member) {
-                Some(have) if !record.supersedes(have) => {}
-                _ => {
-                    newest.insert(record.member, record);
-                }
-            }
-        }
-        let mut out: Vec<_> = newest.into_values().collect();
-        out.sort_by_key(|m| m.name.to_lowercase());
-        Ok(out)
-    }
-
     /// The version of a feed with nothing in it.
     pub fn empty_version() -> Vec<u8> {
         VersionVector::default().encode()
@@ -1940,6 +1905,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use beacon_core::Membership;
 
     fn server(store: &mut Store) -> Server {
         let s = Server::create(store.secret_key().unwrap().public(), "squad");

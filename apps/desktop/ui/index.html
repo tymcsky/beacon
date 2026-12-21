@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Beacon</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="soundboard.css" />
   <link rel="stylesheet" href="themes.css" />
   <script src="themes.js"></script>
 </head>
@@ -49,6 +50,7 @@
     <symbol id="i-reply" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 6 6v5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16zM13.5 6.5l4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-smile" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M8 14a5 5 0 0 0 8 0"/></g><circle cx="9" cy="9.5" r="1.2" fill="currentColor"/><circle cx="15" cy="9.5" r="1.2" fill="currentColor"/></symbol>
+    <symbol id="i-sounds" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></g></symbol>
     <symbol id="i-volume" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></g></symbol>
   </svg>
 
@@ -152,11 +154,31 @@
       </div>
       <div class="call" id="call" hidden>
         <div class="tiles" id="tiles"></div>
+        <div class="soundboard" id="soundboard" role="dialog" aria-label="Soundboard" hidden>
+          <div class="sb-head">
+            <strong>Soundboard</strong>
+            <button class="icon-btn sm" id="sb-mute" type="button" aria-pressed="false" title="Mute sounds, only for you" aria-label="Mute sounds"><svg class="icon sm"><use href="#i-volume"/></svg></button>
+            <input type="range" id="sb-volume" min="0" max="200" step="5" value="100" title="Sound volume, only for you" aria-label="Sound volume" />
+            <span class="muted small" id="sb-volume-value">100%</span>
+            <button class="icon-btn sm" id="sb-close" type="button" title="Close (Esc)" aria-label="Close soundboard"><svg class="icon sm"><use href="#i-x"/></svg></button>
+          </div>
+          <div class="sb-grid" id="sb-grid"></div>
+          <form class="sb-add" id="sb-add-form" hidden>
+            <input id="sb-name" maxlength="32" placeholder="Name" aria-label="Sound name" autocomplete="off" />
+            <span class="muted small" id="sb-length"></span>
+            <button type="button" class="btn sm ghost" id="sb-add-cancel">Cancel</button>
+            <button type="submit" class="btn sm primary" id="sb-add-save">Add</button>
+          </form>
+          <p class="muted small sb-hint">Up to 5 seconds each. Keys 1–9 play the first nine while this is open.</p>
+          <input type="file" id="sb-file" accept="audio/*,video/*" hidden />
+        </div>
+        <div class="sb-toast" id="sb-toast" role="status" hidden></div>
         <div class="call-controls">
           <button class="ctrl" data-ctrl="mic" title="Mute" aria-label="Mute"><svg class="icon"><use href="#i-mic"/></svg></button>
           <button class="ctrl" data-ctrl="deafen" title="Deafen" aria-label="Deafen"><svg class="icon"><use href="#i-headphones"/></svg></button>
           <button class="ctrl" data-ctrl="cam" title="Turn camera on" aria-label="Camera"><svg class="icon"><use href="#i-cam"/></svg></button>
           <button class="ctrl" data-ctrl="screen" title="Share your screen" aria-label="Share screen"><svg class="icon"><use href="#i-screen"/></svg></button>
+          <button class="ctrl" data-ctrl="sounds" id="sb-toggle" title="Soundboard" aria-label="Soundboard" aria-expanded="false"><svg class="icon"><use href="#i-sounds"/></svg></button>
           <button class="ctrl" data-ctrl="settings" title="Settings: mic, speakers, camera" aria-label="Settings"><svg class="icon"><use href="#i-gear"/></svg></button>
           <button class="ctrl hangup" data-ctrl="leave" title="Leave call" aria-label="Leave call"><svg class="icon"><use href="#i-phone-off"/></svg></button>
         </div>
@@ -679,6 +701,7 @@
   <script src="media.js"></script>
   <script src="chat.js"></script>
   <script src="call.js"></script>
+  <script src="soundboard.js"></script>
   <script src="identity.js"></script>
 </body>
 </html>
