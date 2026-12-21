@@ -3,7 +3,7 @@
 //!
 //! Video is captured and encoded in the webview with WebCodecs (hardware
 //! H.264 where available) and arrives here as raw IPC bodies; received
-//! frames go back to the webview through a binary [`Channel`] for decoding.
+//! frames wait in an inbox until the webview pulls them for decoding.
 //! Voice never touches the webview: the audio engine captures, encodes,
 //! decodes and plays it natively.
 
@@ -23,14 +23,13 @@ use beacon_net::{
     VideoFrame,
 };
 use serde::Serialize;
-use tauri::{
-    AppHandle, Emitter, State,
-    ipc::{Channel, InvokeResponseBody},
-};
+use tauri::{AppHandle, Emitter, State};
 
 use crate::{CmdResult, err, server_id};
 
+pub mod codecs;
 mod events;
+pub mod incoming;
 pub mod outgoing;
 pub mod soundboard;
 
@@ -90,14 +89,16 @@ pub struct CallApp {
     volumes: Mutex<HashMap<PublicKey, f32>>,
     /// Volume of each person's screenshare sound, heard only by us.
     screen_volumes: Mutex<HashMap<PublicKey, f32>>,
-    /// Where received video goes: the webview's decoders.
-    video_out: Arc<Mutex<Option<Channel<InvokeResponseBody>>>>,
+    /// Received video, until the webview's decoders pull it.
+    video_in: Arc<incoming::Inbox>,
+    /// Video codec families the webview decodes, for this and later calls.
+    decoders: Mutex<Vec<String>>,
     sounds: soundboard::Soundboard,
 }
 
 struct Sink {
     engine: EngineSlot,
-    video_out: Arc<Mutex<Option<Channel<InvokeResponseBody>>>>,
+    video_in: Arc<incoming::Inbox>,
 }
 
 impl MediaSink for Sink {
@@ -108,17 +109,7 @@ impl MediaSink for Sink {
     }
 
     fn video(&self, from: PublicKey, frame: VideoFrame) {
-        let Some(channel) = self.video_out.lock().unwrap().clone() else {
-            return;
-        };
-        // peer id (32) | track | flags | timestamp (8, LE) | data
-        let mut buf = Vec::with_capacity(42 + frame.data.len());
-        buf.extend_from_slice(from.as_bytes());
-        buf.push(frame.track as u8);
-        buf.push(frame.keyframe as u8);
-        buf.extend_from_slice(&frame.timestamp_us.to_le_bytes());
-        buf.extend_from_slice(&frame.data);
-        let _ = channel.send(InvokeResponseBody::Raw(buf));
+        self.video_in.push(from, &frame);
     }
 
     fn screen_audio(&self, from: PublicKey, seq: u32, packet: &[u8]) {
@@ -220,12 +211,6 @@ fn with_call<T>(app: &CallApp, f: impl FnOnce(&Active) -> T) -> CmdResult<T> {
     Ok(f(active))
 }
 
-/// Registers the channel that receives remote video frames.
-#[tauri::command]
-pub fn call_media(app: State<'_, CallApp>, channel: Channel<InvokeResponseBody>) {
-    *app.video_out.lock().unwrap() = Some(channel);
-}
-
 #[tauri::command]
 pub async fn join_call(
     handle: AppHandle,
@@ -236,13 +221,15 @@ pub async fn join_call(
     let server: ServerId = self::server_id(&server_id)?;
     // Leave any call first, so its audio devices are free.
     app.active.lock().unwrap().take();
+    app.video_in.clear();
     let slot: EngineSlot = Arc::default();
     let sink = Arc::new(Sink {
         engine: slot.clone(),
-        video_out: app.video_out.clone(),
+        video_in: app.video_in.clone(),
     });
     let call = node.join_call(server, sink).await.map_err(err)?;
     call.set_upload_limit(app.upload_limit.load(Ordering::Relaxed));
+    call.set_decoders(app.decoders.lock().unwrap().clone());
     // Don't stay in the call behind the UI's back if this fails: the UI
     // would show us out while friends still see and hear us.
     let (input, output, audio_error) = match start_engine(&app, &call, &slot).await {

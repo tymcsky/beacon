@@ -1,15 +1,13 @@
 // The server's voice/video call: lobby, tiles, controls, and video.
 //
 // Voice is handled entirely in Rust (capture, Opus, playback). Our own video
-// is captured and encoded in video_send.js; friends' video is decoded here
-// with WebCodecs. Rust only carries the encoded frames over the network.
+// is captured and encoded in video_send.js; friends' video is decoded in
+// video_recv.js. Rust only carries the encoded frames over the network.
 //
 // Loaded after main.js, whose helpers ($, call, state, newAvatar, ...) it
-// uses, and after log.js and video_send.js.
+// uses, and after log.js, video_send.js and video_recv.js.
 
 const CallUI = (() => {
-  const { Channel } = window.__TAURI__.core;
-
   const TRACKS = ["camera", "screen"];
   const { local, SHARE_PRESETS, DEFAULT_SHARE, CAMERA_PRESETS, shareChoice, cameraChoice } = VideoSend;
   const startTrack = VideoSend.start;
@@ -28,8 +26,6 @@ const CallUI = (() => {
 
   // ---- helpers ----
 
-  const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-
   function icon(name, cls = "") {
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.setAttribute("class", "icon " + cls);
@@ -47,108 +43,17 @@ const CallUI = (() => {
 
   // ---- receiving video ----
 
-  const decoders = new Map(); // "peer:track" -> { decoder, codec, canvas, ctx, needKey }
-
   function canvasFor(peer, track) {
     const tile = tiles.get(`${peer}:${track === "screen" ? "screen" : "person"}`);
     return tile?.querySelector("canvas") ?? null;
   }
 
-  function decoderFor(peer, track) {
-    const key = `${peer}:${track}`;
-    const codec = st.peers.get(peer)?.state?.[track]?.codec;
-    if (!codec) return null;
-    let d = decoders.get(key);
-    if (d && d.codec !== codec) {
-      closeDecoder(key);
-      d = null;
-    }
-    if (!d) {
-      d = { codec, needKey: true, decoder: null };
-      d.decoder = new VideoDecoder({
-        output: (frame) => {
-          const canvas = canvasFor(peer, track);
-          if (canvas) {
-            if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-              canvas.width = frame.displayWidth;
-              canvas.height = frame.displayHeight;
-            }
-            canvas.getContext("2d").drawImage(frame, 0, 0);
-            if (!d.shown) {
-              d.shown = true;
-              uiLog("info", `first ${track} frame from ${peer.slice(0, 10)} (${codec} ${frame.displayWidth}x${frame.displayHeight})`);
-            }
-            canvas.closest(".tile")?.classList.add("has-video");
-          }
-          frame.close();
-        },
-        error: (e) => {
-          d.errors = (d.errors ?? 0) + 1;
-          uiLog("warn", `video decoder ${track} (${codec}) failed: ${e?.message || e}`);
-          resetDecoder(peer, track);
-        },
-      });
-      try {
-        d.decoder.configure({ codec, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
-      } catch (e) {
-        uiLog("warn", `can't decode ${codec}: ${e?.message || e}`);
-      }
-      decoders.set(key, d);
-    }
-    return d;
-  }
-
-  function closeDecoder(key) {
-    const d = decoders.get(key);
-    if (!d) return;
-    decoders.delete(key);
-    if (d.decoder.state !== "closed") d.decoder.close();
-  }
-
-  const keyAsked = new Map(); // "peer:track" -> ms
-  function askKeyframe(peer, track) {
-    const k = `${peer}:${track}`;
-    const now = performance.now();
-    if (!st.server || now - (keyAsked.get(k) ?? -Infinity) < 1000) return;
-    keyAsked.set(k, now);
-    call("request_keyframe", { peerId: peer, track }).catch(() => {});
-  }
-
-  function resetDecoder(peer, track) {
-    closeDecoder(`${peer}:${track}`);
-    askKeyframe(peer, track);
-  }
-
-  function onVideo(buf) {
-    if (!videoSupported || !st.server) return;
-    const u8 = buf instanceof ArrayBuffer ? new Uint8Array(buf) : new Uint8Array(buf.buffer ?? buf, buf.byteOffset ?? 0);
-    if (u8.length < 43) return;
-    const peer = toHex(u8.subarray(0, 32));
-    const track = u8[32] === 1 ? "screen" : "camera";
-    const key = (u8[33] & 1) === 1;
-    const ts = Number(new DataView(u8.buffer, u8.byteOffset, u8.byteLength).getBigUint64(34, true));
-    const d = decoderFor(peer, track);
-    if (!d || (d.needKey && !key)) {
-      // We can't use this frame (we don't know the codec yet, or our
-      // decoder was reset): without asking, the next keyframe might not
-      // come until something else goes wrong.
-      askKeyframe(peer, track);
-      return;
-    }
-    if (d.decoder.decodeQueueSize > 6 && !key) {
-      // We fell behind: catch up from a fresh keyframe instead of
-      // showing old frames late.
-      resetDecoder(peer, track);
-      return;
-    }
-    d.needKey = false;
-    try {
-      d.decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: ts, data: u8.subarray(42) }));
-    } catch (e) {
-      console.warn("decode", e);
-      resetDecoder(peer, track);
-    }
-  }
+  const recv = VideoRecv.create({
+    codecOf: (peer, track) => st.peers.get(peer)?.state?.[track]?.codec,
+    inCall: () => !!st.server,
+    canvasFor,
+  });
+  const closeDecoder = recv.close;
 
   // ---- tiles ----
 
@@ -624,6 +529,7 @@ const CallUI = (() => {
 
   function enterCall(info) {
     st.server = info.server_id;
+    recv.pull();
     st.local = info.state;
     askedSize.clear();
     sizesChanged();
@@ -643,7 +549,7 @@ const CallUI = (() => {
 
   async function leave() {
     await Promise.all(TRACKS.map(stopTrack));
-    for (const key of [...decoders.keys()]) closeDecoder(key);
+    recv.closeAll();
     for (const el of tiles.values()) el.remove();
     tiles.clear();
     layoutUI.reset();
@@ -1200,10 +1106,6 @@ const CallUI = (() => {
       render();
     },
   });
-
-  const media = new Channel();
-  media.onmessage = onVideo;
-  invoke("call_media", { channel: media });
 
   (async () => {
     // Saved device choices and noise suppression, before any call starts.
