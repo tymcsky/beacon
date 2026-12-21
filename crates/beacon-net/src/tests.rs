@@ -1598,49 +1598,6 @@ async fn direct_messages_reach_only_the_two_and_wait_for_offline_friends() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn friends_message_without_a_shared_server_once_both_add() {
-    let dir = tempfile::tempdir().unwrap();
-    let a = node(&dir, "alice").await;
-    let c = node(&dir, "carol").await;
-    let mut a_rx = a.subscribe();
-    let mut c_rx = c.subscribe();
-    let a_code = a.friend_code().unwrap().to_string();
-    let c_code = c.friend_code().unwrap().to_string();
-    assert!(a.add_friend_code(&a_code).is_err());
-    assert!("beaconnope".parse::<FriendCode>().is_err());
-
-    // Carol adds Alice, but Alice hasn't added Carol: refused.
-    assert_eq!(c.add_friend_code(&a_code).unwrap(), a.id());
-    assert_eq!(c.peer_name(&a.id()), "alice");
-    let dm = c.open_dm(a.id()).unwrap();
-    c.send(dm.id, "hi?").await.unwrap();
-    assert!(c.dm_sync(dm.id).await.is_err());
-    assert!(a.dms().unwrap().is_empty());
-
-    // Alice adds Carol back: now they talk, both ways.
-    let _ = &c_code;
-    wait_request(&mut a_rx, c.id()).await;
-    a.accept_friend(c.id()).unwrap();
-    assert!(a.is_friend(&c.id()));
-    c.dm_sync(dm.id).await.unwrap();
-    recv_body(&mut a_rx, dm.id, "hi?").await;
-    // A friend's conversation needs no allowing.
-    assert!(!a.is_dm_request(dm.id));
-    a.send(dm.id, "hey carol").await.unwrap();
-    recv_body(&mut c_rx, dm.id, "hey carol").await;
-
-    // Alice unfriends Carol: their conversation stays, but a stranger's
-    // new one would not be accepted.
-    a.remove_friend(&c.id()).unwrap();
-    assert!(a.friends().unwrap().is_empty());
-    c.send(dm.id, "still here").await.unwrap();
-    recv_body(&mut a_rx, dm.id, "still here").await;
-
-    a.shutdown().await.unwrap();
-    c.shutdown().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn first_messages_are_a_request_until_allowed_or_declined() {
     let dir = tempfile::tempdir().unwrap();
     let a = node(&dir, "alice").await;
@@ -1697,74 +1654,6 @@ async fn first_messages_are_a_request_until_allowed_or_declined() {
     assert!(!a.dm_blocked(&c.id()));
     a.send(cd.id, "fine, what is it").await.unwrap();
     recv_body(&mut c_rx, cd.id, "fine, what is it").await;
-
-    a.shutdown().await.unwrap();
-    b.shutdown().await.unwrap();
-    c.shutdown().await.unwrap();
-}
-
-/// Waits for a friend request from `who`.
-async fn wait_request(rx: &mut broadcast::Receiver<Event>, who: PublicKey) -> String {
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if let Event::FriendRequest { peer, name } = rx.recv().await.unwrap()
-                && peer == who
-            {
-                return name;
-            }
-        }
-    })
-    .await
-    .expect("no friend request")
-}
-
-fn request_state(node: &Node, peer: PublicKey) -> Option<beacon_store::RequestState> {
-    node.friend_requests()
-        .unwrap()
-        .into_iter()
-        .find(|r| r.peer == peer)
-        .map(|r| r.state)
-}
-
-#[tokio::test]
-async fn friend_requests_are_accepted_or_declined() {
-    use beacon_store::RequestState::*;
-    let dir = tempfile::tempdir().unwrap();
-    let a = node(&dir, "alice").await;
-    let b = node(&dir, "bob").await;
-    let c = node(&dir, "carol").await;
-    let mut b_rx = b.subscribe();
-    let mut c_rx = c.subscribe();
-    let b_code = b.friend_code().unwrap().to_string();
-    let c_code = c.friend_code().unwrap().to_string();
-
-    // Alice asks Bob: he sees it, she waits.
-    a.add_friend_code(&b_code).unwrap();
-    assert_eq!(request_state(&a, b.id()), Some(Outgoing));
-    assert_eq!(wait_request(&mut b_rx, a.id()).await, "alice");
-    assert_eq!(request_state(&b, a.id()), Some(Incoming));
-    assert!(!b.is_friend(&a.id()));
-
-    // Bob accepts: both are friends, nothing left waiting.
-    b.accept_friend(a.id()).unwrap();
-    assert!(b.is_friend(&a.id()));
-    assert_eq!(request_state(&b, a.id()), None);
-    wait_until("alice hears bob accepted", || {
-        request_state(&a, b.id()).is_none()
-    })
-    .await;
-    assert!(a.is_friend(&b.id()));
-
-    // Alice asks Carol, who declines. Alice finds out when she asks again.
-    a.add_friend_code(&c_code).unwrap();
-    wait_request(&mut c_rx, a.id()).await;
-    c.decline_friend(&a.id()).unwrap();
-    assert_eq!(request_state(&c, a.id()), None);
-    a.ask(c.id()).await.unwrap();
-    assert_eq!(request_state(&a, c.id()), None);
-    assert!(!a.is_friend(&c.id()));
-    // Asking again stays quiet on Carol's side.
-    assert!(c.accept_friend(a.id()).is_err());
 
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();

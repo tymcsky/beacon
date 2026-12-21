@@ -1,5 +1,5 @@
 //! Direct messages: one-to-one conversations between two people who are in
-//! a server together, or are friends.
+//! a server together.
 //!
 //! A conversation never touches gossip. Its history is a feed like a
 //! server's (signed messages in a CRDT doc, see [`beacon_store`]) that only
@@ -23,10 +23,9 @@
 //! starts), and a timer retries every few minutes while anything is
 //! undelivered.
 //!
-//! Only a friend we added (see [`crate::friends`]), someone who is in a
-//! server with us (they posted in it, or their newest join record says they
-//! are in it), or someone we already have a conversation with, can start
-//! one. Everyone else is refused before anything is read.
+//! Only someone who is in a server with us (they posted in it, or their
+//! newest join record says they are in it), or someone we already have a
+//! conversation with, can start one. Everyone else is refused before anything is read.
 //!
 //! # Message requests
 //!
@@ -35,8 +34,7 @@
 //! either allow them, which lets the conversation go both ways, or decline,
 //! which deletes it and refuses anything more from them. Writing to someone
 //! allows their answers, so whoever writes first never has to allow the
-//! reply. Friends are allowed from the start. Declining is undone by
-//! writing to them.
+//! reply. Declining is undone by writing to them.
 
 use std::{sync::Weak, time::Duration};
 
@@ -151,7 +149,7 @@ impl Node {
     }
 
     /// Opens (or returns) the conversation with `peer`, who must be in a
-    /// server with us or a friend. Opening it allows their messages.
+    /// server with us. Opening it allows their messages.
     pub fn open_dm(&self, peer: PublicKey) -> Result<Dm> {
         if peer == self.id() {
             bail!("you can't message yourself");
@@ -162,7 +160,7 @@ impl Node {
             return Ok(dm);
         }
         if !self.may_message_us(&peer)? {
-            bail!("you can only message friends and people who are in a beacon with you");
+            bail!("you can only message people who are in a beacon with you");
         }
         self.allow_dm(&peer)?;
         let (dm, _) = self.store(|s| s.open_dm(peer))?;
@@ -180,10 +178,10 @@ impl Node {
         }
     }
 
-    /// True when we take messages from `peer`: they're a friend, we allowed
-    /// them, or we wrote to them (on any of our PCs).
+    /// True when we take messages from `peer`: we allowed them, or we wrote
+    /// to them (on any of our PCs).
     pub fn dm_allowed(&self, peer: &PublicKey) -> bool {
-        if self.are_friends(peer) || self.dm_flag(DM_ALLOWED, peer) {
+        if self.dm_flag(DM_ALLOWED, peer) {
             return true;
         }
         let me = self.id();
@@ -220,6 +218,12 @@ impl Node {
             self.close_dm(id)?;
         }
         Ok(())
+    }
+
+    /// True when `peer` may start a conversation with us: someone in a
+    /// server with us.
+    fn may_message_us(&self, peer: &PublicKey) -> Result<bool> {
+        Ok(*peer != self.id() && self.store(|s| s.shares_server(peer))?)
     }
 
     fn dm_flag(&self, kind: &str, peer: &PublicKey) -> bool {
@@ -299,7 +303,7 @@ impl Node {
         });
     }
 
-    /// Called when `peer` shows up online, or was just added as a friend, e.g. as a gossip neighbor: if we
+    /// Called when `peer` shows up online, e.g. as a gossip neighbor: if we
     /// have a conversation with them, catch up both ways.
     pub(crate) fn on_peer_online(&self, peer: PublicKey) {
         if peer == self.id() {
@@ -310,7 +314,6 @@ impl Node {
             }
             return;
         }
-        self.ask_again(peer);
         let id = beacon_core::dm_id(&self.id(), &peer);
         if self.is_dm(id) {
             self.spawn_dm_sync(id);
@@ -448,7 +451,7 @@ impl Node {
             bail!("we declined their messages");
         }
         if !existed && !own_pc && !self.may_message_us(&peer)? {
-            bail!("not a friend or in a server with us");
+            bail!("not in a server with us");
         }
         let reply = if existed {
             Reply {
