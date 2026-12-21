@@ -91,9 +91,9 @@ const CallDevices = (() => {
   function updateCameraNote() {
     const { quality, bitrate } = cameraChoice();
     const preset = CAMERA_PRESETS[quality];
-    const bps = bitrate === "auto" ? preset.bps : Number(bitrate);
+    const bps = bitrate === "auto" ? VideoSend.autoCeiling(preset.bps) : Number(bitrate);
     let note = `Up to ${mbps(bps)} of upload per friend watching. Beacon lowers it when a connection can't keep up.`;
-    if (bps < preset.bps * 0.5) note += " That's tight for this quality: expect blur when you move.";
+    if (bps < VideoSend.autoCeiling(preset.bps) * 0.5) note += " That's tight for this quality: expect blur when you move.";
     note += " If your camera can't do this quality, it uses the closest it can.";
     $("camera-note").textContent = note;
   }
