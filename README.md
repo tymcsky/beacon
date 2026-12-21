@@ -263,7 +263,9 @@ Built for low latency and low bandwidth:
   stream restarts from a keyframe instead of playing seconds late. A decoder
   handed a batch at once is only restarted if it stays behind for a second;
   one that keeps failing on the GPU switches to software decoding. Every 10 s the log says what became of each track's frames
-  (captured, encoded, and why any were skipped).
+  (captured, encoded, and why any were skipped). If the encoder fails (a GPU
+  driver hiccup), it is started again, then in software, and the share only
+  ends after the third failure in a minute.
 - **You pick the webcam quality** in Settings, under Video: 360p30 (0.5 Mbps
   ceiling), 480p30 (0.8), 720p30 (1.5, the default), 720p60 (2.5), 1080p30
   (3) or 1080p60 (4.5), and a bitrate limit. It applies right away, also
