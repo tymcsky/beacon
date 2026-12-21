@@ -28,6 +28,7 @@ use beacon_core::{
 };
 pub mod backup;
 mod members;
+mod server_photo;
 mod sounds;
 pub use backup::{BackupError, Identity};
 

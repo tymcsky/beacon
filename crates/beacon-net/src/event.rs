@@ -35,6 +35,12 @@ pub enum Event {
     /// A sound was added to or removed from a server's board; see
     /// [`crate::Node::sounds`].
     Sounds { server: ServerId },
+    /// A server's photo changed; `photo` is this device's checked copy in
+    /// the media store, `None` to show its initials.
+    ServerPhoto {
+        server: ServerId,
+        photo: Option<beacon_core::BlobHash>,
+    },
     /// The server's creator kicked or banned this peer, so the server is
     /// gone from this device.
     Removed {
