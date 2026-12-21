@@ -570,7 +570,7 @@ const CallUI = (() => {
   // ---- tiles ----
 
   const tiles = new Map(); // "id:person" | "id:screen" -> element
-  const layoutUI = CallLayout.create({ box: $("tiles"), tiles, wantedTiles, render });
+  const layoutUI = CallLayout.create({ box: $("tiles"), tiles, wantedTiles, render, resized: () => sizesChanged() });
 
   function makeTile(key, { id, name, screen, mine }) {
     const el = document.createElement("div");
@@ -781,7 +781,8 @@ const CallUI = (() => {
       out.push({ key: `${me.id}:screen`, id: me.id, name, screen: true, mine: true });
     }
     for (const [id, p] of st.peers) {
-      if (p.state.screen) out.push({ key: `${id}:screen`, id, name: `${p.name}'s screen`, screen: true, peer: p });
+      const watched = !p.unwatched.has("screen");
+      if (p.state.screen) out.push({ key: `${id}:screen`, id, name: `${p.name}'s screen`, screen: true, watched, peer: p });
       people.push({ key: `${id}:person`, id, name: p.name, peer: p });
     }
     out.push({ key: `${me.id}:person`, id: me.id, name: "You", mine: true });
