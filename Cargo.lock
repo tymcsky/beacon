@@ -481,7 +481,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "beacon-core"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "blake3",
  "data-encoding",
@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "beacon-desktop"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "beacon-core",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "beacon-media"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "beacon-core",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "beacon-net"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "beacon-core",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "beacon-store"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "argon2",
  "beacon-core",
