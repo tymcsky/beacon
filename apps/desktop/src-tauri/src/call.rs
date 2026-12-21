@@ -241,7 +241,15 @@ pub async fn join_call(
     });
     let call = node.join_call(server, sink).await.map_err(err)?;
     call.set_upload_limit(app.upload_limit.load(Ordering::Relaxed));
-    let (input, output, audio_error) = start_engine(&app, &call, &slot).await?;
+    // Don't stay in the call behind the UI's back if this fails: the UI
+    // would show us out while friends still see and hear us.
+    let (input, output, audio_error) = match start_engine(&app, &call, &slot).await {
+        Ok(started) => started,
+        Err(e) => {
+            node.leave_call();
+            return Err(e);
+        }
+    };
     crate::tray::set_in_call(&handle, true);
     let speaking = tauri::async_runtime::spawn(speaking_loop(handle, slot.clone()));
     let active = Active {
