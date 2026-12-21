@@ -63,4 +63,25 @@ impl Store {
         }
         Ok(out)
     }
+
+    /// Certificates of this account's devices, this one's included.
+    pub fn own_certs(&self) -> Result<Vec<DeviceCert>> {
+        let account = self.secret_key()?;
+        let device = self.device_key()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT cert FROM devices WHERE account = ?1 ORDER BY seen_at DESC LIMIT 16",
+        )?;
+        let rows = stmt.query_map([&account.public().as_bytes()[..]], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })?;
+        let mut certs = Vec::new();
+        for row in rows {
+            certs.extend(DeviceCert::from_bytes(&row?).ok());
+        }
+        certs.retain(|c| c.account == account.public() && c.device != device.public());
+        if device.public() != account.public() {
+            certs.push(DeviceCert::new(&account, &device, beacon_core::now_ms()));
+        }
+        Ok(certs)
+    }
 }

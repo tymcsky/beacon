@@ -129,6 +129,21 @@ pub(crate) fn forward(app: tauri::AppHandle, node: Node) {
                 Event::ServerPhoto { server, photo } => {
                     photos::emit_server_photo(&app, server, photo)
                 }
+                Event::AccountChanged => {
+                    app.state::<activity::Activity>()
+                        .forget_missing(&app, &node);
+                    app.emit("account:changed", ())
+                }
+                Event::ReadElsewhere { feed } => {
+                    app.state::<activity::Activity>()
+                        .on_read_elsewhere(&app, &node, feed);
+                    Ok(())
+                }
+                Event::AccountSetting { key } => {
+                    app.state::<activity::Activity>()
+                        .on_account_setting(&app, &node, &key);
+                    Ok(())
+                }
                 Event::Peers { server, online } => app.emit(
                     "chat:peers",
                     PeersDto {
