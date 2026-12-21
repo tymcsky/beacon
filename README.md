@@ -250,6 +250,14 @@ Built for low latency and low bandwidth:
 - **Video and screenshare** are captured and encoded in the webview with
   WebCodecs, preferring the GPU's H.264 encoder (`latencyMode: realtime`),
   so encoding a 1080p screen barely touches the CPU the game is using.
+  Where the GPU encodes **AV1 or H.265** (AV1 on roughly RTX 40, Arc and
+  RX 7000 and newer), Beacon uses it instead, for about a third to half
+  less bitrate at the same quality, but only if everyone else in the call
+  decodes it on their GPU: each caller tells the others which codecs it
+  decodes, and older versions count as H.264 only. When someone who can't
+  joins, that stream moves to H.264 for everyone watching it (a keyframe,
+  no interruption beyond that); it stays on H.264 until it is restarted.
+  If the GPU's AV1 or H.265 encoder fails, the stream moves to H.264 too.
   When a link can't take the full bitrate, the encoder steps down to 75% and
   then 50% of the size instead of smearing blocks at full size, and back up
   with some margin; only "sharp text" screenshares keep their size. Captured

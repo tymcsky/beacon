@@ -12,3 +12,10 @@ pub fn set_decoders(app: State<'_, CallApp>, families: Vec<String>) {
     *app.decoders.lock().unwrap() = families.clone();
     let _ = with_call(&app, |a| a.call.set_decoders(families));
 }
+
+/// The codec families everyone else in the call decodes (`None`: we are
+/// alone, or not in a call, so anything goes).
+#[tauri::command]
+pub fn common_decoders(app: State<'_, CallApp>) -> Option<Vec<String>> {
+    with_call(&app, |a| a.call.common_decoders()).unwrap_or(None)
+}
