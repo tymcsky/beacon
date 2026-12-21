@@ -806,6 +806,7 @@ pub fn run() {
             call::set_audio_devices,
             call::start_video,
             call::stop_video,
+            call::codecs::set_decoders,
             call::incoming::video_pull,
             call::outgoing::video_frames,
             call::set_low_rendition,

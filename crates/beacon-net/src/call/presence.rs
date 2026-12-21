@@ -269,6 +269,7 @@ impl CallState {
 
     /// Tells the app who is in the call, after a link came up or went down.
     pub(super) fn links_changed(&self) {
+        self.decoders_changed();
         if let Some(inner) = self.inner.upgrade() {
             inner.node().emit_presence(self.server);
         }
