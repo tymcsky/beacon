@@ -29,7 +29,7 @@ const state = {
   prefs: null, // status and notification settings (see activity.rs)
   members: new Map(), // author id -> { name, last } for the current server
   roster: null, // the current server's settings info, with join and leave records
-  avatars: new Map(), // person id -> hash of their profile photo in the media store
+  avatars: new Map(), // person or server id -> hash of its photo in the media store
   view: localStorage.getItem("beacon.view") === "call" ? "call" : "chat", // what the main area shows
   // Servers whose text chat / call entries are shown in the sidebar.
   expanded: new Set(JSON.parse(localStorage.getItem("beacon.expanded") || "[]")),
@@ -56,9 +56,9 @@ function showError(e) {
   showError.timer = setTimeout(() => (el.hidden = true), 6000);
 }
 
-async function call(cmd, args) {
+async function call(cmd, args, options) {
   try {
-    return await invoke(cmd, args);
+    return await invoke(cmd, args, options);
   } catch (e) {
     showError(e);
     throw e;
@@ -970,6 +970,7 @@ function renderSettings(info) {
   const s = currentServer();
   if (s) s.owned = info.can_delete;
   avatar($("ss-avatar"), info.id, info.name);
+  renderServerPhotoField(info);
   $("ss-name").textContent = info.name;
   const creator = info.members.find((m) => m.id === info.creator_id);
   $("ss-creator").textContent = info.legacy
@@ -1224,41 +1225,6 @@ $("name-form").addEventListener("submit", (e) => {
   $("name-dialog").close();
 });
 
-// ---- profile photo ----
-
-function renderPhotoField() {
-  avatar($("photo-preview"), state.me?.id ?? "", state.me?.name ?? "");
-  const has = state.avatars.has(state.me?.id);
-  $("photo-pick").textContent = has ? "Change photo" : "Upload photo";
-  $("photo-remove").hidden = !has;
-}
-
-$("photo-pick").addEventListener("click", () => $("photo-input").click());
-
-$("photo-input").addEventListener("change", safe(async (e) => {
-  const file = e.target.files?.[0];
-  e.target.value = "";
-  if (!file) return;
-  const pick = $("photo-pick");
-  pick.disabled = true;
-  pick.textContent = "Saving…";
-  try {
-    // Rust decodes, crops and re-encodes it; nothing else from the file
-    // leaves this device.
-    const hash = await call("set_avatar", new Uint8Array(await file.arrayBuffer()));
-    setAvatar(state.me.id, hash);
-  } finally {
-    pick.disabled = false;
-    renderPhotoField();
-  }
-}));
-
-$("photo-remove").addEventListener("click", safe(async () => {
-  await call("clear_avatar");
-  setAvatar(state.me.id, null);
-  renderPhotoField();
-}));
-
 // ---- status and notifications ----
 
 async function savePrefs(change) {
@@ -1335,11 +1301,6 @@ setInterval(() => {
 }, 60000);
 
 // ---- events from the node ----
-
-listen("profile:photo", ({ payload }) => {
-  setAvatar(payload.id, payload.hash);
-  if (payload.id === state.me?.id) renderPhotoField();
-});
 
 listen("chat:message", async ({ payload: m }) => {
   if (!state.servers.some((s) => s.id === m.server_id)) {

@@ -409,6 +409,14 @@ impl Node {
         cache.iter().find(|p| p.url == url).cloned()
     }
 
+    /// Lets go of a blob kept for `server`, so the media store can delete
+    /// it if nothing else keeps it.
+    pub(crate) async fn drop_media(&self, server: ServerId, h: BlobHash) {
+        if let Err(err) = self.media().store.tags().delete(tag(server, h)).await {
+            debug!(%server, "could not drop a media tag: {err}");
+        }
+    }
+
     /// Checks that `server` is a server we are in or one of our
     /// conversations.
     fn check_server(&self, server: ServerId) -> Result<()> {

@@ -4,8 +4,9 @@
 //! hears about new messages and peers through the `chat:message` and
 //! `chat:peers` events, and about servers their owner deleted through
 //! `server:deleted`. Calls are in [`call`], with `call:*` events.
-//! Photos, GIFs, videos and link previews are in [`media`]. Profile photos
-//! are set with [`set_avatar`] and change with `profile:photo` events.
+//! Photos, GIFs, videos and link previews are in [`media`]. Profile and
+//! server photos are in [`photos`], with `profile:photo` and `server:photo`
+//! events.
 //! Direct messages use the same `messages` and `send_message` commands with
 //! a conversation's id in place of a server's; conversations are listed by
 //! [`list_dms`], and `dm:delivered` says when the other person got ours.
@@ -23,6 +24,7 @@ mod identity;
 mod logs;
 mod media;
 mod overlay;
+mod photos;
 mod presence;
 mod ptt;
 mod tray;
@@ -49,14 +51,6 @@ struct Me {
     name: String,
     /// Our profile photo's hash in the media store, if set.
     avatar: Option<String>,
-}
-
-/// Someone's profile photo: a checked, re-encoded JPEG in the media store,
-/// shown through the `beacon-media` scheme. `hash` is `None` once removed.
-#[derive(Serialize, Clone)]
-struct AvatarDto {
-    id: String,
-    hash: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -257,36 +251,6 @@ fn whoami(node: State<'_, Node>) -> CmdResult<Me> {
         name: node.display_name().map_err(err)?,
         avatar: node.my_avatar().map_err(err)?.map(|h| h.to_string()),
     })
-}
-
-/// Sets our profile photo from a picked file (the raw body). Returns the
-/// hash of the cleaned-up copy everyone will see.
-#[tauri::command]
-async fn set_avatar(node: State<'_, Node>, request: tauri::ipc::Request<'_>) -> CmdResult<String> {
-    let tauri::ipc::InvokeBody::Raw(body) = request.body() else {
-        return Err("expected a binary body".into());
-    };
-    let h = node.set_avatar(body.clone().into()).await.map_err(err)?;
-    Ok(h.to_string())
-}
-
-#[tauri::command]
-async fn clear_avatar(node: State<'_, Node>) -> CmdResult<()> {
-    node.clear_avatar().await.map_err(err)
-}
-
-/// Every profile photo this device has, ours included.
-#[tauri::command]
-fn avatars(node: State<'_, Node>) -> CmdResult<Vec<AvatarDto>> {
-    Ok(node
-        .avatars()
-        .map_err(err)?
-        .into_iter()
-        .map(|(id, h)| AvatarDto {
-            id: id.to_string(),
-            hash: Some(h.to_string()),
-        })
-        .collect())
 }
 
 #[tauri::command]
@@ -631,13 +595,10 @@ fn forward_events(app: tauri::AppHandle, node: Node) {
                         },
                     )
                 }
-                Event::Avatar { peer, photo } => app.emit(
-                    "profile:photo",
-                    AvatarDto {
-                        id: peer.to_string(),
-                        hash: photo.map(|h| h.to_string()),
-                    },
-                ),
+                Event::Avatar { peer, photo } => photos::emit_avatar(&app, peer, photo),
+                Event::ServerPhoto { server, photo } => {
+                    photos::emit_server_photo(&app, server, photo)
+                }
                 Event::Peers { server, online } => app.emit(
                     "chat:peers",
                     PeersDto {
@@ -790,9 +751,12 @@ pub fn run() {
             call::soundboard::play_sound,
             call::soundboard::prefetch_sounds,
             call::soundboard::set_soundboard_volume,
-            set_avatar,
-            clear_avatar,
-            avatars,
+            photos::set_avatar,
+            photos::clear_avatar,
+            photos::avatars,
+            photos::set_server_photo,
+            photos::clear_server_photo,
+            photos::server_photos,
             list_servers,
             create_server,
             join_server,
