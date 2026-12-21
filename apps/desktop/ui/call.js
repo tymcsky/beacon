@@ -18,21 +18,6 @@ const CallUI = (() => {
 
   const st = CallState;
 
-  // ---- helpers ----
-
-  function icon(name, cls = "") {
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("class", "icon " + cls);
-    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
-    use.setAttribute("href", "#i-" + name);
-    svg.append(use);
-    return svg;
-  }
-
-  function setIcon(btn, name) {
-    btn.querySelector("use").setAttribute("href", "#i-" + name);
-  }
-
   const videoSupported = typeof VideoEncoder !== "undefined" && typeof VideoDecoder !== "undefined";
 
   // ---- receiving video ----
@@ -79,7 +64,7 @@ const CallUI = (() => {
     const full = document.createElement("button");
     full.title = "Full screen";
     full.setAttribute("aria-label", "Full screen");
-    full.append(icon("expand"));
+    full.append(svgIcon("expand"));
     full.addEventListener("click", () => toggleFullscreen(el));
     actions.append(full);
     if (!mine) {
@@ -101,7 +86,7 @@ const CallUI = (() => {
       wrap.append(vol);
       const mute = document.createElement("button");
       mute.className = "local-mute";
-      mute.append(icon("volume"));
+      mute.append(svgIcon("volume"));
       mute.addEventListener("click", () => setPeerVolume(id, { muted: !peerVolume(id, kind).muted }, kind));
       actions.append(wrap, mute);
     }
@@ -109,7 +94,7 @@ const CallUI = (() => {
       const stop = document.createElement("button");
       stop.title = "Stop watching";
       stop.setAttribute("aria-label", "Stop watching");
-      stop.append(icon("eye-off"));
+      stop.append(svgIcon("eye-off"));
       stop.addEventListener("click", () => setWatch(id, "screen", false));
       actions.append(stop);
     }
@@ -117,7 +102,7 @@ const CallUI = (() => {
     back.className = "unfocus";
     back.title = "Back to grid (Esc)";
     back.setAttribute("aria-label", "Back to grid");
-    back.append(icon("grid"));
+    back.append(svgIcon("grid"));
     back.addEventListener("click", () => layoutUI.setFocus(null));
     actions.prepend(back);
     el.append(actions);
@@ -239,9 +224,9 @@ const CallUI = (() => {
     el.dataset.label = key;
     const label = el.querySelector(".tile-label");
     label.replaceChildren();
-    if (muted) label.append(icon("mic-off", "muted"));
+    if (muted) label.append(svgIcon("mic-off", "muted"));
     if (localMuted) {
-      const i = icon("volume-off", "local-muted");
+      const i = svgIcon("volume-off", "local-muted");
       label.append(i);
     }
     label.append(name);
