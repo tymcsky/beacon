@@ -247,12 +247,12 @@ function renderServers() {
 function renderDms(list) {
   const label = document.createElement("div");
   label.className = "section-label dm-label";
-  label.textContent = "Direct messages";
+  label.append("Direct messages", NewMessage.button());
   list.append(label);
   if (!state.dms.length) {
     const hint = document.createElement("p");
     hint.className = "dm-hint";
-    hint.textContent = "Message someone from a Beacon's member list.";
+    hint.textContent = "No conversations yet. Press + or Ctrl+K to message someone.";
     list.append(hint);
     return;
   }
