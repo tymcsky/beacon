@@ -407,7 +407,7 @@ function renderHeader() {
   $("dm-note").hidden = true;
   $("dm-locked").hidden = true;
   const s = currentServer();
-  $("server-name").textContent = s ? s.name : "Welcome to Beacon";
+  $("server-name").textContent = s ? s.name : "";
   avatar($("server-avatar"), s?.id ?? "", s?.name ?? "");
   $("server-avatar").hidden = !s;
   const online = $("online");
