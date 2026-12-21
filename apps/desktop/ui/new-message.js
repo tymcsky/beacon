@@ -23,8 +23,8 @@ const NewMessage = (() => {
 
   if (typeof document === "undefined") return { match, subLine };
 
-  const dialog = document.getElementById("new-message");
-  const input = document.getElementById("new-message-search");
+  const dialog = /** @type {HTMLDialogElement} */ (document.getElementById("new-message"));
+  const input = /** @type {HTMLInputElement} */ (document.getElementById("new-message-search"));
   const list = document.getElementById("new-message-list");
   let people = [];
   let shown = [];

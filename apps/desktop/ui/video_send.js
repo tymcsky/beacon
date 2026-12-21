@@ -24,6 +24,7 @@ const VideoSend = (() => {
 
   // Set by call.js: whether we're in a call, and what to do with the media
   // state Rust returns after a track starts or stops (none if we just left).
+  /** @type {{ inCall: () => boolean, onState: (state: any) => void }} */
   let hooks = { inCall: () => false, onState: () => {} };
 
   const local = { camera: null, screen: null };
@@ -287,6 +288,7 @@ const VideoSend = (() => {
   // Temporal layers let a weak link get half the frames instead of a
   // stalled stream, at no cost to the others.
   // `h264Only`: the GPU's AV1 or H.265 encoder failed on this track.
+  /** @param {{ width: number, height: number, fps: number, maxBitrate: number, hint?: string, h264Only?: boolean }} opts */
   function pickConfig({ width, height, fps, maxBitrate, hint, h264Only }) {
     const families = h264Only ? H264_FAMILIES.filter((f) => VideoCodecs.allows(allowed, f)) : allowed;
     return VideoCodecs.pickEncoderConfig({
@@ -430,7 +432,7 @@ const VideoSend = (() => {
       const reader = new MediaStreamTrackProcessor({ track: t.track }).readable.getReader();
       t.reader = reader;
       while (!t.stopped) {
-        const { value, done } = await reader.read().catch(() => ({ done: true }));
+        const { value, done } = await reader.read().catch(() => ({ done: true, value: undefined }));
         if (done) break;
         encode(value);
       }

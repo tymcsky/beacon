@@ -1,0 +1,115 @@
+/* The call: lobby, stage and tiles, the connection badge and call stats.
+   Where tiles sit is in call-layout.css. */
+
+/* ---- stage: the server's call ---- */
+
+.stage { grid-area: stage; min-width: 0; min-height: 0; background: var(--bg-1); display: flex; flex-direction: column; }
+.stage > .call { flex: 1; min-height: 0; }
+
+.lobby {
+  display: flex; align-items: center; justify-content: center;
+  flex: 1; padding: 32px; text-align: center;
+}
+.lobby-body { width: 100%; max-width: 440px; display: flex; flex-direction: column; align-items: center; }
+.lobby h2 { font-size: 20px; font-weight: 600; letter-spacing: -0.01em; line-height: 1.3; }
+.lobby-sub { color: var(--text-2); margin-top: 4px; font-size: 13.5px; }
+.lobby-actions { display: flex; align-items: center; gap: 8px; margin-top: 20px; }
+.lobby-actions .btn { height: 36px; }
+#join-call { padding: 0 20px; }
+#lobby-settings { padding: 0 12px; font-size: 13px; font-weight: 500; }
+
+/* Who's in the call, as avatars with names; an empty seat when nobody is. */
+.lobby-people { display: flex; justify-content: center; gap: 14px; margin-bottom: 20px; }
+.lobby-person { display: flex; flex-direction: column; align-items: center; gap: 6px; width: 64px; }
+.lobby-person .avatar { width: 48px; height: 48px; font-size: 15px; }
+.lobby-person span:last-child {
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; color: var(--text-2);
+}
+.lobby-person.more .count {
+  width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center;
+  background: var(--bg-3); color: var(--text-2); font-size: 13px; font-weight: 600;
+}
+.lobby-empty {
+  width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center;
+  border: 1px dashed var(--bg-4); color: var(--text-3);
+}
+
+.call { height: 100%; display: flex; flex-direction: column; gap: 14px; padding: 16px; background: var(--bg-deep); }
+/* Tiles: video or avatar per person. The grid they sit in is in call-layout.css. */
+.tile {
+  --hue: 24;
+  position: relative; overflow: hidden; display: grid; place-items: center;
+  min-height: 120px; border-radius: var(--r-lg); background: var(--bg-2);
+  border: 2px solid transparent; transition: border-color 0.15s;
+}
+.tile.speaking { border-color: var(--green); }
+.tile.screen { background: #000; }
+.tile video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.tile.screen video { object-fit: contain; }
+.tile .avatar { width: 72px; height: 72px; font-size: 24px; }
+.tile canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.tile.cam canvas, .tile.cam video { object-fit: cover; }
+.tile video.mirror { transform: scaleX(-1); }
+.tile.has-video .avatar { display: none; }
+/* Camera off with a profile photo: the photo, bigger, over a dimmed and
+   blurred copy of itself. */
+.tile.has-photo:not(.has-video)::before {
+  content: ""; position: absolute; inset: -40px; background: var(--photo) center / cover;
+  filter: blur(36px) saturate(0.9); opacity: 0.32;
+}
+.tile.has-photo .avatar { position: relative; width: 96px; height: 96px; }
+.tile-strip .tile.has-photo .avatar { width: 52px; height: 52px; }
+.tiles .tile.focus.has-photo .avatar { width: 136px; height: 136px; }
+.tile:not(.has-video) canvas, .tile:not(.has-video) video { display: none; }
+.tile-label .icon.muted { color: var(--red); }
+.tile-label .icon.local-muted { color: var(--text-2); }
+.tile-actions .vol-wrap {
+  display: flex; align-items: center; height: 32px; padding: 0 10px; border-radius: var(--r-sm);
+  background: rgba(0, 0, 0, 0.6); backdrop-filter: blur(6px);
+}
+.tile-actions .vol { width: 96px; accent-color: var(--accent); }
+.tile-actions button.on { color: var(--red); }
+.tile-label .relay { display: inline-flex; align-items: center; gap: 3px; color: var(--amber); font-weight: 500; }
+.tile-label .relay .icon { color: var(--amber); }
+.tile-actions {
+  position: absolute; right: 10px; top: 10px; display: flex; gap: 6px;
+  opacity: 0; transition: opacity 0.15s;
+}
+.tile:hover .tile-actions, .tile:focus-visible .tile-actions, .tile-actions:focus-within { opacity: 1; }
+.tile-actions button {
+  display: grid; place-items: center; width: 32px; height: 32px; border-radius: var(--r-sm);
+  background: rgba(0, 0, 0, 0.6); color: var(--text); backdrop-filter: blur(6px);
+}
+.tile-actions button:hover { background: rgba(0, 0, 0, 0.8); }
+.tile-paused {
+  position: absolute; inset: 0; display: grid; place-items: center; gap: 8px;
+  color: var(--text-2); font-size: 13.5px; background: var(--bg-2); cursor: pointer;
+}
+.tile:fullscreen { border: 0; border-radius: 0; }
+
+/* Connection badge on a friend's tile: signal bars colored by link
+   quality, and whether the link is direct or through a relay. */
+.tile-label .link-q {
+  display: inline-flex; align-items: center; gap: 5px; margin-left: 2px; padding: 0;
+  background: none; border: 0; font: inherit; font-weight: 500; font-size: 11.5px;
+  color: var(--text-2); cursor: pointer;
+}
+.tile-label .link-q:hover { color: var(--text); }
+.tile-label .link-q.relayed { color: var(--amber); }
+.link-q .bars { display: inline-flex; align-items: flex-end; gap: 1.5px; height: 11px; }
+.link-q .bars i { display: block; width: 3px; border-radius: 1px; background: currentColor; opacity: 0.3; }
+.link-q .bars i:nth-child(1) { height: 4px; }
+.link-q .bars i:nth-child(2) { height: 7px; }
+.link-q .bars i:nth-child(3) { height: 11px; }
+.link-q.good .bars i { background: var(--green); opacity: 1; }
+.link-q.fair .bars i:nth-child(-n+2) { background: var(--amber); opacity: 1; }
+.link-q.poor .bars i:nth-child(1) { background: var(--red); opacity: 1; }
+.tile-strip .tile-label .link-q { font-size: 0; gap: 0; }
+/* Call stats overlay, shown on every friend's tile when turned on. */
+.tile-stats {
+  position: absolute; left: 10px; top: 10px; max-width: calc(100% - 20px);
+  padding: 6px 9px; border-radius: var(--r-sm); background: rgba(0, 0, 0, 0.66); backdrop-filter: blur(6px);
+  font-size: 11.5px; line-height: 1.45; color: #e8e8ea; font-variant-numeric: tabular-nums; pointer-events: none;
+}
+.tile-strip .tile-stats { display: none; }

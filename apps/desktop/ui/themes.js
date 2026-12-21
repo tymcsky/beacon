@@ -66,12 +66,12 @@
     render(picker);
     // Applies and saves right away, like the device pickers below it.
     picker.addEventListener("click", (e) => {
-      const b = e.target.closest(".theme-swatch");
+      const b = /** @type {HTMLElement | null} */ (/** @type {Element} */ (e.target).closest(".theme-swatch"));
       if (!b) return;
       current = apply(b.dataset.theme);
       if (current === "ember") localStorage.removeItem(KEY);
       else localStorage.setItem(KEY, current);
-      for (const s of picker.children) s.setAttribute("aria-checked", String(s.dataset.theme === current));
+      for (const s of /** @type {HTMLCollectionOf<HTMLElement>} */ (picker.children)) s.setAttribute("aria-checked", String(s.dataset.theme === current));
     });
   });
 })();

@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Beacon</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="sidebar.css" />
+  <link rel="stylesheet" href="feed.css" />
+  <link rel="stylesheet" href="call.css" />
   <link rel="stylesheet" href="call-layout.css" />
   <link rel="stylesheet" href="soundboard.css" />
   <link rel="stylesheet" href="new-message.css" />
@@ -213,7 +216,7 @@
           <button class="ctrl" data-ctrl="screen" title="Share your screen" aria-label="Share screen"><svg class="icon"><use href="#i-screen"/></svg></button>
           <button class="ctrl" data-ctrl="layout" id="layout-toggle" title="Layout" aria-label="Layout" aria-expanded="false"><svg class="icon"><use href="#i-layout"/></svg></button>
           <button class="ctrl" data-ctrl="sounds" id="sb-toggle" title="Soundboard" aria-label="Soundboard" aria-expanded="false"><svg class="icon"><use href="#i-sounds"/></svg></button>
-          <button class="ctrl" data-ctrl="settings" title="Settings: mic, speakers, camera" aria-label="Settings"><svg class="icon"><use href="#i-gear"/></svg></button>
+          <button class="ctrl" data-ctrl="settings" title="Voice and video settings" aria-label="Voice and video settings"><svg class="icon"><use href="#i-gear"/></svg></button>
           <button class="ctrl hangup" data-ctrl="leave" title="Leave call" aria-label="Leave call"><svg class="icon"><use href="#i-phone-off"/></svg></button>
         </div>
       </div>
@@ -342,8 +345,8 @@
     </label>
     <textarea id="invite-ticket" rows="5" readonly></textarea>
     <div class="row">
-      <button id="copy-invite" class="btn primary">Copy</button>
       <button class="btn ghost" data-close>Done</button>
+      <button id="copy-invite" class="btn primary">Copy</button>
     </div>
   </dialog>
 
@@ -572,8 +575,8 @@
         <button type="button" class="link-btn" id="backup-reveal">Show in folder</button>
       </div>
       <div class="row">
-        <button type="submit" class="btn primary" id="backup-go">Save backup</button>
         <button type="button" class="btn ghost" data-close>Close</button>
+        <button type="submit" class="btn primary" id="backup-go">Save backup</button>
       </div>
     </form>
   </dialog>
@@ -594,8 +597,8 @@
       </label>
       <p class="muted small">This PC becomes the account the code is from. The identity here now is replaced, so back it up first if you want to keep it. Beacon restarts afterwards.</p>
       <div class="row">
-        <button type="submit" class="btn danger" id="link-go" disabled>Link and restart</button>
         <button type="button" class="btn ghost" data-close>Close</button>
+        <button type="submit" class="btn danger" id="link-go" disabled>Link and restart</button>
       </div>
     </form>
   </dialog>
@@ -614,8 +617,8 @@
       </label>
       <p class="warn small">The identity on this PC now is replaced. Back it up first if you want to keep it.</p>
       <div class="row">
-        <button type="submit" class="btn danger" id="restore-go" disabled>Restore and restart</button>
         <button type="button" class="btn ghost" data-close>Cancel</button>
+        <button type="submit" class="btn danger" id="restore-go" disabled>Restore and restart</button>
       </div>
     </form>
   </dialog>
@@ -651,8 +654,8 @@
       </label>
       <p class="muted small" id="share-note"></p>
       <div class="row">
-        <button type="submit" class="btn primary" id="share-go">Choose what to share</button>
         <button type="button" class="btn ghost" data-close>Cancel</button>
+        <button type="submit" class="btn primary" id="share-go">Choose what to share</button>
       </div>
     </form>
   </dialog>
@@ -704,8 +707,8 @@
     <h2 id="confirm-title"></h2>
     <p class="muted" id="confirm-text"></p>
     <div class="row">
-      <button id="confirm-ok" class="btn danger"></button>
       <button class="btn ghost" data-close>Cancel</button>
+      <button id="confirm-ok" class="btn danger"></button>
     </div>
   </dialog>
 
@@ -713,8 +716,8 @@
     <h2>Leave <span id="leave-name"></span>?</h2>
     <p class="muted">Its history is deleted from this device, and friends see that you left. They keep their copies, and you can rejoin with an invite.</p>
     <div class="row">
-      <button id="confirm-leave" class="btn danger">Leave</button>
       <button class="btn ghost" data-close>Cancel</button>
+      <button id="confirm-leave" class="btn danger">Leave</button>
     </div>
   </dialog>
 
@@ -722,8 +725,8 @@
     <h2>Delete <span id="delete-name"></span>?</h2>
     <p class="muted">This deletes the Beacon and its chat history for everyone in it, not just you. Friends who are offline right now lose it the next time they connect. This can't be undone.</p>
     <div class="row">
-      <button id="confirm-delete" class="btn danger">Delete for everyone</button>
       <button class="btn ghost" data-close>Cancel</button>
+      <button id="confirm-delete" class="btn danger">Delete for everyone</button>
     </div>
   </dialog>
 
@@ -732,8 +735,8 @@
     <h2>Delete your conversation with <span id="close-dm-name"></span>?</h2>
     <p class="muted">It is deleted from this device only. They keep their copy, and if they message you again it comes back, history included.</p>
     <div class="row">
-      <button id="confirm-close-dm" class="btn danger">Delete</button>
       <button class="btn ghost" data-close>Cancel</button>
+      <button id="confirm-close-dm" class="btn danger">Delete</button>
     </div>
   </dialog>
 
@@ -756,8 +759,19 @@
   <!-- Before main.js, which puts its button in the sidebar. -->
   <script src="new-message.js"></script>
   <script src="main.js"></script>
+  <script src="avatars.js"></script>
+  <script src="sidebar.js"></script>
+  <script src="feed.js"></script>
+  <script src="members.js"></script>
+  <script src="server-dialogs.js"></script>
+  <script src="server-settings.js"></script>
+  <script src="settings.js"></script>
+  <script src="node-events.js"></script>
+  <script src="updates.js"></script>
   <script src="window-controls.js"></script>
   <script src="media.js"></script>
+  <script src="media-composer.js"></script>
+  <script src="chat-panel.js"></script>
   <script src="chat.js"></script>
   <script src="log.js"></script>
   <script src="video_outbox.js"></script>
@@ -768,6 +782,13 @@
   <script src="call-layout-drag.js"></script>
   <script src="call-layout-menu.js"></script>
   <script src="call-layout.js"></script>
+  <script src="call-state.js"></script>
+  <script src="call-share.js"></script>
+  <script src="call-tile-label.js"></script>
+  <script src="call-sizes.js"></script>
+  <script src="call-devices.js"></script>
+  <script src="call-overlay.js"></script>
+  <script src="call-ptt.js"></script>
   <script src="call.js"></script>
   <script src="soundboard.js"></script>
   <script src="call-autohide.js"></script>

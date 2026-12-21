@@ -1,0 +1,19 @@
+{
+  // Type checks the UI scripts in ui/ with `npm run typecheck`.
+  // Nothing is compiled: the app still loads these .js files as they are.
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "target": "es2022",
+    "lib": ["es2022", "dom", "dom.iterable"],
+    "strict": false,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "skipLibCheck": true
+  },
+  "include": ["ui/*.js", "types/*.d.ts"],
+  // The overlay is its own page with its own globals: see tsconfig.overlay.json.
+  "exclude": ["ui/overlay.js"]
+}
