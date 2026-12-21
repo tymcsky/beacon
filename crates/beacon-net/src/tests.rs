@@ -2179,3 +2179,38 @@ async fn sync_requests_with_one_peer_share_a_connection() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+
+/// After leaving a server, nothing more from it is taken in, though its
+/// topic stays up a few seconds to pass on the leave. Statuses, call
+/// presence and neighbor counts for the left server used to come back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_left_server_is_not_heard_from_again() {
+    use beacon_core::Availability;
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let left = a.create_server("left").await.unwrap();
+    let kept = a.create_server("kept").await.unwrap();
+    let mut b_rx = b.subscribe();
+    for server in [&left, &kept] {
+        b.join(&a.ticket(server.id).unwrap().to_string())
+            .await
+            .unwrap();
+        wait_online(&mut b_rx, server.id).await;
+    }
+
+    b.leave(left.id).await.unwrap();
+    // Alice announces on both servers; once Bob hears it on the one he
+    // kept, he has had the chance to hear it on the one he left.
+    a.set_status(Some(Availability::Online), None).await;
+    let online = PeerStatus {
+        availability: Availability::Online,
+        game: None,
+    };
+    wait_status(&mut b_rx, kept.id, a.id(), Some(&online)).await;
+    assert!(b.statuses(left.id).is_empty());
+    assert_eq!(b.online_peers(left.id), 0);
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
