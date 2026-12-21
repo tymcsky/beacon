@@ -197,6 +197,7 @@ const Soundboard = (() => {
     if (!file) return;
     try {
       const samples = await decode(file);
+      stopPreview();
       picked = { samples };
       $("sb-name").value = file.name.replace(/\.[^.]+$/, "").slice(0, 32);
       const seconds = samples.length / SAMPLE_RATE;
@@ -211,8 +212,51 @@ const Soundboard = (() => {
   }
 
   function closeForm() {
+    stopPreview();
     picked = null;
     form.hidden = true;
+  }
+
+  // ---- listening before adding ----
+  //
+  // Played here in the webview, only for us: nobody in the call hears it,
+  // and it works outside a call too.
+
+  let preview = null; // { ctx, src } while playing
+
+  function stopPreview() {
+    if (!preview) return;
+    preview.src.onended = null;
+    preview.ctx.close();
+    preview = null;
+    setPreviewIcon(false);
+  }
+
+  function setPreviewIcon(playing) {
+    const btn = $("sb-preview");
+    btn.querySelector("use").setAttribute("href", playing ? "#i-stop" : "#i-play");
+    btn.setAttribute("aria-pressed", String(playing));
+    btn.title = playing ? "Stop" : "Listen to it (only you hear this)";
+  }
+
+  function togglePreview() {
+    if (preview) {
+      stopPreview();
+      return;
+    }
+    if (!picked) return;
+    const ctx = new AudioContext({ sampleRate: SAMPLE_RATE });
+    const buffer = ctx.createBuffer(1, picked.samples.length, SAMPLE_RATE);
+    buffer.copyToChannel(picked.samples, 0);
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    const gain = ctx.createGain();
+    gain.gain.value = settings.muted ? 0 : settings.volume;
+    src.connect(gain).connect(ctx.destination);
+    src.onended = stopPreview;
+    src.start();
+    preview = { ctx, src };
+    setPreviewIcon(true);
   }
 
   async function save(e) {
@@ -273,6 +317,7 @@ const Soundboard = (() => {
   fileInput.addEventListener("change", onPicked);
   form.addEventListener("submit", save);
   $("sb-add-cancel").addEventListener("click", closeForm);
+  $("sb-preview").addEventListener("click", togglePreview);
 
   document.addEventListener("keydown", (e) => {
     if (panel.hidden || e.ctrlKey || e.altKey || e.metaKey) return;
