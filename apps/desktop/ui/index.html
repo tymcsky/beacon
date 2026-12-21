@@ -68,7 +68,7 @@
         <span class="brand-name">BEACON</span>
       </div>
       <button id="add-server" class="btn primary wide">
-        <svg class="icon"><use href="#i-plus"/></svg> New beacon
+        <svg class="icon"><use href="#i-plus"/></svg> New Beacon
       </button>
       <div class="section-label">Beacons</div>
       <nav id="server-list" class="server-list"></nav>
@@ -221,9 +221,9 @@
     <section class="feed" aria-label="Text feed">
       <div id="empty" class="empty">
         <svg class="empty-mark" aria-hidden="true"><use href="#i-logo"/></svg>
-        <h2>Light up a beacon</h2>
+        <h2>Light up a Beacon</h2>
         <p>Create one for your group, or paste an invite from a friend.</p>
-        <button id="empty-add" class="btn primary">Create or join a beacon</button>
+        <button id="empty-add" class="btn primary">Create or join a Beacon</button>
       </div>
       <ol class="messages" id="messages" aria-live="polite"></ol>
       <div id="dm-note" class="dm-note" role="status" hidden></div>
@@ -264,7 +264,7 @@
     <aside class="members" id="members" aria-label="Members">
       <div class="section-label" id="members-online"></div>
       <ul id="member-list" class="member-list"></ul>
-      <p class="members-note">Everyone in this beacon, online first.</p>
+      <p class="members-note">Everyone in this Beacon, online first.</p>
     </aside>
     <!-- What you can do with a member, opened by clicking them. -->
     <div id="member-menu" class="menu member-menu" role="menu" hidden>
@@ -282,8 +282,8 @@
         <input id="search-input" type="search" placeholder="Search messages" aria-label="Search messages" autocomplete="off" maxlength="200" />
       </form>
       <div id="search-scope" class="search-scope" role="radiogroup" aria-label="Where to search">
-        <button type="button" role="radio" data-scope="server" aria-checked="true">This beacon</button>
-        <button type="button" role="radio" data-scope="all" aria-checked="false">All beacons</button>
+        <button type="button" role="radio" data-scope="server" aria-checked="true">This Beacon</button>
+        <button type="button" role="radio" data-scope="all" aria-checked="false">All Beacons</button>
       </div>
       <p id="search-help" class="side-help">Try <code>from:name</code>, <code>has:image</code>, <code>has:link</code> or <code>is:pinned</code>.</p>
       <ol id="side-results" class="side-results"></ol>
@@ -297,7 +297,7 @@
 
   <dialog id="add-dialog">
     <form method="dialog" id="create-form">
-      <h2>Create a beacon</h2>
+      <h2>Create a Beacon</h2>
       <p class="muted">One text feed and one call for your group.</p>
       <input id="create-name" placeholder="Beacon name" maxlength="64" required />
       <button type="submit" class="btn primary">Create</button>
@@ -492,7 +492,7 @@
           </label>
           <label class="check">
             <input type="checkbox" id="pref-messages" />
-            <span>Every message<span class="muted"> · in every beacon</span></span>
+            <span>Every message<span class="muted"> · in every Beacon</span></span>
           </label>
           <label class="check">
             <input type="checkbox" id="pref-dms" />
@@ -541,7 +541,7 @@
   <dialog id="backup-dialog" class="settings">
     <form method="dialog" id="backup-form">
       <h2>Back up your identity</h2>
-      <p class="muted small">Saves a small file with your key, name and beacon list to your Downloads folder. Your chat history isn't in it: it syncs back from friends once you're in again.</p>
+      <p class="muted small">Saves a small file with your key, name and Beacon list to your Downloads folder. Your chat history isn't in it: it syncs back from friends once you're in again.</p>
       <label class="field">Password (recommended)
         <input type="password" id="backup-pass" autocomplete="new-password" />
       </label>
@@ -563,7 +563,7 @@
   <dialog id="link-dialog" class="settings">
     <form method="dialog" id="link-form">
       <h2>Use Beacon on another PC</h2>
-      <p class="muted small"><b>On the PC you're adding:</b> open Settings &gt; App &amp; updates &gt; Link another PC and paste this code. It becomes you, with your beacons, and both PCs can be online at once.</p>
+      <p class="muted small"><b>On the PC you're adding:</b> open Settings &gt; App &amp; updates &gt; Link another PC and paste this code. It becomes you, with your Beacons, and both PCs can be online at once.</p>
       <textarea id="link-code" rows="3" readonly placeholder="Making a code…"></textarea>
       <div class="photo-actions">
         <button type="button" id="link-copy" class="btn sm" disabled>Copy code</button>
@@ -659,14 +659,14 @@
     <div class="settings-section">Leave or delete</div>
     <div class="ss-action">
       <div>
-        <div class="ss-action-title">Leave beacon</div>
+        <div class="ss-action-title">Leave Beacon</div>
         <p class="muted small">Removes it and its history from this device. Friends see that you left, and you can come back with an invite.</p>
       </div>
       <button type="button" id="ss-leave" class="btn sm danger-outline">Leave</button>
     </div>
     <div class="ss-action" id="ss-delete-row" hidden>
       <div>
-        <div class="ss-action-title">Delete beacon</div>
+        <div class="ss-action-title">Delete Beacon</div>
         <p class="muted small" id="ss-delete-why">Deletes it and its history for everyone. Friends who are offline lose it the next time they connect. This can't be undone.</p>
       </div>
       <button type="button" id="ss-delete" class="btn sm danger">Delete</button>
@@ -697,7 +697,7 @@
 
   <dialog id="delete-dialog">
     <h2>Delete <span id="delete-name"></span>?</h2>
-    <p class="muted">This deletes the beacon and its chat history for everyone in it, not just you. Friends who are offline right now lose it the next time they connect. This can't be undone.</p>
+    <p class="muted">This deletes the Beacon and its chat history for everyone in it, not just you. Friends who are offline right now lose it the next time they connect. This can't be undone.</p>
     <div class="row">
       <button id="confirm-delete" class="btn danger">Delete for everyone</button>
       <button class="btn ghost" data-close>Cancel</button>
