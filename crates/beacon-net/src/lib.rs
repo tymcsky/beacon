@@ -50,6 +50,7 @@ use tracing::{debug, warn};
 pub mod avatar;
 pub mod call;
 pub mod chat;
+mod coalesce;
 mod congestion;
 pub mod devices;
 pub mod dm;
@@ -59,6 +60,7 @@ pub mod people;
 mod preview;
 mod server_photo;
 mod soundboard;
+mod sync;
 pub use beacon_store::{Dm, FeedMessage, MessageState, Reaction, RosterEntry, Standing};
 pub mod status;
 pub use call::{
@@ -71,17 +73,11 @@ pub use event::Event;
 pub use media::{MEDIA_ALPN, MediaProgress};
 pub use people::Person;
 pub use status::PeerStatus;
+pub use sync::SYNC_ALPN;
+use sync::{SyncHandler, spawn_sync};
 
-/// ALPN of the history sync protocol.
-pub const SYNC_ALPN: &[u8] = b"beacon/chat-sync/0";
 /// Largest gossip message. A full-size message body fits with room to spare.
 const MAX_GOSSIP_MESSAGE: usize = 64 * 1024;
-/// Largest sync request (a version vector) we accept.
-const MAX_SYNC_REQUEST: usize = 64 * 1024;
-/// Largest sync response (history) we accept.
-const MAX_SYNC_RESPONSE: usize = 64 * 1024 * 1024;
-/// How long a sync answer waits for the requester to hang up.
-const SYNC_LINGER: Duration = Duration::from_secs(60);
 /// How often a topic re-syncs with its neighbors, to heal anything gossip
 /// dropped.
 const RESYNC_EVERY: Duration = Duration::from_secs(120);
@@ -90,9 +86,6 @@ const BOOTSTRAP_PEERS: usize = 8;
 /// How long a peer stays on a deleted server's topic, so gossip can pass the
 /// deletion on before it goes.
 const DELETE_LINGER: Duration = Duration::from_secs(5);
-/// Starts a sync response from a peer that knows about deleted servers.
-/// Older peers send bare history, which never starts with these bytes.
-const SYNC_RESPONSE_MAGIC: &[u8] = b"beacon-sync-v2\0";
 /// Longest server name, in characters. Longer names in invites are cut.
 pub const MAX_SERVER_NAME_CHARS: usize = 100;
 /// How many messages [`Node::messages`] returns by default.
@@ -137,40 +130,6 @@ enum Wire {
     /// [`beacon_core::DeviceCert`]). Versions from before multi-device
     /// ignore it.
     Device(Vec<u8>),
-}
-
-/// A sync request. Older peers send only the server and version and ignore
-/// the trailing `flags`, which postcard lets them do.
-#[derive(Debug, Serialize, Deserialize)]
-struct SyncRequest {
-    server: ServerId,
-    version: Vec<u8>,
-    /// [`SYNC_V2`] when the requester understands [`SyncResponse`].
-    flags: u8,
-}
-
-/// The part of a [`SyncRequest`] every version sends.
-#[derive(Debug, Deserialize)]
-struct SyncRequestV1 {
-    server: ServerId,
-    version: Vec<u8>,
-}
-
-const SYNC_V2: u8 = 1;
-
-/// A sync response to a peer that set [`SYNC_V2`], after
-/// [`SYNC_RESPONSE_MAGIC`].
-#[derive(Debug, Serialize, Deserialize)]
-enum SyncResponse {
-    /// History the requester lacks (empty if none).
-    History(Vec<u8>),
-    /// The server was deleted (an encoded [`ServerDeletion`]).
-    Deleted(Vec<u8>),
-    /// The server, from before creators were recorded, was deleted (an
-    /// encoded [`beacon_core::LegacyServerDeletion`]).
-    DeletedLegacy(Vec<u8>),
-    /// The requester is banned (an encoded [`beacon_core::ModAction`]).
-    Banned(Vec<u8>),
 }
 
 /// An invite to a server: its id, name and owner, plus peers to connect to.
@@ -314,8 +273,10 @@ struct Inner {
     call: Mutex<Option<Arc<call::CallState>>>,
     presence: Mutex<HashMap<ServerId, HashMap<PublicKey, call::PresenceEntry>>>,
     presence_task: Mutex<Option<AbortOnDropHandle<()>>>,
-    /// Conversations with a sync running, and whether to run another after.
-    dm_syncs: Mutex<HashMap<(ServerId, dm::With), bool>>,
+    /// History syncs running, by server and peer.
+    syncs: coalesce::Coalesce<(ServerId, EndpointId)>,
+    /// Conversations with a sync running.
+    dm_syncs: coalesce::Coalesce<(ServerId, dm::With)>,
     dm_task: Mutex<Option<AbortOnDropHandle<()>>>,
     avatar_fetches: avatar::Fetching,
     server_photo_fetches: server_photo::Fetching,
@@ -419,7 +380,8 @@ impl Node {
                 call: Mutex::new(None),
                 presence: Mutex::new(HashMap::new()),
                 presence_task: Mutex::new(None),
-                dm_syncs: Mutex::new(HashMap::new()),
+                syncs: Default::default(),
+                dm_syncs: Default::default(),
                 dm_task: Mutex::new(None),
                 avatar_fetches: Default::default(),
                 server_photo_fetches: Default::default(),
@@ -1087,8 +1049,9 @@ async fn topic_loop(inner: std::sync::Weak<Inner>, server: ServerId, mut rx: Gos
         };
         let Some(inner) = inner.upgrade() else { return };
         let node = inner.node();
-        // Deleted, and only lingering so gossip can pass that on.
-        if node.store(|s| s.is_deleted(server)).unwrap_or(false) {
+        // We left or lost the server, and the topic only lingers so gossip
+        // can pass that on: take nothing more from it.
+        if !inner.topics.lock().unwrap().contains_key(&server) {
             continue;
         }
         let event = match event {
@@ -1201,134 +1164,6 @@ impl Node {
             }
         }
         Ok(imported.pending)
-    }
-
-    /// Fetches from `peer` the history of `server` that we lack.
-    async fn sync_with(&self, server: ServerId, peer: EndpointId) -> Result<()> {
-        let version = self.store(|s| s.version(server))?;
-        let conn = self.inner.endpoint.connect(peer, SYNC_ALPN).await?;
-        let (mut send, mut recv) = conn.open_bi().await?;
-        let request = postcard::to_stdvec(&SyncRequest {
-            server,
-            version,
-            flags: SYNC_V2,
-        })?;
-        send.write_all(&request).await?;
-        send.finish()?;
-        let response = recv.read_to_end(MAX_SYNC_RESPONSE).await?;
-        conn.close(0u32.into(), b"done");
-        let history = match response.strip_prefix(SYNC_RESPONSE_MAGIC) {
-            Some(rest) => match postcard::from_bytes::<SyncResponse>(rest)? {
-                SyncResponse::History(history) => history,
-                SyncResponse::Deleted(deletion) => {
-                    self.on_deletion(server, &deletion);
-                    return Ok(());
-                }
-                SyncResponse::DeletedLegacy(deletion) => {
-                    self.on_legacy_deletion(server, &deletion);
-                    return Ok(());
-                }
-                SyncResponse::Banned(action) => {
-                    self.on_banned(server, &action);
-                    return Ok(());
-                }
-            },
-            // An older peer: bare history.
-            None => response,
-        };
-        if !history.is_empty() {
-            self.import(server, &history)?;
-        }
-        Ok(())
-    }
-}
-
-fn spawn_sync(node: Node, server: ServerId, peer: EndpointId) {
-    tokio::spawn(async move {
-        if let Err(err) = node.sync_with(server, peer).await {
-            debug!(%server, peer = %peer.fmt_short(), "sync failed: {err:#}");
-        }
-    });
-}
-
-impl Node {
-    /// Answers a sync request: the history the requester lacks, or, for a
-    /// requester that understands it, the server's deletion.
-    fn sync_response(&self, request: &[u8], requester: &PublicKey) -> Result<Vec<u8>> {
-        let (v2, server, version) = match postcard::from_bytes::<SyncRequest>(request) {
-            Ok(req) => (req.flags & SYNC_V2 != 0, req.server, req.version),
-            Err(_) => {
-                let req: SyncRequestV1 = postcard::from_bytes(request)?;
-                (false, req.server, req.version)
-            }
-        };
-        // Only answer for servers we are in, or that we saw deleted. Knowing
-        // the server id is what makes someone a member. Conversations' ids
-        // can be worked out by anyone, so they are only ever synced with
-        // their other person, over the direct message protocol.
-        if self.is_dm(server) {
-            bail!("not a server");
-        }
-        let response = if v2 && let Some(deletion) = self.store(|s| s.deletion(server))? {
-            SyncResponse::Deleted(deletion.to_bytes())
-        } else if v2 && let Some(deletion) = self.store(|s| s.legacy_deletion(server))? {
-            SyncResponse::DeletedLegacy(deletion.to_bytes())
-        } else if let Some(ban) = {
-            let requester = self.account_of(requester);
-            self.store(|s| s.ban_of(server, &requester))?
-        } {
-            // Banned people get no history, whatever invite they used. Newer
-            // versions are told why.
-            if !v2 {
-                bail!("requester is banned");
-            }
-            SyncResponse::Banned(ban.to_bytes())
-        } else {
-            let history = self.store(|s| s.export_since(server, &version))?;
-            if !v2 {
-                return Ok(history);
-            }
-            SyncResponse::History(history)
-        };
-        let mut out = SYNC_RESPONSE_MAGIC.to_vec();
-        out.extend(postcard::to_stdvec(&response)?);
-        Ok(out)
-    }
-}
-
-/// Serves sync requests: replies with the history the requester lacks.
-#[derive(Debug, Clone)]
-struct SyncHandler(std::sync::Weak<Inner>);
-
-impl ProtocolHandler for SyncHandler {
-    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let Some(inner) = self.0.upgrade() else {
-            return Ok(());
-        };
-        let node = inner.node();
-        drop(inner);
-        let (mut send, mut recv) = conn.accept_bi().await?;
-        let request = recv
-            .read_to_end(MAX_SYNC_REQUEST)
-            .await
-            .map_err(AcceptError::from_err)?;
-        let response = node.sync_response(&request, &conn.remote_id());
-        match response {
-            Ok(bytes) => {
-                send.write_all(&bytes)
-                    .await
-                    .map_err(AcceptError::from_err)?;
-                send.finish()?;
-                // Give the peer time to read it, but don't wait forever on
-                // one that never hangs up.
-                let _ = tokio::time::timeout(SYNC_LINGER, conn.closed()).await;
-            }
-            Err(err) => {
-                debug!("refusing sync: {err:#}");
-                conn.close(1u32.into(), b"refused");
-            }
-        }
-        Ok(())
     }
 }
 

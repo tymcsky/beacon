@@ -2098,3 +2098,119 @@ async fn leaving_ends_the_call_even_while_the_app_holds_it() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+
+/// Leaving a server while in its call tells the others at once. The goodbye
+/// used to be sent after the server's topic was already gone, so friends
+/// kept seeing, and dialing, someone who had left until it timed out.
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_a_server_mid_call_leaves_its_call_for_everyone() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mut a_rx = a.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut a_rx, server.id).await;
+    let a_call = a
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    let _b_call = b
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    wait_until("bob in alice's call", || {
+        let announced = a
+            .inner
+            .presence
+            .lock()
+            .unwrap()
+            .get(&server.id)
+            .is_some_and(|m| m.contains_key(&b.id()));
+        a_call.peers().len() == 1 && announced
+    })
+    .await;
+
+    b.leave(server.id).await.unwrap();
+    wait_until("alice to see bob leave the call", || {
+        a.call_presence(server.id).iter().all(|p| p.id != b.id())
+    })
+    .await;
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+/// A burst of reasons to sync with one peer (neighbors, updates that build
+/// on missing history, timers) makes one or two syncs, not a connection
+/// and a full history download for each.
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_requests_with_one_peer_share_a_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mut b_rx = b.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut b_rx, server.id).await;
+    wait_until("the first syncs", || b.inner.syncs.idle()).await;
+
+    let metrics = b.inner.endpoint.metrics().socket.clone();
+    let (opened, closed) = (
+        metrics.num_conns_opened.get(),
+        metrics.num_conns_closed.get(),
+    );
+    for _ in 0..30 {
+        spawn_sync(b.clone(), server.id, a.endpoint_id());
+    }
+    // Done once every connection it opened has closed again.
+    let made = || metrics.num_conns_opened.get() - opened;
+    wait_until("the burst of syncs", || {
+        b.inner.syncs.idle() && made() > 0 && metrics.num_conns_closed.get() - closed >= made()
+    })
+    .await;
+    let made = made();
+    assert!(made <= 2, "{made} connections for one burst of syncs");
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+/// After leaving a server, nothing more from it is taken in, though its
+/// topic stays up a few seconds to pass on the leave. Statuses, call
+/// presence and neighbor counts for the left server used to come back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_left_server_is_not_heard_from_again() {
+    use beacon_core::Availability;
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let left = a.create_server("left").await.unwrap();
+    let kept = a.create_server("kept").await.unwrap();
+    let mut b_rx = b.subscribe();
+    for server in [&left, &kept] {
+        b.join(&a.ticket(server.id).unwrap().to_string())
+            .await
+            .unwrap();
+        wait_online(&mut b_rx, server.id).await;
+    }
+
+    b.leave(left.id).await.unwrap();
+    // Alice announces on both servers; once Bob hears it on the one he
+    // kept, he has had the chance to hear it on the one he left.
+    a.set_status(Some(Availability::Online), None).await;
+    let online = PeerStatus {
+        availability: Availability::Online,
+        game: None,
+    };
+    wait_status(&mut b_rx, kept.id, a.id(), Some(&online)).await;
+    assert!(b.statuses(left.id).is_empty());
+    assert_eq!(b.online_peers(left.id), 0);
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
