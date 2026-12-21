@@ -2059,3 +2059,42 @@ async fn callers_learn_which_codecs_everyone_decodes() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_ends_the_call_even_while_the_app_holds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(&dir, "alice").await;
+    let b = node(&dir, "bob").await;
+    let server = a.create_server("squad").await.unwrap();
+    let mut a_rx = a.subscribe();
+    b.join(&a.ticket(server.id).unwrap().to_string())
+        .await
+        .unwrap();
+    wait_online(&mut a_rx, server.id).await;
+
+    let a_sink = Arc::new(Collect::default());
+    let a_call = a.join_call(server.id, a_sink.clone()).await.unwrap();
+    // The app's audio engine keeps a handle to the call to send voice.
+    let b_call = b
+        .join_call(server.id, Arc::new(Collect::default()))
+        .await
+        .unwrap();
+    wait_until("the call link", || {
+        a_call.peers().len() == 1 && b_call.peers().len() == 1
+    })
+    .await;
+
+    b.leave_call();
+    // Its links are gone at once, not whenever their tasks notice.
+    assert!(b_call.peers().is_empty());
+    assert!(!b_call.is_live());
+    wait_until("alice to see bob go", || a_call.peers().is_empty()).await;
+    // Voice from the old handle reaches nobody.
+    let heard = a_sink.audio.lock().unwrap().len();
+    b_call.send_audio(99, b"still here?");
+    assert!(b_call.peers().is_empty());
+    assert_eq!(a_sink.audio.lock().unwrap().len(), heard);
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}

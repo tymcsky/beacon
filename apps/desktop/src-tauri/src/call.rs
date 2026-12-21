@@ -67,6 +67,10 @@ impl Active {
 impl Drop for Active {
     fn drop(&mut self) {
         self._speaking.abort();
+        // The call's sink holds this slot too, and the engine holds the
+        // call: emptying it stops the mic and speakers now, rather than
+        // never.
+        self.engine.lock().unwrap().take();
     }
 }
 
