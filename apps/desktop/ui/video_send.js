@@ -8,7 +8,7 @@
 // -> Outbox, which hands frames to Rust in order.
 //
 // Loaded after main.js, whose helpers (call, invoke, showError) it uses,
-// log.js and video_outbox.js, and before call.js, which shows the tracks
+// log.js, video_outbox.js and video_codecs.js, and before call.js, which shows the tracks
 // and connects it to the call.
 
 const VideoSend = (() => {
@@ -60,53 +60,6 @@ const VideoSend = (() => {
     if (choice !== "auto") return Number(choice);
     const share = Math.min(1, (width * height) / (preset.width * preset.height));
     return Math.max(Math.min(500_000, preset.bps), Math.round(preset.bps * share));
-  }
-
-  // H.264 level by pixel rate: 4.0 to 1080p30, 4.2 to 1080p60, 5.1 above.
-  function avcLevel(width, height, fps) {
-    const mbs = Math.ceil(width / 16) * Math.ceil(height / 16);
-    if (mbs <= 8192 && mbs * fps <= 245_760) return "28";
-    if (mbs <= 8704 && mbs * fps <= 522_240) return "2A";
-    return "33";
-  }
-
-  function codecsFor(width, height, fps) {
-    const level = avcLevel(width, height, fps);
-    return [
-      { codec: `avc1.6400${level}`, avc: { format: "annexb" } }, // High
-      { codec: `avc1.4D00${level}`, avc: { format: "annexb" } }, // Main
-      { codec: `avc1.42E0${level}`, avc: { format: "annexb" } }, // Constrained Baseline
-      { codec: "vp8" },
-    ];
-  }
-
-  async function pickEncoderConfig(width, height, framerate, bitrate, wantLayers, contentHint) {
-    for (const hw of ["prefer-hardware", "no-preference"]) {
-      for (const base of codecsFor(width, height, framerate)) {
-        for (const scalabilityMode of wantLayers ? ["L1T2", undefined] : [undefined]) {
-          const config = {
-            ...base,
-            width,
-            height,
-            framerate,
-            bitrate,
-            bitrateMode: "variable",
-            latencyMode: "realtime",
-            hardwareAcceleration: hw,
-          };
-          if (scalabilityMode) config.scalabilityMode = scalabilityMode;
-          // Newer encoders tune rate control for text vs motion; others ignore it.
-          if (contentHint) config.contentHint = contentHint;
-          try {
-            const res = await VideoEncoder.isConfigSupported(config);
-            if (res.supported) return { ...config, ...res.config };
-          } catch {
-            // not supported in this form; try the next
-          }
-        }
-      }
-    }
-    throw new Error("This system can't encode video (no WebCodecs encoder).");
   }
 
   // The small version of a track, made beside the full one when some friend
@@ -209,7 +162,7 @@ const VideoSend = (() => {
     try {
       // Temporal layers let a weak link get half the frames instead of a
       // stalled stream, at no cost to the others.
-      config = await pickEncoderConfig(width, height, fps, maxBitrate, fps > 30, camera ? undefined : preset.hint);
+      config = await VideoCodecs.pickEncoderConfig(width, height, fps, maxBitrate, fps > 30, camera ? undefined : preset.hint);
     } catch (e) {
       stream.getTracks().forEach((t) => t.stop());
       throw e;
