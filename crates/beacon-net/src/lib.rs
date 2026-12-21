@@ -1049,7 +1049,11 @@ impl Node {
         attachments: Vec<Attachment>,
         preview_urls: &[String],
     ) -> Result<ChatMessage> {
-        if !self.is_dm(server) && !self.servers()?.iter().any(|s| s.id == server) {
+        if let Some(dm) = self.dm(server)? {
+            if !self.are_friends(&dm.peer) {
+                bail!("you can only message friends");
+            }
+        } else if !self.servers()?.iter().any(|s| s.id == server) {
             bail!("unknown server {server}");
         }
         let name = self.display_name()?;

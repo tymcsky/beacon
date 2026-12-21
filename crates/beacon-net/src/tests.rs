@@ -638,6 +638,18 @@ async fn one_account_on_two_pcs_at_once() {
     assert_eq!(got.author, alice);
     recv_body(&mut a_rx, server.id, "from my laptop").await;
 
+    // Bob and Alice are friends; her laptop adds him too, and he says yes
+    // straight away, because he already has Alice.
+    befriend(&b, &a).await;
+    laptop.add_friend(b.id()).unwrap();
+    wait_until("the laptop to be bob's friend", || {
+        laptop.are_friends(&b.id())
+    })
+    .await;
+    // Start listening afresh, so the requests' events can't overflow anyone.
+    let mut a_rx = a.subscribe();
+    let mut l_rx = laptop.subscribe();
+    let mut b_rx = b.subscribe();
     // Bob's direct message reaches both of Alice's PCs.
     let dm = b.open_dm(alice).unwrap();
     b.send(dm.id, "on which pc are you").await.unwrap();
@@ -1487,6 +1499,9 @@ async fn direct_messages_reach_only_the_two_and_wait_for_offline_friends() {
         b.store(|s| s.shares_server(&a.id())).unwrap()
     })
     .await;
+    // Sharing a server isn't enough to write to someone.
+    assert!(b.open_dm(a.id()).is_err());
+    befriend(&b, &a).await;
 
     // Bob writes to Alice; it reaches her and is marked delivered.
     let dm = b.open_dm(a.id()).unwrap();
@@ -1511,6 +1526,8 @@ async fn direct_messages_reach_only_the_two_and_wait_for_offline_friends() {
     let c = node(&dir, "carol").await;
     assert!(c.open_dm(a.id()).is_err());
     c.inner.lookup.add_endpoint_info(a.inner.endpoint.addr());
+    // Even one that pretends Alice accepted it.
+    c.store(|s| s.add_friend(a.id(), "alice", None)).unwrap();
     let (cd, _) = c.store(|s| s.open_dm(a.id())).unwrap();
     c.send(cd.id, "hi, I'm totally bob").await.unwrap();
     assert!(c.dm_sync(cd.id).await.is_err());
@@ -1567,33 +1584,50 @@ async fn friends_message_without_a_shared_server_once_both_add() {
     assert!(a.add_friend_code(&a_code).is_err());
     assert!("beaconnope".parse::<FriendCode>().is_err());
 
-    // Carol adds Alice, but Alice hasn't added Carol: refused.
+    // Carol adds Alice, but Alice hasn't accepted: Carol can't write yet.
     assert_eq!(c.add_friend_code(&a_code).unwrap(), a.id());
     assert_eq!(c.peer_name(&a.id()), "alice");
-    let dm = c.open_dm(a.id()).unwrap();
-    c.send(dm.id, "hi?").await.unwrap();
-    assert!(c.dm_sync(dm.id).await.is_err());
+    assert!(c.open_dm(a.id()).is_err());
     assert!(a.dms().unwrap().is_empty());
 
     // Alice adds Carol back: now they talk, both ways.
     let _ = &c_code;
     wait_request(&mut a_rx, c.id()).await;
     a.accept_friend(c.id()).unwrap();
-    assert!(a.is_friend(&c.id()));
-    c.dm_sync(dm.id).await.unwrap();
+    assert!(a.are_friends(&c.id()));
+    wait_until("carol to hear alice accepted", || c.are_friends(&a.id())).await;
+    let dm = c.open_dm(a.id()).unwrap();
+    c.send(dm.id, "hi?").await.unwrap();
     recv_body(&mut a_rx, dm.id, "hi?").await;
     a.send(dm.id, "hey carol").await.unwrap();
     recv_body(&mut c_rx, dm.id, "hey carol").await;
 
-    // Alice unfriends Carol: their conversation stays, but a stranger's
-    // new one would not be accepted.
+    // Alice unfriends Carol: the history stays, but neither can write.
     a.remove_friend(&c.id()).unwrap();
     assert!(a.friends().unwrap().is_empty());
+    assert!(a.send(dm.id, "bye").await.is_err());
+    assert_eq!(bodies(&a, dm.id), ["hi?", "hey carol"]);
+    // Carol, who still thinks they're friends, is refused.
     c.send(dm.id, "still here").await.unwrap();
-    recv_body(&mut a_rx, dm.id, "still here").await;
+    assert!(c.dm_sync(dm.id).await.is_err());
+    assert_eq!(bodies(&a, dm.id), ["hi?", "hey carol"]);
 
     a.shutdown().await.unwrap();
     c.shutdown().await.unwrap();
+}
+
+/// Makes `x` and `y` friends: `x` asks, `y` accepts.
+async fn befriend(x: &Node, y: &Node) {
+    x.add_friend(y.id()).unwrap();
+    wait_until("the friend request", || {
+        request_state(y, x.id()) == Some(beacon_store::RequestState::Incoming)
+    })
+    .await;
+    y.accept_friend(x.id()).unwrap();
+    wait_until("both to be friends", || {
+        x.are_friends(&y.id()) && y.are_friends(&x.id())
+    })
+    .await;
 }
 
 /// Waits for a friend request from `who`.

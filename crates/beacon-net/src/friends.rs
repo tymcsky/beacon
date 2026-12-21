@@ -7,10 +7,13 @@
 //! sending us a request: we already added them, so we answer "accepted" and
 //! both sides are friends.
 //!
+//! Only friends write to each other: a conversation is started, and written
+//! in, only once both sides added each other (see [`Node::are_friends`]).
 //! A conversation is only accepted from someone we added (or share a server
-//! with), so a friend entry is one-sided on purpose: Alice adding Bob lets
-//! Bob reach Alice, and once Bob accepts they can message each other both
-//! ways. A leaked code alone gets a stranger nowhere.
+//! with, so each of our PCs gets it even before it knows our friends), so a
+//! friend entry is one-sided on purpose: Alice adding Bob lets Bob reach
+//! Alice, and once Bob accepts they can message each other both ways. A
+//! leaked code alone gets a stranger nowhere.
 //!
 //! A request waits while they are offline, and goes out when either of us
 //! next sees the other online, or on a timer. Each try is one connection:
@@ -267,7 +270,7 @@ impl Node {
             .as_ref()
             .is_some_and(|r| r.state == RequestState::Incoming);
         let asked = theirs.is_some_and(|r| r.state == RequestState::Outgoing);
-        let already = self.is_mutual(&peer);
+        let already = self.are_friends(&peer);
         self.store(|s| s.add_friend(peer, name, addr.as_deref()))?;
         if accepting {
             // They already added us, so our "request" is an acceptance:
@@ -284,8 +287,9 @@ impl Node {
     }
 
     /// True when `peer` is a friend with nothing outstanding: either they
-    /// accepted, or we were friends before requests existed.
-    fn is_mutual(&self, peer: &PublicKey) -> bool {
+    /// accepted, or we were friends before requests existed. Only then can
+    /// we message them.
+    pub fn are_friends(&self, peer: &PublicKey) -> bool {
         self.is_friend(peer)
             && self
                 .store(|s| s.friend_request(peer))
@@ -294,9 +298,9 @@ impl Node {
                 .is_none()
     }
 
-    /// Removes a friend, or takes back a request we sent. Unless we share a
-    /// server, they can't start a new conversation with us after this; one
-    /// we already have stays.
+    /// Removes a friend, or takes back a request we sent. We can't write to
+    /// them after this, and unless we share a server they can't start a new
+    /// conversation with us; the history we have stays.
     pub fn remove_friend(&self, peer: &PublicKey) -> Result<()> {
         self.store(|s| s.remove_friend(peer))?;
         if self
@@ -394,6 +398,8 @@ impl Node {
             Answer::Accepted => {
                 info!(peer = %peer.fmt_short(), "friend request accepted");
                 self.store(|s| s.clear_friend_request(&peer))?;
+                // Now we can talk: catch up on any conversation.
+                self.on_peer_online(peer);
             }
             Answer::Declined => {
                 info!(peer = %peer.fmt_short(), "friend request declined");
@@ -438,6 +444,7 @@ impl Node {
             if req.is_some_and(|r| r.state == RequestState::Outgoing) {
                 info!(peer = %peer.fmt_short(), "friend request accepted");
                 self.store(|s| s.clear_friend_request(&peer))?;
+                self.on_peer_online(peer);
             }
             if !name.is_empty() {
                 self.store(|s| s.add_friend(peer, &name, addr_bytes.as_deref()))?;

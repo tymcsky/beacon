@@ -104,8 +104,9 @@ button:disabled { cursor: default; }
    Each server has two views, picked in the sidebar; only one shows.
    Text chat (.view-chat):  sidebar | topbar spanning right
                             sidebar | text feed | members
-   Voice & video (.view-call): sidebar | topbar
-                               sidebar | call (lobby, or tiles + controls) */
+   Voice & video (.view-call): sidebar | topbar spanning right
+                               sidebar | call (lobby, or tiles + controls) | members
+   Each view remembers on its own whether the members list is shown. */
 
 .app {
   height: 100vh;
@@ -119,8 +120,8 @@ button:disabled { cursor: default; }
 .app.view-chat .stage { display: none; }
 .app.no-members { grid-template-columns: var(--sidebar-w) minmax(0, 1fr) 0; }
 .app.no-members .members { display: none; }
-.app.view-call { grid-template-areas: "side top top" "side stage stage"; }
-.app.view-call .feed, .app.view-call .members, .app.view-call #toggle-members { display: none; }
+.app.view-call { grid-template-areas: "side top top" "side stage members"; }
+.app.view-call .feed { display: none; }
 
 /* Narrower windows (two side by side, say) keep the members list, just slimmer.
    The toggle in the top bar still hides it. */
@@ -651,6 +652,15 @@ dialog.lightbox::backdrop { background: transparent; backdrop-filter: none; }
 .member.me .member-name { color: var(--accent); }
 .member-sub { font-size: 12px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .member-text { min-width: 0; }
+.member-list .member-name { display: flex; align-items: center; gap: 6px; }
+.member-name-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* Whether someone is your friend, beside their name. */
+.friend-tag {
+  flex: none; padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 600; line-height: 16px;
+  color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.friend-tag.pending { color: var(--text-3); background: var(--bg-3); }
+.friend-tag.asked { color: var(--green); background: color-mix(in srgb, var(--green) 16%, transparent); }
 .members-note { font-size: 11.5px; color: var(--text-3); padding: 0 8px; }
 
 /* ---- toast ---- */
@@ -824,6 +834,13 @@ dialog input:focus-visible, dialog textarea:focus-visible, .composer input:focus
 .app.in-dm .topbar-actions { display: flex; }
 /* Ours that the other person doesn't have yet. */
 .message.pending .content { opacity: 0.55; }
+/* In place of the composer, in a conversation with someone who isn't a friend. */
+.dm-locked {
+  display: flex; align-items: center; gap: 12px; margin: 0 20px 18px; padding: 12px 14px;
+  border-radius: var(--r-md); background: var(--bg-2); font-size: 13px; color: var(--text-2);
+}
+.dm-locked[hidden] { display: none; }
+.dm-locked span { flex: 1; min-width: 0; }
 .dm-note {
   margin: 0 20px 6px; padding: 6px 12px; border-radius: var(--r-md);
   font-size: 12.5px; color: var(--text-2); background: var(--bg-2);
@@ -966,6 +983,11 @@ input[type="range"]#ptt-delay { width: 100%; accent-color: var(--accent); paddin
 .app.panel-open { grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--panel-w, 340px); }
 .app.panel-open .members { display: none; }
 .app.view-call .side-panel { display: none; }
+/* Search and pins belong to the text chat: the call keeps its members list. */
+.app.view-call.panel-open { grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--members-w); }
+.app.view-call.panel-open .members { display: flex; }
+.app.view-call.panel-open.no-members { grid-template-columns: var(--sidebar-w) minmax(0, 1fr) 0; }
+.app.view-call.panel-open.no-members .members { display: none; }
 .side-head { display: flex; align-items: center; justify-content: space-between; padding-left: 4px; }
 .side-head h3 { font-size: 15px; }
 .search-form {

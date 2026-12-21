@@ -204,7 +204,7 @@ fn list_dms(node: State<'_, Node>) -> CmdResult<Vec<DmDto>> {
         .collect())
 }
 
-/// Opens the conversation with someone in a server with us.
+/// Opens the conversation with a friend.
 #[tauri::command]
 fn open_dm(node: State<'_, Node>, peer_id: String) -> CmdResult<DmDto> {
     let peer: beacon_core::PublicKey = peer_id.parse().map_err(err)?;
