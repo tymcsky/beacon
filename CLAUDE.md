@@ -129,10 +129,9 @@ code, Rust and JS alike, not counting tests.
 - A new file must stay under the hard limit.
 - Several existing files are already over it (`beacon-store/src/lib.rs`,
   `beacon-net/src/call.rs`, `beacon-core/src/lib.rs`, `beacon-net/src/lib.rs`,
-  `beacon-media/src/audio.rs`, `src-tauri/src/lib.rs`, and in the UI
-  `call.js` and `main.js`). Do not make them longer. When a change adds real
-  code to one of them, move the area you are working in into its own module
-  first, in a separate commit with no behaviour change, then make the change.
+  `beacon-media/src/audio.rs` and `src-tauri/src/lib.rs`). Do not make them
+  longer. When a change adds real code to one of them, move the area you are
+  working in into its own module first, in a separate commit with no behaviour change, then make the change.
 - Split by responsibility, not by line count: one module per concept
   (e.g. `call/signaling.rs`, `call/video.rs`, `call/state.rs`), with `mod.rs`
   or the parent file holding only the public surface and wiring.
