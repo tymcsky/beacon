@@ -17,9 +17,14 @@ impl Node {
         let server = call.server;
         call.end();
         drop(call);
+        // Signed now, while the server's topic is still there: leaving or
+        // losing the server closes it right after this.
+        let goodbye = self.presence_announcement(server, false);
         let node = self.clone();
         self.inner.rt.spawn(async move {
-            node.announce(server, false).await;
+            if let Some(goodbye) = goodbye {
+                goodbye.send().await;
+            }
             node.emit_presence(server);
         });
     }
