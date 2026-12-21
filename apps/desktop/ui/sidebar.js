@@ -317,7 +317,7 @@ async function selectServer(id, view) {
   renderView();
   // Conversations have no call.
   if (typeof CallUI !== "undefined") CallUI.onServer(currentDm() ? null : id);
-  if (typeof MediaUI !== "undefined") MediaUI.onServer();
+  if (typeof MediaComposer !== "undefined") MediaComposer.onServer();
   if (changed && typeof ChatUI !== "undefined") ChatUI.onServer(id);
   if (changed || !view) await Promise.all([loadMessages(), loadStatuses()]);
   if (id && state.view === "chat") $("message-input").focus();

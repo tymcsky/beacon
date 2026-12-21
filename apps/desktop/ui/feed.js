@@ -128,7 +128,7 @@ $("composer").addEventListener("submit", safe(async (e) => {
   const server = state.current;
   if (!server) return;
   // Attachments that are still being read in finish first.
-  const media = typeof MediaUI !== "undefined" ? await MediaUI.takeOutgoing() : null;
+  const media = typeof MediaComposer !== "undefined" ? await MediaComposer.takeOutgoing() : null;
   if (!body && !media?.attachments.length) return;
   input.value = "";
   // What it replies to and who it mentions.
