@@ -561,6 +561,7 @@ const VideoSend = (() => {
       invoke("set_decoders", { families }).catch(() => {});
     });
     listen("call:decoders", ({ payload }) => setAllowed(payload));
+    VideoCodecs.probeEncoders().catch(() => {});
   }
 
   // Rust asked for a keyframe of one rendition of a track.
@@ -582,5 +583,7 @@ const VideoSend = (() => {
     stop: stopTrack,
     setBitrate,
     forceKey,
+    // An auto ceiling as a new track will likely send it, for settings notes.
+    autoCeiling: (bps) => Math.round((bps * VideoCodecs.likelyShare(allowed)) / 1e5) * 1e5,
   };
 })();

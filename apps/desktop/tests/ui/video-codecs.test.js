@@ -49,3 +49,11 @@ test("AV1 and H.265 get a smaller share of H.264's bitrate", () => {
   assert.ok(VideoCodecs.bitrateShare("hvc1.1.6.L123.B0") < 1);
   assert.equal(VideoCodecs.bitrateShare("hev1.1.6.L123.B0"), VideoCodecs.bitrateShare("hvc1.1.6.L123.B0"));
 });
+
+test("the likely share is the best GPU codec everyone decodes", () => {
+  const gpu = ["av01", "hvc1"];
+  assert.equal(VideoCodecs.likelyShare(null, gpu), VideoCodecs.bitrateShare("av01"));
+  assert.equal(VideoCodecs.likelyShare(["hvc1", "avc1"], gpu), VideoCodecs.bitrateShare("hvc1"));
+  assert.equal(VideoCodecs.likelyShare(["avc1", "vp8"], gpu), 1);
+  assert.equal(VideoCodecs.likelyShare(null, []), 1);
+});
