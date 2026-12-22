@@ -5,7 +5,8 @@
 // layout itself is in phone.css.
 
 const Phone = (() => {
-  const NARROW = "(max-width: 760px)";
+  // Or low: a phone on its side.
+  const NARROW = "(max-width: 760px), (max-height: 480px)";
   const root = document.documentElement;
 
   // Android's webview says so in its user agent.

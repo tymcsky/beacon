@@ -24,7 +24,7 @@ const VideoSend = (() => {
 
   // Set by call.js: whether we're in a call, and what to do with the media
   // state Rust returns after a track starts or stops (none if we just left).
-  /** @type {{ inCall: () => boolean, onState: (state: any) => void }} */
+  /** @type {{ inCall: () => boolean, onState: (state?: any) => void }} */
   let hooks = { inCall: () => false, onState: () => {} };
 
   const local = { camera: null, screen: null };
@@ -60,7 +60,7 @@ const VideoSend = (() => {
     const low = LOW_RENDITION[t.kind];
     const share = VideoCodecs.bitrateShare(t.config.codec);
     const bps = Math.round(low.bps * share * (t.fps > LOW_BASE_FPS ? LOW_FAST_BITRATE : 1));
-    if (!t.scalable || t.height < low.height * 1.3 || t.maxBitrate < bps * 1.5) return null;
+    if (!t.scalable || Math.min(t.width, t.height) < low.height * 1.3 || t.maxBitrate < bps * 1.5) return null;
     const [w, h] = fit(t.width, t.height, low.width, low.height);
     return { w, h, fps: t.fps, bps };
   }
@@ -72,8 +72,10 @@ const VideoSend = (() => {
     return t.autoBitrate ? Math.round(t.h264Bitrate * VideoCodecs.bitrateShare(codec)) : t.h264Bitrate;
   }
 
-  // Even dimensions no larger than max, keeping the aspect ratio.
+  // Even dimensions no larger than max, keeping the aspect ratio. An upright
+  // picture gets the same limits, turned on their side.
   function fit(w, h, maxW, maxH) {
+    if (h > w && maxW > maxH) [maxW, maxH] = [maxH, maxW];
     const scale = Math.min(1, maxW / w, maxH / h);
     return [Math.max(2, Math.round((w * scale) / 2) * 2), Math.max(2, Math.round((h * scale) / 2) * 2)];
   }
@@ -127,6 +129,11 @@ const VideoSend = (() => {
       kind,
       stream,
       track,
+      preset,
+      // The shape frames come in, once one has.
+      frameSize: "",
+      reshaping: false,
+      flipping: false,
       config,
       fps,
       width,
@@ -160,15 +167,7 @@ const VideoSend = (() => {
     local[kind] = t;
     track.addEventListener("ended", () => stopTrack(kind)); // e.g. "Stop sharing"
 
-    const state = await call("start_video", {
-      track: kind,
-      codec: config.codec,
-      width,
-      height,
-      maxBitrate,
-    });
-    hooks.onState(state);
-    await offerLow(t);
+    await announce(t);
     pump(t);
   }
 
@@ -264,15 +263,7 @@ const VideoSend = (() => {
       t.low = null;
       startEncoder(t, { ...picked, framerate: t.fps, bitrate, width, height });
       await startLow(t);
-      const state = await call("start_video", {
-        track: t.kind,
-        codec: picked.codec,
-        width: t.width,
-        height: t.height,
-        maxBitrate: t.maxBitrate,
-      });
-      hooks.onState(state);
-      await offerLow(t);
+      await announce(t);
     } catch (e) {
       uiLog("warn", `${t.kind} encoder can't switch codec: ${e?.message || e}`);
     } finally {
@@ -280,6 +271,69 @@ const VideoSend = (() => {
     }
     // What everyone decodes changed again meanwhile.
     if (!t.stopped && !VideoCodecs.allows(allowed, t.config.codec)) switchCodec(t);
+  }
+
+  // Fits the encoders to the shape of the picture. A phone's camera turns
+  // with the phone, and says how only in its frames: an encoder made for
+  // another shape would stretch them.
+  async function followShape(t, frame) {
+    const size = `${frame.displayWidth}x${frame.displayHeight}`;
+    if (size === t.frameSize || t.reshaping || t.switching) return;
+    t.frameSize = size;
+    const [width, height] = fit(frame.displayWidth, frame.displayHeight, t.preset.width, t.preset.height);
+    if (width === t.width && height === t.height) return;
+    t.reshaping = true;
+    uiLog("info", `${t.kind} turned from ${t.width}x${t.height} to ${width}x${height}`);
+    Object.assign(t, { width, height });
+    const [w, h] = fit(width * t.scale, height * t.scale, width, height);
+    t.config = { ...t.config, width: w, height: h };
+    if (t.low && t.low.encoder.state !== "closed") t.low.encoder.close();
+    t.low = null;
+    try {
+      t.encoder.configure(t.config);
+      t.forceKey = true;
+      await startLow(t);
+      if (!t.stopped) await announce(t);
+    } catch (e) {
+      uiLog("warn", `friends weren't told the ${t.kind}'s new shape: ${e?.message || e}`);
+    } finally {
+      t.reshaping = false;
+    }
+  }
+
+  // Tells friends what a track looks like now.
+  async function announce(t) {
+    const { width, height, maxBitrate } = t;
+    const state = await call("start_video", { track: t.kind, codec: t.config.codec, width, height, maxBitrate });
+    hooks.onState(state);
+    await offerLow(t);
+  }
+
+  // Changes to the camera on the other side of the phone. Friends see the
+  // same track go on. A phone opens one camera at a time, so the old one
+  // stops first.
+  async function flipCamera() {
+    const t = local.camera;
+    if (!t || t.flipping) return;
+    t.flipping = true;
+    try {
+      Camera.pickOtherSide(t.track);
+      t.reader?.cancel().catch(() => {});
+      t.track.stop();
+      const stream = await Camera.open(t.preset);
+      if (t.stopped) return stream.getTracks().forEach((x) => x.stop());
+      t.stream = stream;
+      t.track = stream.getVideoTracks()[0];
+      t.track.addEventListener("ended", () => stopTrack("camera"));
+      for (const e of [t, t.low]) if (e) Object.assign(e, { forceKey: true, nextTs: -Infinity });
+      hooks.onState();
+      pump(t);
+    } catch (e) {
+      await stopTrack("camera");
+      throw e;
+    } finally {
+      t.flipping = false;
+    }
   }
 
   // Sets up the encoder for a track's small version. Going without is fine.
@@ -343,6 +397,7 @@ const VideoSend = (() => {
   }
 
   async function pump(t) {
+    const stream = t.stream; // until the camera is flipped
     const encodeWith = (e, frame) => {
       if (e.paused || t.stopped || e.encoder.state !== "configured") return;
       // Dropping before the encoder keeps the stream decodable.
@@ -356,6 +411,7 @@ const VideoSend = (() => {
     };
     const encode = (frame) => {
       t.stats.captured++;
+      followShape(t, frame);
       encodeWith(t, frame);
       if (t.low) encodeWith(t.low, frame);
       frame.close();
@@ -364,7 +420,7 @@ const VideoSend = (() => {
     if (typeof MediaStreamTrackProcessor !== "undefined") {
       const reader = new MediaStreamTrackProcessor({ track: t.track }).readable.getReader();
       t.reader = reader;
-      while (!t.stopped) {
+      while (!t.stopped && t.stream === stream) {
         const { value, done } = await reader.read().catch(() => ({ done: true, value: undefined }));
         if (done) break;
         encode(value);
@@ -373,10 +429,10 @@ const VideoSend = (() => {
       // Fallback: grab frames from a video element.
       const video = document.createElement("video");
       video.muted = true;
-      video.srcObject = t.stream;
+      video.srcObject = stream;
       await video.play();
       const step = () => {
-        if (t.stopped) return;
+        if (t.stopped || t.stream !== stream) return;
         try {
           encode(new VideoFrame(video, { timestamp: Math.round(performance.now() * 1000) }));
         } catch {
@@ -511,6 +567,7 @@ const VideoSend = (() => {
     connect,
     start: startTrack,
     stop: stopTrack,
+    flipCamera,
     setBitrate,
     forceKey,
     // An auto ceiling as a new track will likely send it, for settings notes.

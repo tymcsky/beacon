@@ -25,6 +25,10 @@ const Camera = (() => {
     };
   }
 
+  // A phone's cameras: "user" on the front, "environment" on the back.
+  const FACING_KEY = "beacon.camera.facing";
+
+  /** @param {{ width: number, height: number, fps: number }} preset */
   async function open(preset) {
     const video = {
       width: { ideal: preset.width },
@@ -40,8 +44,20 @@ const Camera = (() => {
         // The chosen camera is gone: use the default.
       }
     }
-    return navigator.mediaDevices.getUserMedia({ audio: false, video });
+    const facing = Phone.on ? { facingMode: localStorage.getItem(FACING_KEY) ?? "user" } : {};
+    return navigator.mediaDevices.getUserMedia({ audio: false, video: { ...video, ...facing } });
   }
 
-  return { PRESETS, choice, open };
+  // Whether a camera looks away from the person, so it isn't shown mirrored.
+  function facesAway(track) {
+    return track.getSettings().facingMode === "environment";
+  }
+
+  // Makes the camera on the other side the one that opens next.
+  function pickOtherSide(track) {
+    localStorage.setItem(FACING_KEY, facesAway(track) ? "user" : "environment");
+    localStorage.removeItem("beacon.camera");
+  }
+
+  return { PRESETS, choice, open, facesAway, pickOtherSide };
 })();

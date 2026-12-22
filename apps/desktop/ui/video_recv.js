@@ -78,6 +78,7 @@ const VideoRecv = (() => {
               if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
                 canvas.width = frame.displayWidth;
                 canvas.height = frame.displayHeight;
+                canvas.classList.toggle("upright", frame.displayHeight > frame.displayWidth);
               }
               canvas.getContext("2d").drawImage(frame, 0, 0);
               if (!d.shown) {

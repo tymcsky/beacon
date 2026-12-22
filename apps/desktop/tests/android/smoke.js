@@ -118,8 +118,9 @@ const start = () => adb("shell", "am", "start", "-W", "-n", `${APP}/.MainActivit
 
 async function setName(page) {
   await page.until("our own name", `Boolean(state.me)`);
-  await page.run(`Phone.back()`); // from the welcome screen to the list
+  await page.until("the welcome screen", `$("empty").offsetParent !== null`);
   shoot("first start");
+  await page.tap("#go-home");
   await page.tap("#me");
   await page.type("#name-input", NAME);
   shoot("settings");
@@ -154,6 +155,25 @@ async function videoCall(page) {
   await page.until("our own picture", `[...document.querySelectorAll(".tile video")].some((v) => v.videoWidth && !v.paused)`);
   await page.noError("turning on the camera");
   shoot("camera");
+  // The shape we send is the shape of the picture, however the phone is held.
+  const fits = `(() => {
+    const { width, height, frameSize } = VideoSend.local.camera;
+    const [w, h] = frameSize.split("x").map(Number);
+    return w && Math.abs(width / height - w / h) < 0.05 ? width + "x" + height : "";
+  })()`;
+  console.log("upright, the camera sends", await page.until("the camera's shape", fits));
+  await page.tap(".tile-flip");
+  await page.until("the other camera", `Camera.facesAway(VideoSend.local.camera.track) && !VideoSend.local.camera.flipping`);
+  await page.noError("switching cameras");
+  await wait(2000);
+  shoot("back camera");
+  adb("shell", "settings", "put", "system", "accelerometer_rotation", "0");
+  adb("shell", "settings", "put", "system", "user_rotation", "1");
+  await page.until("the phone to turn", `innerWidth > innerHeight`);
+  await wait(3000);
+  console.log("on its side, the camera sends", await page.until("the camera's shape", fits));
+  shoot("on its side");
+  adb("shell", "settings", "put", "system", "user_rotation", "0");
   if (!adb("shell", "dumpsys", "activity", "services", APP).includes("CallService")) {
     throw new Error("no service keeps the call going in the background");
   }

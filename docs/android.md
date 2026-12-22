@@ -15,6 +15,8 @@ every phone from the last several years.
   notification while it does.
 - Outside a call, Android pauses Beacon soon after you leave it. There is no
   server to wake it, so messages arrive when you open it again.
+- The camera follows how the phone is held, if Android's auto-rotate is on. The
+  round button on your own picture switches between front and back.
 - It doesn't pass friends' screenshares on, to save battery and mobile data.
 - It doesn't update itself. **Settings > App & updates > Get the newest
   version** opens the Releases page; installing the newer APK over the old one

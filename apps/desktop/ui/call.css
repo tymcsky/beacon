@@ -50,6 +50,8 @@
 .tile .avatar { width: 72px; height: 72px; font-size: 24px; }
 .tile canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .tile.cam canvas, .tile.cam video { object-fit: cover; }
+/* A phone held upright: the whole picture, not a strip of its middle. */
+.tile.cam :is(canvas, video).upright { object-fit: contain; }
 .tile video.mirror { transform: scaleX(-1); }
 .tile.has-video .avatar { display: none; }
 /* Camera off with a profile photo: the photo, bigger, over a dimmed and
@@ -86,6 +88,12 @@
   position: absolute; inset: 0; display: grid; place-items: center; gap: 8px;
   color: var(--text-2); font-size: 13.5px; background: var(--bg-2); cursor: pointer;
 }
+/* Front or back camera, on our own tile on a phone. */
+.tile-flip {
+  position: absolute; right: 8px; bottom: 8px; z-index: 1; display: grid; place-items: center;
+  width: 40px; height: 40px; border-radius: 50%; background: rgba(0, 0, 0, 0.6); color: var(--text);
+}
+.tile:not(.has-video) .tile-flip { display: none; }
 .tile:fullscreen { border: 0; border-radius: 0; }
 
 /* Connection badge on a friend's tile: signal bars colored by link
