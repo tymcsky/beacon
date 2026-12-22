@@ -1,0 +1,93 @@
+# Runs Beacon in an Android emulator on every pull request that touches the
+# app, and uses it: a name, a chat, a call and the camera, then a restart
+# (apps/desktop/tests/android/smoke.js). Android's webview works differently
+# enough from the desktop ones that a build that compiles can still be broken.
+name: Android check
+
+on:
+  pull_request:
+    paths:
+      - "apps/desktop/**"
+      - "crates/**"
+      - "Cargo.lock"
+      - ".github/workflows/android-check.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: x86_64-linux-android
+
+      # For the emulator's processor, with the webview's inspector on, which
+      # is how the test sees the page.
+      - name: Build
+        working-directory: apps/desktop
+        env:
+          ANDROID_KEYSTORE: ${{ runner.temp }}/test.jks
+          ANDROID_KEYSTORE_PASSWORD: throwaway
+          ANDROID_KEY_ALIAS: beacon
+        run: |
+          keytool -genkeypair -keystore "$ANDROID_KEYSTORE" -storetype PKCS12 -alias beacon \
+            -keyalg RSA -keysize 2048 -validity 2 -dname "CN=Beacon test" -storepass throwaway
+          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          npm ci
+          npm run tauri -- android build --apk --target x86_64 --features tauri/devtools
+
+      - name: Let the emulator use the machine's virtualization
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Use Beacon in an emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -no-audio -no-boot-anim -no-snapshot -camera-front emulated -camera-back emulated
+          disable-animations: true
+          script: bash apps/desktop/tests/android/run.sh "$RUNNER_TEMP/shots"
+
+      # Small enough to look at from the log, without a download.
+      - name: Print small screenshots
+        if: always()
+        run: |
+          sudo apt-get install -y imagemagick >/dev/null
+          for shot in "$RUNNER_TEMP"/shots/*.png; do
+            echo "$(basename "$shot") data:image/jpeg;base64,$(convert "$shot" -resize 320x -quality 45 jpg:- | base64 -w0)"
+          done
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: android-screenshots
+          path: ${{ runner.temp }}/shots
+          retention-days: 7

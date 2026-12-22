@@ -71,3 +71,7 @@ npm run tauri -- android build --apk --target aarch64     # an APK
 The Android project is in `apps/desktop/src-tauri/gen/android`. What Rust asks
 of Android (the microphone, the call notification, saving a file) goes through
 `PhonePlugin.kt`, called from `src/shell/phone.rs`.
+
+Every pull request that touches the app also runs it in an emulator on GitHub
+(`.github/workflows/android-check.yml`), which sets a name, chats, calls and
+turns on the camera. Its screenshots are attached to the run.
