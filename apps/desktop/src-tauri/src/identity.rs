@@ -15,7 +15,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
-use crate::{CmdResult, call, err};
+use crate::{CmdResult, call, err, shell};
 
 #[derive(Serialize)]
 pub struct SavedBackup {
@@ -32,16 +32,10 @@ pub fn backup_identity(
     password: String,
 ) -> CmdResult<SavedBackup> {
     let text = node.backup_identity(&password).map_err(err)?;
-    let dir = app
-        .path()
-        .download_dir()
-        .or_else(|_| app.path().app_data_dir())
-        .map_err(err)?;
-    std::fs::create_dir_all(&dir).map_err(err)?;
     let name = file_safe(&node.display_name().unwrap_or_default());
     let day = date(beacon_core::now_ms());
-    let path = unused(dir.join(format!("Beacon identity - {name} - {day}.txt")));
-    std::fs::write(&path, text).map_err(err)?;
+    let name = format!("Beacon identity - {name} - {day}.txt");
+    let path = shell::save_download(&app, &name, &text).map_err(err)?;
     tracing::info!(path = %path.display(), protected = !password.is_empty(), "identity backed up");
     Ok(SavedBackup {
         file_name: path
@@ -96,7 +90,7 @@ pub async fn restore_identity(
     );
     app.state::<call::CallApp>().inner().leave();
     let _ = node.shutdown().await;
-    app.restart();
+    shell::restart(&app);
 }
 
 /// A one-time code that lets another PC join this account.
@@ -117,7 +111,7 @@ pub async fn link_device(app: AppHandle, node: State<'_, Node>, code: String) ->
     );
     app.state::<call::CallApp>().inner().leave();
     let _ = node.shutdown().await;
-    app.restart();
+    shell::restart(&app);
 }
 
 /// A name that is safe in a file name on every OS.
@@ -133,25 +127,6 @@ fn file_safe(name: &str) -> String {
         .collect();
     let s = s.trim().trim_matches('.').to_string();
     if s.is_empty() { "me".into() } else { s }
-}
-
-/// `path`, or `path (2)`, `path (3)`... if it exists.
-fn unused(path: PathBuf) -> PathBuf {
-    if !path.exists() {
-        return path;
-    }
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let ext = path
-        .extension()
-        .map(|s| format!(".{}", s.to_string_lossy()))
-        .unwrap_or_default();
-    (2..)
-        .map(|n| path.with_file_name(format!("{stem} ({n}){ext}")))
-        .find(|p| !p.exists())
-        .expect("some number is free")
 }
 
 /// YYYY-MM-DD (UTC) for a Unix time in milliseconds.
