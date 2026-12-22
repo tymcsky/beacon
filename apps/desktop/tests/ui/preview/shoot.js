@@ -74,8 +74,20 @@ const SCENES = {
       async (page) => (await page.click("#me"), page.click(`.prefs-nav [data-pane="${pane}"]`)),
     ]),
   ),
+  "remove-device": async (page) => {
+    await page.click("#me");
+    await page.click('.prefs-nav [data-pane="app"]');
+    await page.locator("#device-list").scrollIntoViewIfNeeded();
+    await page.click("#device-list .btn");
+  },
+  "devices": async (page) => {
+    await page.click("#me");
+    await page.click('.prefs-nav [data-pane="app"]');
+    await page.locator(".prefs-pane:not([hidden]) > :last-child").scrollIntoViewIfNeeded();
+  },
   "server-settings": async (page) => page.click("#server-options"),
   "call-lobby": async (page) => setView(page, "call"),
+  "call-elsewhere": { scene: { callElsewhere: true }, run: async (page) => setView(page, "call") },
   "in-call": { scene: { inCall: true }, run: async (page) => setView(page, "call") },
   "soundboard": { scene: { inCall: true }, run: async (page) => (await setView(page, "call"), page.click("#sb-toggle")) },
   "call-settings": { scene: { inCall: true }, run: async (page) => (await setView(page, "call"), page.click('.ctrl[data-ctrl="settings"]')) },

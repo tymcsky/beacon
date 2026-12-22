@@ -324,6 +324,10 @@ pub enum CallEvent {
         server: ServerId,
         peers: Vec<CallPeer>,
     },
+    /// We joined a call on another of our devices, so this one ended here.
+    Moved {
+        server: ServerId,
+    },
     /// A media connection to a peer opened.
     PeerJoined {
         peer: PublicKey,
@@ -470,6 +474,7 @@ impl Node {
             .unwrap()
             .extend([tick, rates].map(AbortOnDropHandle::new));
 
+        self.share_call(server)?;
         self.announce(server, true).await;
         self.emit_presence(server);
         // Dial whoever is already in, where it's our turn.
@@ -1324,14 +1329,7 @@ async fn call_tick(call: Weak<CallState>) {
             });
         }
         // Anyone announced in the call that we have no link to.
-        let present: Vec<_> = {
-            let presence = inner.presence.lock().unwrap();
-            presence
-                .get(&call.server)
-                .map(|m| m.iter().map(|(id, e)| (*id, e.since)).collect())
-                .unwrap_or_default()
-        };
-        for (peer, since) in present {
+        for (peer, since) in node.friends_present(call.server) {
             if call.links.lock().unwrap().contains_key(&peer) {
                 continue;
             }

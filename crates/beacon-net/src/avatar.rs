@@ -224,9 +224,7 @@ impl Node {
             debug!(%server, "ignoring invalid profile");
             return;
         };
-        if profile.peer == self.id() {
-            return;
-        }
+        // Ours too: we may have changed our photo on another device.
         let peer = profile.peer;
         let old = self.store(|s| s.profile(&peer)).ok().flatten();
         let newer = match self.store(|s| s.save_profile(&profile)) {

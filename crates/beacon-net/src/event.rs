@@ -41,6 +41,17 @@ pub enum Event {
         server: ServerId,
         photo: Option<beacon_core::BlobHash>,
     },
+    /// Our name, servers or conversations changed on another of our devices,
+    /// or our list of devices did.
+    AccountChanged,
+    /// Another of our devices removed this one from the account. Restart the
+    /// node: everything here is erased when it opens again.
+    SignedOut,
+    /// Another of our devices read a feed; see [`crate::Node::read_elsewhere`].
+    ReadElsewhere { feed: ServerId },
+    /// Another of our devices changed an app setting; see
+    /// [`crate::Node::account_setting`].
+    AccountSetting { key: String },
     /// The server's creator kicked or banned this peer, so the server is
     /// gone from this device.
     Removed {

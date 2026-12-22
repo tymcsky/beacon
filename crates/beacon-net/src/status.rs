@@ -8,6 +8,11 @@
 //! as offline a couple of minutes later; someone who quits or goes
 //! invisible sends [`Availability::Offline`] and disappears at once.
 //!
+//! Someone on several devices has one status. Friends keep the newest they
+//! heard, so the devices listen to each other: one with less to say (idle,
+//! while a game runs on another) stays quiet, and when one quits, those
+//! still on speak up.
+//!
 //! A status is ~150 bytes, so this costs each server one small broadcast
 //! per person per minute. Someone invisible sends nothing at all.
 
@@ -51,6 +56,28 @@ struct Mine {
     game: Option<Game>,
 }
 
+impl Mine {
+    /// How much this says about us: the device that says the most speaks
+    /// for the account.
+    fn weight(&self) -> (u8, bool, u64) {
+        let availability = match self.availability {
+            None | Some(Availability::Offline) => 0,
+            Some(Availability::Idle) => 1,
+            Some(Availability::Online) => 2,
+            Some(Availability::DoNotDisturb) => 3,
+        };
+        let since = self.game.as_ref().map_or(0, |g| g.since_ms);
+        (availability, self.game.is_some(), since)
+    }
+}
+
+/// What another of our devices last said in a server.
+struct Ours {
+    said: Mine,
+    at_ms: u64,
+    seen: Instant,
+}
+
 struct Entry {
     status: PeerStatus,
     at_ms: u64,
@@ -63,6 +90,7 @@ struct Entry {
 pub(crate) struct Statuses {
     mine: Mutex<Mine>,
     peers: Mutex<HashMap<ServerId, HashMap<PublicKey, Entry>>>,
+    ours: Mutex<HashMap<ServerId, Ours>>,
     task: Mutex<Option<AbortOnDropHandle<()>>>,
 }
 
@@ -122,6 +150,64 @@ impl Node {
         self.broadcast_status(server, availability, game).await;
     }
 
+    /// Repeats our status on `server`'s topic, unless another of our devices
+    /// has more to say and is saying it.
+    async fn repeat_status(&self, server: ServerId) {
+        let mine = self.inner.statuses.mine.lock().unwrap().clone();
+        let outdone = self
+            .said_elsewhere(server)
+            .is_some_and(|said| said.weight() > mine.weight());
+        if mine.availability.is_some() && !outdone {
+            self.announce_status(server).await;
+        }
+    }
+
+    /// Another of our devices left `server`'s topic, maybe without a word:
+    /// stop leaving our status to it.
+    pub(crate) fn on_own_device_down(&self, server: ServerId) {
+        if let Some(o) = self.inner.statuses.ours.lock().unwrap().get_mut(&server) {
+            o.said = Mine::default();
+        }
+        self.on_status_neighbor_up(server);
+    }
+
+    /// What another of our devices says in `server`, if it is still on.
+    fn said_elsewhere(&self, server: ServerId) -> Option<Mine> {
+        let ours = self.inner.statuses.ours.lock().unwrap();
+        ours.get(&server)
+            .filter(|o| o.said.availability.is_some() && o.seen.elapsed() < STATUS_TTL)
+            .map(|o| o.said.clone())
+    }
+
+    /// Hears another of our devices, and corrects it if we have more to
+    /// say: it may have gone offline while we're still here.
+    fn on_own_status(&self, server: ServerId, status: Status) {
+        let said = Mine {
+            availability: Some(status.availability).filter(|a| *a != Availability::Offline),
+            game: status.game,
+        };
+        let mine = self.inner.statuses.mine.lock().unwrap().clone();
+        let more = mine.weight() > said.weight();
+        {
+            let mut ours = self.inner.statuses.ours.lock().unwrap();
+            if ours.get(&server).is_some_and(|o| o.at_ms >= status.at_ms) {
+                return;
+            }
+            let heard = Ours {
+                said,
+                at_ms: status.at_ms,
+                seen: Instant::now(),
+            };
+            ours.insert(server, heard);
+        }
+        if more {
+            let node = self.clone();
+            self.inner
+                .rt
+                .spawn(async move { node.announce_status(server).await });
+        }
+    }
+
     async fn broadcast_status(
         &self,
         server: ServerId,
@@ -137,7 +223,14 @@ impl Node {
             .map(|t| t.sender.clone());
         let Some(sender) = sender else { return };
         let key = &self.inner.account;
-        let Ok(status) = Status::new(key, server, availability, game, beacon_core::now_ms()) else {
+        // Newer than what our other devices said, even if their clock is
+        // ahead, or friends would keep theirs.
+        let last = {
+            let ours = self.inner.statuses.ours.lock().unwrap();
+            ours.get(&server).map_or(0, |o| o.at_ms + 1)
+        };
+        let at = beacon_core::now_ms().max(last);
+        let Ok(status) = Status::new(key, server, availability, game, at) else {
             return;
         };
         let Ok(wire) = postcard::to_stdvec(&Wire::Status(status.to_bytes())) else {
@@ -163,6 +256,7 @@ impl Node {
             return;
         }
         for server in self.servers().unwrap_or_default() {
+            // Another of our devices that is still on hears this and speaks up.
             self.broadcast_status(server.id, Availability::Offline, None)
                 .await;
         }
@@ -185,13 +279,13 @@ impl Node {
         let node = self.clone();
         self.inner
             .rt
-            .spawn(async move { node.announce_status(server).await });
+            .spawn(async move { node.repeat_status(server).await });
     }
 
     /// Takes in a status heard on `server`'s topic.
     pub(crate) fn on_status(&self, server: ServerId, bytes: &[u8]) {
         let status = match Status::from_bytes(bytes) {
-            Ok(s) if s.server == server && s.peer != self.id() => s,
+            Ok(s) if s.server == server => s,
             _ => {
                 debug!(%server, "ignoring invalid status");
                 return;
@@ -199,6 +293,9 @@ impl Node {
         };
         if beacon_core::now_ms().abs_diff(status.at_ms) > MAX_SKEW_MS {
             return;
+        }
+        if status.peer == self.id() {
+            return self.on_own_status(server, status);
         }
         let peer = status.peer;
         let new = PeerStatus {
@@ -289,6 +386,7 @@ impl Node {
     /// Drops what we know of a server's statuses, when leaving it.
     pub(crate) fn forget_statuses(&self, server: ServerId) {
         self.inner.statuses.peers.lock().unwrap().remove(&server);
+        self.inner.statuses.ours.lock().unwrap().remove(&server);
     }
 }
 
@@ -303,11 +401,8 @@ async fn status_loop(inner: Weak<Inner>) {
         node.expire_statuses();
         if last_announce.elapsed() >= STATUS_EVERY {
             last_announce = Instant::now();
-            let visible = node.inner.statuses.mine.lock().unwrap().availability;
-            if visible.is_some() {
-                for server in node.servers().unwrap_or_default() {
-                    node.announce_status(server.id).await;
-                }
+            for server in node.servers().unwrap_or_default() {
+                node.repeat_status(server.id).await;
             }
         }
     }

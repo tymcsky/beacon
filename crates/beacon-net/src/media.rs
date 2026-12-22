@@ -274,7 +274,6 @@ impl Node {
     }
 
     fn providers(&self, server: ServerId, author: Option<EndpointId>) -> Vec<EndpointId> {
-        let me = self.id();
         let mut seen = HashSet::new();
         let neighbors = self
             .inner
@@ -299,7 +298,7 @@ impl Node {
             .into_iter()
             .chain(neighbors)
             .chain(known)
-            .filter(|p| *p != me && *p != my_pc && seen.insert(*p))
+            .filter(|p| *p != my_pc && seen.insert(*p))
             .collect()
     }
 

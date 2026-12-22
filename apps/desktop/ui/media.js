@@ -42,7 +42,7 @@ const MediaUI = (() => {
       invoke("open_link", { url }).catch(showError);
       return;
     }
-    const dlg = /** @type {HTMLDialogElement} */ (document.getElementById("link-dialog"));
+    const dlg = /** @type {HTMLDialogElement} */ (document.getElementById("open-link-dialog"));
     document.getElementById("link-why").textContent = why;
     document.getElementById("link-url").textContent = url;
     const ok = document.getElementById("confirm-link");

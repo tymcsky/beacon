@@ -18,7 +18,7 @@
 //! records which it was, so a restore knows whether to ask.
 
 use argon2::Argon2;
-use beacon_core::{PublicKey, SecretKey, Server};
+use beacon_core::{DeviceCert, PublicKey, SecretKey, Server};
 use chacha20poly1305::{
     ChaCha20Poly1305, KeyInit,
     aead::{Aead, Payload},
@@ -53,6 +53,31 @@ pub struct Identity {
     pub display_name: Option<String>,
     pub servers: Vec<BackedUpServer>,
     pub created_at_ms: u64,
+    /// Certificates of the account's devices, so a new one can reach them
+    /// all. Older versions ignore them.
+    devices: Vec<DeviceCert>,
+}
+
+/// What a backup from before device certificates holds.
+#[cfg_attr(test, derive(Serialize))]
+#[derive(Deserialize)]
+struct IdentityV1 {
+    secret_key: [u8; 32],
+    display_name: Option<String>,
+    servers: Vec<BackedUpServer>,
+    created_at_ms: u64,
+}
+
+impl From<IdentityV1> for Identity {
+    fn from(old: IdentityV1) -> Self {
+        Self {
+            secret_key: old.secret_key,
+            display_name: old.display_name,
+            servers: old.servers,
+            created_at_ms: old.created_at_ms,
+            devices: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,15 +98,19 @@ impl Identity {
     /// Encodes the backup as text, encrypted with `password` (empty for
     /// none).
     pub fn to_text(&self, password: &str) -> String {
+        let plain = postcard::to_stdvec(self).expect("postcard encoding to a Vec cannot fail");
+        Self::seal(&plain, password)
+    }
+
+    fn seal(plain: &[u8], password: &str) -> String {
         let salt: [u8; 16] = rand_bytes();
         let nonce: [u8; 12] = rand_bytes();
-        let plain = postcard::to_stdvec(self).expect("postcard encoding to a Vec cannot fail");
         let cipher = cipher(password, &salt);
         let ciphertext = cipher
             .encrypt(
                 (&nonce).into(),
                 Payload {
-                    msg: &plain,
+                    msg: plain,
                     aad: HEADER.as_bytes(),
                 },
             )
@@ -131,7 +160,10 @@ impl Identity {
                     BackupError::Damaged
                 }
             })?;
-        postcard::from_bytes(&plain).map_err(|_| BackupError::Damaged)
+        // Later versions add fields at the end.
+        postcard::from_bytes(&plain)
+            .or_else(|_| postcard::from_bytes::<IdentityV1>(&plain).map(Into::into))
+            .map_err(|_| BackupError::Damaged)
     }
 }
 
@@ -185,6 +217,7 @@ impl Store {
             display_name: self.display_name()?,
             servers,
             created_at_ms: beacon_core::now_ms(),
+            devices: self.own_certs()?,
         })
     }
 
@@ -195,11 +228,14 @@ impl Store {
     /// This PC keeps an endpoint key of its own, so it can be online at the
     /// same time as the account's other PCs; see [`beacon_core::DeviceCert`].
     pub fn restore_identity(&mut self, identity: &Identity) -> Result<()> {
-        let current = self.secret_key()?;
-        if current.to_bytes() != identity.secret_key && self.kv_get("device_key")?.is_none() {
-            // A fresh endpoint key rather than the old account's: that one
-            // still means the old account to everyone who knew it.
-            self.kv_set("device_key", &SecretKey::generate().to_bytes())?;
+        if self.secret_key()?.to_bytes() != identity.secret_key {
+            // What the old account's devices shared isn't the new one's.
+            self.clear_account_entries()?;
+            if self.kv_get("device_key")?.is_none() {
+                // A fresh endpoint key rather than the old account's: that
+                // one still means the old account to everyone who knew it.
+                self.kv_set("device_key", &SecretKey::generate().to_bytes())?;
+            }
         }
         self.kv_set("secret_key", &identity.secret_key)?;
         if let Some(name) = &identity.display_name
@@ -207,7 +243,13 @@ impl Store {
         {
             self.set_display_name(name)?;
         }
-        let me = identity.id();
+        for cert in &identity.devices {
+            // Only its own devices: a cert says nothing about anyone else.
+            if cert.account == identity.id() && cert.verify().is_ok() {
+                self.save_device(cert)?;
+            }
+        }
+        let me = self.device_key()?.public();
         for s in &identity.servers {
             if self.is_deleted(s.server.id)? {
                 continue;
@@ -273,6 +315,34 @@ mod tests {
             Identity::from_text(&damaged, ""),
             Err(BackupError::Damaged)
         ));
+    }
+
+    #[test]
+    fn backups_work_across_versions() {
+        let (_, id) = identity();
+        let old = IdentityV1 {
+            secret_key: id.secret_key,
+            display_name: id.display_name.clone(),
+            servers: id.servers.clone(),
+            created_at_ms: id.created_at_ms,
+        };
+        let plain = postcard::to_stdvec(&old).unwrap();
+        let text = Identity::seal(&plain, "hunter22");
+        assert_eq!(Identity::from_text(&text, "hunter22").unwrap(), id);
+
+        // The other way: an older version stops reading before the devices.
+        let mut linked = id.clone();
+        let device = SecretKey::generate();
+        linked.devices = vec![DeviceCert::new(&id.secret_key(), &device, 1)];
+        let new = postcard::to_stdvec(&linked).unwrap();
+        let read: IdentityV1 = postcard::from_bytes(&new).unwrap();
+        assert_eq!(read.servers, id.servers);
+
+        // Restoring learns of the account's other devices.
+        let mut fresh = Store::open_in_memory().unwrap();
+        fresh.restore_identity(&linked).unwrap();
+        let known = fresh.devices_of(&id.id()).unwrap();
+        assert_eq!(known, [id.id(), device.public()]);
     }
 
     #[test]
