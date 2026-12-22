@@ -143,6 +143,8 @@ Each server's text feed is an iroh-gossip topic whose id is the server id.
 - **Catch-up**: when two peers become gossip neighbors they run a sync over
   the `beacon/chat-sync/0` ALPN, each sending its version vector and getting
   back the history it lacks. Neighbors also re-sync every two minutes.
+- **Adding one.** The + beside "Beacons" in the sidebar creates a server or
+  joins one with an invite.
 - **Invites** are `beacon…` tickets holding the server id, its name and a few
   peer addresses. Anyone with an invite can join and read the history.
 - **Beacon photos**: whoever made a beacon can give it a photo in its
