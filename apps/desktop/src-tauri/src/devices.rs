@@ -43,9 +43,13 @@ pub fn remove_device(node: State<'_, Node>, device_id: String) -> CmdResult<()> 
 
 /// Tells the account's other devices what this one is called.
 pub fn announce(app: &AppHandle, node: &Node) {
-    if let Err(e) = node.name_device(&shell::device_name(app)) {
-        tracing::warn!("could not name this device: {e:#}");
-    }
+    let (app, node) = (app.clone(), node.clone());
+    // A phone has to ask Android, which answers later.
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(e) = node.name_device(&shell::device_name(&app)) {
+            tracing::warn!("could not name this device: {e:#}");
+        }
+    });
 }
 
 /// This device was removed from the account: restarts, which erases what it
