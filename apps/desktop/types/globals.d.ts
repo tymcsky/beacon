@@ -6,6 +6,7 @@
 // app they are plain globals.
 declare const TileGrid: typeof import("../ui/tile-grid.js");
 declare const VideoCodecs: typeof import("../ui/video_codecs.js");
+declare const HevcSize: typeof import("../ui/hevc-size.js");
 declare const VideoRecv: typeof import("../ui/video_recv.js");
 declare const NewMessage: typeof import("../ui/new-message.js");
 

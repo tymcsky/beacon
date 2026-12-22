@@ -1,9 +1,9 @@
 // Friends' video: encoded frames pulled from Rust in batches, decoded here
 // with WebCodecs and drawn on their tiles' canvases.
 //
-// Loaded after main.js, whose helpers (call) it uses, and log.js, and
-// before call.js, which creates it with what it needs to know about the
-// call.
+// Loaded after main.js, whose helpers (call) it uses, log.js and
+// hevc-size.js, and before call.js, which creates it with what it needs to
+// know about the call.
 
 const VideoRecv = (() => {
   // peer id (32) | track | flags | timestamp (8, LE) | data; Rust's
@@ -56,7 +56,7 @@ const VideoRecv = (() => {
   // frames are drawn (none while it has no tile).
   function create(hooks) {
     const supported = typeof VideoEncoder !== "undefined" && typeof VideoDecoder !== "undefined";
-    const decoders = new Map(); // "peer:track" -> { decoder, codec, needKey, behindSince }
+    const decoders = new Map(); // "peer:track" -> { decoder, codec, config, size, needKey, behindSince }
     const failures = new Map(); // "peer:track" -> decoder failures
     let pulling = false;
 
@@ -97,18 +97,32 @@ const VideoRecv = (() => {
         });
         const software = (failures.get(key) ?? 0) >= SOFTWARE_AFTER;
         if (software) uiLog("info", `decoding ${track} from ${peer.slice(0, 10)} in software`);
-        try {
-          d.decoder.configure({
-            codec,
-            optimizeForLatency: true,
-            hardwareAcceleration: software ? "prefer-software" : "no-preference",
-          });
-        } catch (e) {
-          uiLog("warn", `can't decode ${codec}: ${e?.message || e}`);
-        }
+        d.config = {
+          codec,
+          optimizeForLatency: true,
+          hardwareAcceleration: software ? "prefer-software" : "no-preference",
+        };
+        configure(d, {});
         decoders.set(key, d);
       }
       return d;
+    }
+
+    function configure(d, size) {
+      try {
+        d.decoder.configure({ ...d.config, ...size });
+      } catch (e) {
+        uiLog("warn", `can't decode ${d.codec}: ${e?.message || e}`);
+      }
+    }
+
+    // Tells an H.265 decoder the size of the keyframe it gets next, when
+    // that is new to it (see hevc-size.js).
+    function followSize(d, keyframe) {
+      const size = d.codec.startsWith("hvc1") ? HevcSize.read(keyframe) : null;
+      if (!size || (size.width === d.size?.width && size.height === d.size?.height)) return;
+      d.size = size;
+      configure(d, { codedWidth: size.width, codedHeight: size.height });
     }
 
     function close(key) {
@@ -160,6 +174,7 @@ const VideoRecv = (() => {
         }
       }
       d.needKey = false;
+      if (key) followSize(d, u8.subarray(HEADER));
       try {
         d.decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: ts, data: u8.subarray(HEADER) }));
       } catch (e) {
