@@ -166,6 +166,7 @@ pub async fn join_call(
     server_id: String,
 ) -> CmdResult<CallDto> {
     let server: ServerId = self::server_id(&server_id)?;
+    crate::shell::prepare_call(&handle).await;
     // Leave any call first, so its audio devices are free.
     app.active.lock().unwrap().take();
     app.video_in.clear();

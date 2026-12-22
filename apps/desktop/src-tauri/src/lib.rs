@@ -28,13 +28,16 @@ mod events;
 mod identity;
 mod logs;
 mod media;
+#[cfg(desktop)]
 mod overlay;
 mod people;
 mod photos;
 mod presence;
 mod ptt;
 mod shell;
+#[cfg(desktop)]
 mod tray;
+#[cfg(desktop)]
 mod updater;
 
 use beacon_core::{ChatMessage, Server, ServerId};
@@ -513,8 +516,11 @@ pub fn run() {
         .on_window_event(shell::on_window_event)
         .invoke_handler(tauri::generate_handler![
             app_version,
+            #[cfg(desktop)]
             updater::update_ready,
+            #[cfg(desktop)]
             updater::check_for_update,
+            #[cfg(desktop)]
             updater::install_update,
             whoami,
             set_name,
@@ -589,8 +595,11 @@ pub fn run() {
             call::request_keyframe,
             call::ui_log,
             ptt::set_push_to_talk,
+            #[cfg(desktop)]
             overlay::set_overlay,
+            #[cfg(desktop)]
             overlay::overlay_update,
+            #[cfg(desktop)]
             overlay::overlay_state,
             ptt::ptt_local_key,
             identity::backup_identity,

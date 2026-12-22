@@ -72,7 +72,12 @@ pub fn spawn(app: AppHandle, node: Node) {
 }
 
 fn run(app: AppHandle, node: Node, wake: mpsc::Receiver<()>) {
-    let mut sys = System::new().ok();
+    // Phones don't let apps see what else is running.
+    let mut sys = if cfg!(mobile) {
+        None
+    } else {
+        System::new().ok()
+    };
     let mut playing: Option<Game> = None;
     loop {
         let prefs = app.state::<Activity>().prefs();

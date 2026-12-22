@@ -6,9 +6,11 @@
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.overlay.json",
     "test": "node --test \"tests/ui/*.test.js\"",
     "check": "npm run typecheck && npm test",
-    "preview": "node tests/ui/preview/shoot.js"
+    "preview": "node tests/ui/preview/shoot.js",
+    "tauri": "tauri"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "2.13.1",
     "typescript": "^7.1.2"
   }
 }

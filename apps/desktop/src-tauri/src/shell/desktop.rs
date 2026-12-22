@@ -112,6 +112,9 @@ fn badge_icon() -> tauri::image::Image<'static> {
     tauri::image::Image::new_owned(rgba, SIZE, SIZE)
 }
 
+/// Computers ask for the microphone by themselves.
+pub async fn prepare_call(_app: &AppHandle) {}
+
 /// Updates the tray for joining or leaving a call.
 pub fn set_in_call(app: &AppHandle, in_call: bool) {
     tray::set_in_call(app, in_call);

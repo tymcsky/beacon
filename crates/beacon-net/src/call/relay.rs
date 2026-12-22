@@ -134,11 +134,12 @@ pub(super) fn pick_hub(
 }
 
 impl Relay {
-    /// What we do with forwarded screenshares: take them, and forward them.
+    /// What we do with forwarded screenshares: take them, and forward them,
+    /// except on a phone, whose battery and mobile data that would use up.
     pub(super) fn caps(&self) -> RelayCaps {
         RelayCaps {
             receive: true,
-            forward: true,
+            forward: !cfg!(any(target_os = "android", target_os = "ios")),
         }
     }
 
