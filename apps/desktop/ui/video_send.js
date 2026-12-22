@@ -8,7 +8,7 @@
 // -> Outbox, which hands frames to Rust in order.
 //
 // Loaded after main.js, whose helpers (call, invoke, listen, showError) it
-// uses, log.js, video_outbox.js and video_codecs.js, and before call.js,
+// uses, log.js, camera.js, video_outbox.js and video_codecs.js, and before call.js,
 // which shows the tracks and connects it to the call.
 
 const VideoSend = (() => {
@@ -104,54 +104,13 @@ const VideoSend = (() => {
     return [Math.max(2, Math.round((w * scale) / 2) * 2), Math.max(2, Math.round((h * scale) / 2) * 2)];
   }
 
-  // Webcam presets, picked in Settings. Like the screen's, the bitrates are
-  // "auto" ceilings, and a camera steps down in resolution as the bitrate
-  // drops (see setBitrate). A camera that can't do the preset gives its
-  // closest mode.
-  const CAMERA_PRESETS = {
-    "360p30": { width: 640, height: 360, fps: 30, bps: 500_000 },
-    "480p30": { width: 854, height: 480, fps: 30, bps: 800_000 },
-    "720p30": { width: 1280, height: 720, fps: 30, bps: 1_500_000 },
-    "720p60": { width: 1280, height: 720, fps: 60, bps: 2_500_000 },
-    "1080p30": { width: 1920, height: 1080, fps: 30, bps: 3_000_000 },
-    "1080p60": { width: 1920, height: 1080, fps: 60, bps: 4_500_000 },
-  };
-  const DEFAULT_CAMERA = "720p30";
-
-  function cameraChoice() {
-    const q = localStorage.getItem("beacon.camera.quality");
-    const b = localStorage.getItem("beacon.camera.bitrate");
-    return {
-      quality: CAMERA_PRESETS[q] ? q : DEFAULT_CAMERA,
-      bitrate: b && (b === "auto" || Number(b) > 0) ? b : "auto",
-    };
-  }
-
-  async function openCamera(preset) {
-    const video = {
-      width: { ideal: preset.width },
-      height: { ideal: preset.height },
-      frameRate: { ideal: preset.fps, max: preset.fps },
-    };
-    const id = localStorage.getItem("beacon.camera");
-    if (id) {
-      try {
-        return await navigator.mediaDevices.getUserMedia({ audio: false, video: { ...video, deviceId: { exact: id } } });
-      } catch (e) {
-        if (e?.name === "NotAllowedError") throw e;
-        // The chosen camera is gone: use the default.
-      }
-    }
-    return navigator.mediaDevices.getUserMedia({ audio: false, video });
-  }
-
   async function startTrack(kind) {
     if (!supported) throw new Error("Video isn't supported in this webview.");
     const camera = kind === "camera";
-    const choice = camera ? cameraChoice() : shareChoice();
-    const preset = (camera ? CAMERA_PRESETS : SHARE_PRESETS)[choice.quality];
+    const choice = camera ? Camera.choice() : shareChoice();
+    const preset = (camera ? Camera.PRESETS : SHARE_PRESETS)[choice.quality];
     const stream = camera
-      ? await openCamera(preset)
+      ? await Camera.open(preset)
       : await navigator.mediaDevices.getDisplayMedia({
           audio: false,
           // Ask the capturer for the preset size and rate so it does the
@@ -577,9 +536,7 @@ const VideoSend = (() => {
     local,
     SHARE_PRESETS,
     DEFAULT_SHARE,
-    CAMERA_PRESETS,
     shareChoice,
-    cameraChoice,
     connect,
     start: startTrack,
     stop: stopTrack,
