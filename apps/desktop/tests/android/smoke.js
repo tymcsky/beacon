@@ -9,7 +9,7 @@
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
-const { sentPicture, turnedPicture } = require("./picture.js");
+const { sentPicture } = require("./picture.js");
 
 const APP = "app.beacon.desktop";
 const PORT = 9222;
@@ -164,7 +164,6 @@ async function videoCall(page) {
     return w && Math.abs(width / height - w / h) < 0.05 ? width + "x" + height : "";
   })()`;
   console.log("upright, the camera sends", await page.until("the camera's shape", fits));
-  console.log("a sideways frame, turned:", await page.run(turnedPicture));
   await arrives(page, "upright");
   await page.tap(".tile-flip");
   await page.until("the other camera", `Camera.facesAway(VideoSend.local.camera.track) && !VideoSend.local.camera.flipping`);
