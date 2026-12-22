@@ -22,14 +22,16 @@ use std::{
 };
 
 use beacon_core::{
-    ActionKind, BlobHash, ChatMessage, DeviceCert, LegacyServerDeletion, MessageAction, MessageId,
-    ModAction, ModKind, Profile, PublicKey, SecretKey, Server, ServerDeletion, ServerId,
-    ServerOwner,
+    ActionKind, BlobHash, ChatMessage, LegacyServerDeletion, MessageAction, MessageId, ModAction,
+    ModKind, Profile, PublicKey, SecretKey, Server, ServerDeletion, ServerId, ServerOwner,
 };
+mod account;
 pub mod backup;
+mod devices;
 mod members;
 mod server_photo;
 mod sounds;
+pub use account::AccountEntry;
 pub use backup::{BackupError, Identity};
 
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
@@ -732,6 +734,7 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS devices_account ON devices(account);",
         )?;
+        account::init(&conn)?;
         // Added after the first release: who created each server.
         let has_owner: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('servers') WHERE name = 'owner'")?
@@ -819,65 +822,6 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
-    }
-
-    // ---- other people's devices ----
-
-    /// Keeps a checked device certificate. A device belongs to one account:
-    /// the newest certificate for it wins.
-    pub fn save_device(&self, cert: &DeviceCert) -> Result<bool> {
-        cert.verify()?;
-        if cert.device == cert.account {
-            return Ok(false);
-        }
-        let changed = self.conn.execute(
-            "INSERT INTO devices (device, account, cert, seen_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(device) DO UPDATE SET account = excluded.account,
-                 cert = excluded.cert, seen_at = excluded.seen_at
-             WHERE excluded.account != devices.account OR excluded.seen_at > devices.seen_at + 3600000",
-            params![
-                &cert.device.as_bytes()[..],
-                &cert.account.as_bytes()[..],
-                cert.to_bytes(),
-                beacon_core::now_ms() as i64
-            ],
-        )? > 0;
-        Ok(changed)
-    }
-
-    /// The account an endpoint speaks for: from its certificate, or the
-    /// endpoint itself when it has none.
-    pub fn account_of(&self, device: &PublicKey) -> Result<PublicKey> {
-        let cert: Option<Vec<u8>> = self
-            .conn
-            .query_row(
-                "SELECT cert FROM devices WHERE device = ?1",
-                [&device.as_bytes()[..]],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(cert
-            .and_then(|c| DeviceCert::from_bytes(&c).ok())
-            .filter(|c| c.device == *device)
-            .map_or(*device, |c| c.account))
-    }
-
-    /// Every endpoint known to speak for `account`, the account's own key
-    /// first, then its other PCs, most recently seen first.
-    pub fn devices_of(&self, account: &PublicKey) -> Result<Vec<PublicKey>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT cert FROM devices WHERE account = ?1 ORDER BY seen_at DESC LIMIT 16",
-        )?;
-        let rows = stmt.query_map([&account.as_bytes()[..]], |r| r.get::<_, Vec<u8>>(0))?;
-        let mut out = vec![*account];
-        for row in rows {
-            if let Ok(c) = DeviceCert::from_bytes(&row?)
-                && c.account == *account
-            {
-                out.push(c.device);
-            }
-        }
-        Ok(out)
     }
 
     // ---- profiles ----

@@ -85,12 +85,14 @@ pub(crate) struct PresenceEntry {
 
 impl Node {
     /// Who is in `server`'s call, us included: everyone who announced it,
-    /// and, while we are in it, everyone connected to us in it.
+    /// and, while we are in it, everyone connected to us in it. We are
+    /// listed too when we are in it on another of our devices.
     pub fn call_presence(&self, server: ServerId) -> Vec<CallPeer> {
         let mut peers = self.present_peers(server);
         let Some(call) = self.call().filter(|c| c.server() == server) else {
             return peers;
         };
+        peers.retain(|p| p.id != self.id());
         // A call link is only accepted from someone in this same call, so it
         // counts even when their announcements stop reaching us. Otherwise
         // the call shows them while the list of who's in it doesn't.
@@ -128,6 +130,19 @@ impl Node {
             .collect();
         peers.sort_by_key(|(since, _)| *since);
         peers.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// Everyone else announced in `server`'s call, and since when.
+    pub(super) fn friends_present(&self, server: ServerId) -> Vec<(PublicKey, Instant)> {
+        let me = self.id();
+        let presence = self.inner.presence.lock().unwrap();
+        presence
+            .get(&server)
+            .into_iter()
+            .flatten()
+            .filter(|(id, _)| **id != me)
+            .map(|(id, e)| (*id, e.since))
+            .collect()
     }
 
     pub(super) fn emit_presence(&self, server: ServerId) {
@@ -190,7 +205,7 @@ impl Node {
     }
 
     pub(crate) fn on_presence(&self, server: ServerId, p: Presence) {
-        if p.server != server || p.peer == self.id() || !p.verify() {
+        if p.server != server || !p.verify() {
             return;
         }
         // Banned people don't show up in, or get dialed into, the call.
@@ -243,6 +258,16 @@ impl Node {
         };
         if changed {
             self.emit_presence(server);
+        }
+        if p.peer == self.id() {
+            // Another of our devices left the call: we're still in it here.
+            if !p.in_call && self.call().is_some_and(|c| c.server() == server) {
+                let node = self.clone();
+                self.inner
+                    .rt
+                    .spawn(async move { node.announce(server, true).await });
+            }
+            return;
         }
         if p.in_call
             && let Some(call) = self.inner.call.lock().unwrap().clone()

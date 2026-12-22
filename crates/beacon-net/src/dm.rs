@@ -107,13 +107,13 @@ struct Reply {
     version: Vec<u8>,
 }
 
-async fn write_frame(send: &mut SendStream, bytes: &[u8]) -> Result<()> {
+pub(crate) async fn write_frame(send: &mut SendStream, bytes: &[u8]) -> Result<()> {
     send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
     send.write_all(bytes).await?;
     Ok(())
 }
 
-async fn read_frame(recv: &mut RecvStream, max: usize) -> Result<Vec<u8>> {
+pub(crate) async fn read_frame(recv: &mut RecvStream, max: usize) -> Result<Vec<u8>> {
     let mut len = [0u8; 4];
     recv.read_exact(&mut len).await?;
     let len = u32::from_be_bytes(len) as usize;
@@ -163,6 +163,7 @@ impl Node {
             bail!("you can only message people who are in a beacon with you");
         }
         self.allow_dm(&peer)?;
+        self.share_dm_closed(&peer, None)?;
         let (dm, _) = self.store(|s| s.open_dm(peer))?;
         // Picks up anything they sent before we opened it on our side.
         self.spawn_dm_sync(dm.id);
@@ -181,7 +182,7 @@ impl Node {
     /// True when we take messages from `peer`: we allowed them, or we wrote
     /// to them (on any of our PCs).
     pub fn dm_allowed(&self, peer: &PublicKey) -> bool {
-        if self.dm_flag(DM_ALLOWED, peer) {
+        if self.dm_choice(DM_ALLOWED, peer) {
             return true;
         }
         let me = self.id();
@@ -192,14 +193,14 @@ impl Node {
     /// True when we declined `peer`'s messages and haven't written to them
     /// since.
     pub fn dm_blocked(&self, peer: &PublicKey) -> bool {
-        self.dm_flag(DM_BLOCKED, peer)
+        self.dm_choice(DM_BLOCKED, peer)
     }
 
     /// Allows `peer`'s messages: their request becomes a conversation, and
     /// a decline is undone.
     pub fn allow_dm(&self, peer: &PublicKey) -> Result<()> {
-        self.set_dm_flag(DM_BLOCKED, peer, false)?;
-        self.set_dm_flag(DM_ALLOWED, peer, true)?;
+        self.set_dm_choice(DM_BLOCKED, peer, false)?;
+        self.set_dm_choice(DM_ALLOWED, peer, true)?;
         let id = beacon_core::dm_id(&self.id(), peer);
         if self.is_dm(id) {
             // Anything they sent while we hadn't answered, both ways.
@@ -211,8 +212,8 @@ impl Node {
     /// Declines `peer`'s messages: deletes the conversation, and refuses
     /// anything more from them until we write to them.
     pub fn decline_dm(&self, peer: &PublicKey) -> Result<()> {
-        self.set_dm_flag(DM_ALLOWED, peer, false)?;
-        self.set_dm_flag(DM_BLOCKED, peer, true)?;
+        self.set_dm_choice(DM_ALLOWED, peer, false)?;
+        self.set_dm_choice(DM_BLOCKED, peer, true)?;
         let id = beacon_core::dm_id(&self.id(), peer);
         if self.is_dm(id) {
             self.close_dm(id)?;
@@ -226,24 +227,17 @@ impl Node {
         Ok(*peer != self.id() && self.store(|s| s.shares_server(peer))?)
     }
 
-    fn dm_flag(&self, kind: &str, peer: &PublicKey) -> bool {
-        self.setting(&format!("{kind}.{peer}"))
-            .ok()
-            .flatten()
-            .is_some_and(|v| v == b"1")
-    }
-
-    fn set_dm_flag(&self, kind: &str, peer: &PublicKey, on: bool) -> Result<()> {
-        let key = format!("{kind}.{peer}");
-        if !on && self.setting(&key)?.is_none() {
-            return Ok(());
-        }
-        self.set_setting(&key, if on { b"1" } else { b"0" })
-    }
-
-    /// Deletes a conversation and its history from this device. The other
-    /// person keeps their copy, and if they write again it comes back.
+    /// Deletes a conversation and its history from all of our devices. The
+    /// other person keeps their copy, and if they write again it comes back.
     pub fn close_dm(&self, id: ServerId) -> Result<()> {
+        if let Some(dm) = self.dm(id)? {
+            self.share_dm_closed(&dm.peer, Some(dm.last_ms))?;
+        }
+        self.forget_dm(id)
+    }
+
+    /// Drops a conversation from this device.
+    pub(crate) fn forget_dm(&self, id: ServerId) -> Result<()> {
         self.store(|s| s.remove_dm(id))?;
         self.forget_media(id);
         Ok(())
@@ -299,6 +293,7 @@ impl Node {
         if peer == self.id() {
             // Another PC of ours: bring each other up to date on every
             // conversation.
+            self.sync_our_devices();
             for dm in self.dms().unwrap_or_default() {
                 self.spawn_dm_sync(dm.id);
             }
@@ -413,6 +408,10 @@ impl Node {
         // A repair, if any, is in our doc now and goes out with the next
         // push; only two people share it, so there is no one else to tell.
         let imported = self.store(|s| s.import(id, bytes))?;
+        if self.dm(id)?.is_some_and(|dm| self.is_dm_closed(&dm)) {
+            // Only what we deleted, from someone who still has it.
+            return self.forget_dm(id);
+        }
         for msg in &imported.new_messages {
             let _ = self.inner.events.send(Event::Message(msg.clone()));
         }
@@ -427,6 +426,9 @@ impl Node {
         // Who it is: their endpoint, or the account its certificate names.
         let caller = self.account_of_conn(conn, hello.cert.as_deref());
         let me = self.id();
+        if caller == me && self.is_removed(&conn.remote_id()) {
+            bail!("that device was removed from this account");
+        }
         // Another PC of ours syncs our conversation with `with`; anyone else
         // syncs their conversation with us.
         let peer = match hello.with {
@@ -463,7 +465,9 @@ impl Node {
                 self.store(|s| s.open_dm(peer))?;
             }
             let imported = self.import_dm(id, &push);
-            if !existed && self.store(|s| s.messages(id, 1))?.is_empty() {
+            if !self.is_dm(id) {
+                // We deleted all of it earlier.
+            } else if !existed && self.store(|s| s.messages(id, 1))?.is_empty() {
                 // Nothing valid came: don't keep an empty conversation.
                 self.store(|s| s.remove_dm(id))?;
             } else if !existed {

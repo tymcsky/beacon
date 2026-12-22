@@ -99,7 +99,7 @@ const readKey = (id) => `beacon.read.${id}`;
 function markRead(id) {
   if (!id) return;
   localStorage.setItem(readKey(id), String(Date.now()));
-  if (state.unread.has(id)) invoke("mark_read", { id }).catch(() => {});
+  invoke("mark_read", { id }).catch(() => {});
 }
 
 async function loadMessages() {

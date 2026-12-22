@@ -546,12 +546,15 @@
             <span>Keep running in the tray when I close the window<span class="muted"> · your call carries on; quit from the tray icon by the clock</span></span>
           </label>
           <div class="settings-section">Identity</div>
-          <p class="muted small id-note">Your account is a key stored on this PC. Back it up so a reinstall can be you again, and link your other PCs so you can use Beacon on all of them, even at the same time.</p>
+          <p class="muted small id-note">Your account is a key stored on this PC. Back it up so a reinstall can be you again, and link your other PCs so you can use Beacon on all of them, even at the same time. Your Beacons, name, settings and what you've read stay the same on each.</p>
           <div class="photo-actions">
             <button type="button" id="backup-open" class="btn sm">Back up identity</button>
             <button type="button" id="restore-open" class="btn ghost sm">Restore from backup</button>
             <button type="button" id="link-open" class="btn ghost sm">Link another PC</button>
           </div>
+          <div class="settings-section">Your devices</div>
+          <ul id="device-list" class="ss-members"></ul>
+          <p class="muted small id-note">Lost or sold one? Remove it here, and it signs out and erases itself the next time it's online. Until then, whoever has it can still use your account.</p>
         </section>
       </div>
 
@@ -689,7 +692,7 @@
     <div class="ss-action">
       <div>
         <div class="ss-action-title">Leave Beacon</div>
-        <p class="muted small">Removes it and its history from this device. Friends see that you left, and you can come back with an invite.</p>
+        <p class="muted small">Removes it and its history from your devices. Friends see that you left, and you can come back with an invite.</p>
       </div>
       <button type="button" id="ss-leave" class="btn sm danger-outline">Leave</button>
     </div>
@@ -717,7 +720,7 @@
 
   <dialog id="leave-dialog">
     <h2>Leave <span id="leave-name"></span>?</h2>
-    <p class="muted">Its history is deleted from this device, and friends see that you left. They keep their copies, and you can rejoin with an invite.</p>
+    <p class="muted">Its history is deleted from your devices, and friends see that you left. They keep their copies, and you can rejoin with an invite.</p>
     <div class="row">
       <button class="btn ghost" data-close>Cancel</button>
       <button id="confirm-leave" class="btn danger">Leave</button>
@@ -736,14 +739,14 @@
 
   <dialog id="close-dm-dialog">
     <h2>Delete your conversation with <span id="close-dm-name"></span>?</h2>
-    <p class="muted">It is deleted from this device only. They keep their copy, and if they message you again it comes back, history included.</p>
+    <p class="muted">It is deleted from your devices only. They keep their copy, and if they message you again it comes back, history included.</p>
     <div class="row">
       <button class="btn ghost" data-close>Cancel</button>
       <button id="confirm-close-dm" class="btn danger">Delete</button>
     </div>
   </dialog>
 
-  <dialog id="link-dialog">
+  <dialog id="open-link-dialog">
     <h2>Open this link?</h2>
     <p class="muted" id="link-why"></p>
     <p class="link-full" id="link-url"></p>
@@ -768,6 +771,7 @@
   <script src="members.js"></script>
   <script src="server-dialogs.js"></script>
   <script src="server-settings.js"></script>
+  <script src="devices.js"></script>
   <script src="settings.js"></script>
   <script src="node-events.js"></script>
   <script src="updates.js"></script>

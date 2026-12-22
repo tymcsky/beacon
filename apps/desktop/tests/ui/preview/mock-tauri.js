@@ -208,7 +208,12 @@
     current_call: () => current,
     join_call: ({ serverId }) => (current = callInfo(serverId)),
     leave_call: () => (current = null),
-    call_presence: ({ serverId }) => (serverId === squad.id ? callPeers.map(({ id, name }) => ({ id, name })) : []),
+    call_presence: ({ serverId }) => {
+      if (serverId !== squad.id) return [];
+      // Our other device is in the call, and this one isn't.
+      const us = scene.callElsewhere ? [{ id: me.id, name: me.name }] : [];
+      return [...us, ...callPeers.map(({ id, name }) => ({ id, name }))];
+    },
     audio_devices: () => ({
       inputs: [
         { id: "yeti", name: "Microphone (Blue Yeti)", is_default: true },
@@ -234,6 +239,11 @@
     }),
     reveal_backup: () => null,
     link_code: () => "BEACON-7F3K-92QX",
+    our_devices: () => [
+      { id: hex("pc", 64), name: "GAMING-PC", this: true, seen_ms: null, leaving: false },
+      { id: hex("laptop", 64), name: "Laptop", this: false, seen_ms: now - 5 * min, leaving: false },
+      { id: hex("old", 64), name: "OLD-PC", this: false, seen_ms: now - 9 * 24 * 60 * min, leaving: true },
+    ],
     // Answers an empty batch after a while, like a call with no video yet.
     video_pull: () => new Promise((resolve) => setTimeout(() => resolve(new ArrayBuffer(0)), 1000)),
   };

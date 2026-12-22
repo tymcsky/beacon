@@ -108,13 +108,26 @@ async function loadRoster() {
   }
 }
 
-// Asks before kicking, banning or unbanning someone.
-// What the open moderation confirmation does once confirmed.
-let pendingModeration = null;
+// What the open confirmation does once confirmed.
+let pendingConfirm = null;
 
+/**
+ * Asks before doing something that matters.
+ * @param {{ title: string, text: string, ok: string, danger: boolean, run: () => Promise<void> }} question
+ */
+function askFirst({ title, text, ok, danger, run }) {
+  $("confirm-title").textContent = title;
+  $("confirm-text").textContent = text;
+  $("confirm-ok").textContent = ok;
+  $("confirm-ok").className = "btn " + (danger ? "danger" : "primary");
+  pendingConfirm = run;
+  $("confirm-dialog").showModal();
+}
+
+// Asks before kicking, banning or unbanning someone.
 function confirmModerate(info, m, action) {
   const who = m.name || "them";
-  const text = {
+  const [title, text, ok] = {
     kick: [
       `Remove ${who}?`,
       `${who} is removed from ${info.name} for everyone. They can come back if someone sends them an invite.`,
@@ -131,22 +144,23 @@ function confirmModerate(info, m, action) {
       "Unban",
     ],
   }[action];
-  $("confirm-title").textContent = text[0];
-  $("confirm-text").textContent = text[1];
-  $("confirm-ok").textContent = text[2];
-  $("confirm-ok").className = "btn " + (action === "unban" ? "primary" : "danger");
-  pendingModeration = async () => {
-    await call("moderate", { serverId: info.id, memberId: m.id, action });
-    await loadRoster();
-    if (action === "unban") await loadMessages();
-  };
-  $("confirm-dialog").showModal();
+  askFirst({
+    title,
+    text,
+    ok,
+    danger: action !== "unban",
+    run: async () => {
+      await call("moderate", { serverId: info.id, memberId: m.id, action });
+      await loadRoster();
+      if (action === "unban") await loadMessages();
+    },
+  });
 }
 
 $("confirm-ok").addEventListener("click", safe(async () => {
   $("confirm-dialog").close();
-  const run = pendingModeration;
-  pendingModeration = null;
+  const run = pendingConfirm;
+  pendingConfirm = null;
   if (run) await run();
 }));
 
