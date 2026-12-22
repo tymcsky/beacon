@@ -57,7 +57,8 @@ class Page {
   heard(m) {
     if (m.id) this.waiting.get(m.id)?.(m);
     else if (m.method === "Runtime.exceptionThrown") {
-      console.log("page error:", m.params.exceptionDetails.exception?.description ?? m.params.exceptionDetails.text);
+      const { exception, text, url, lineNumber } = m.params.exceptionDetails;
+      console.log("page error:", exception?.description ?? exception?.value ?? text, `${url ?? ""}:${lineNumber}`);
     }
   }
 
