@@ -51,7 +51,10 @@ From then on every release has `Beacon_<version>_android.apk`. Without the
 secrets a release still works, with no APK in it.
 
 To try one before releasing, run the Release workflow with **Test build only**
-ticked and download `android-apk` from the finished run.
+ticked, then open the finished run in your phone's browser, signed in to
+GitHub, and download the APK under **Artifacts**. Until the secrets are set, a
+test build is signed with a throwaway key: uninstall it before installing any
+other build, which erases Beacon's data on the phone.
 
 ## Building it yourself
 

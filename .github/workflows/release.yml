@@ -278,10 +278,19 @@ jobs:
           printf '%s' "$KEYSTORE" | base64 --decode > "$RUNNER_TEMP/beacon.jks"
           echo "ANDROID_KEYSTORE=$RUNNER_TEMP/beacon.jks" >> "$GITHUB_ENV"
 
+      # Android installs nothing unsigned, so a test build without the key
+      # gets one that is thrown away with this machine.
+      - name: Make a throwaway signing key
+        if: needs.prepare.outputs.android != 'true' && env.DRY_RUN == 'true'
+        run: |
+          keytool -genkeypair -keystore "$RUNNER_TEMP/test.jks" -storetype PKCS12 -alias beacon \
+            -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Beacon test build" -storepass throwaway
+          echo "ANDROID_KEYSTORE=$RUNNER_TEMP/test.jks" >> "$GITHUB_ENV"
+
       - name: Build the APK
         working-directory: apps/desktop
         env:
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || 'throwaway' }}
           ANDROID_KEY_ALIAS: beacon
         run: |
           export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
@@ -290,7 +299,7 @@ jobs:
 
       # A build that forgot the key would only fail on people's phones.
       - name: Check the signature
-        if: needs.prepare.outputs.android == 'true'
+        if: env.ANDROID_KEYSTORE != ''
         run: |
           tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$tools/apksigner" verify --print-certs "$APK_DIR/app-universal-release.apk"
@@ -303,11 +312,12 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
         run: gh release upload "$TAG" "$RUNNER_TEMP/$APK" --repo "$GITHUB_REPOSITORY" --clobber
 
-      # So a test build can be tried on a phone.
-      - uses: actions/upload-artifact@v4
-        if: needs.prepare.outputs.android == 'true' && env.DRY_RUN == 'true'
+      # So a test build can be tried on a phone, which opens the APK as it is
+      # but not one in a zip.
+      - uses: actions/upload-artifact@v7
+        if: env.DRY_RUN == 'true'
         with:
-          name: android-apk
+          archive: false
           path: ${{ runner.temp }}/${{ env.APK }}
           retention-days: 7
 
