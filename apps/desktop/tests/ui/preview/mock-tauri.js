@@ -239,6 +239,11 @@
     }),
     reveal_backup: () => null,
     link_code: () => "BEACON-7F3K-92QX",
+    our_devices: () => [
+      { id: hex("pc", 64), name: "GAMING-PC", this: true, seen_ms: null, leaving: false },
+      { id: hex("laptop", 64), name: "Laptop", this: false, seen_ms: now - 5 * min, leaving: false },
+      { id: hex("old", 64), name: "OLD-PC", this: false, seen_ms: now - 9 * 24 * 60 * min, leaving: true },
+    ],
     // Answers an empty batch after a while, like a call with no video yet.
     video_pull: () => new Promise((resolve) => setTimeout(() => resolve(new ArrayBuffer(0)), 1000)),
   };

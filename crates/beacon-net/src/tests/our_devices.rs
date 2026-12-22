@@ -5,12 +5,12 @@ use beacon_core::{Availability, Game};
 use super::*;
 
 /// Local-only mode has no address lookup: show each where the other is.
-fn introduce(a: &Node, b: &Node) {
+pub(super) fn introduce(a: &Node, b: &Node) {
     a.inner.lookup.add_endpoint_info(b.inner.endpoint.addr());
     b.inner.lookup.add_endpoint_info(a.inner.endpoint.addr());
 }
 
-async fn reopen(dir: &tempfile::TempDir, name: &str) -> Node {
+pub(super) async fn reopen(dir: &tempfile::TempDir, name: &str) -> Node {
     Node::spawn(dir.path().join(format!("{name}.db")), NetMode::LocalOnly)
         .await
         .unwrap()
@@ -18,7 +18,7 @@ async fn reopen(dir: &tempfile::TempDir, name: &str) -> Node {
 
 /// Links a new device to `pc`'s account and restarts it. They know where
 /// each other is, but nobody has told `pc` about it yet.
-async fn link(dir: &tempfile::TempDir, pc: &Node, name: &str) -> Node {
+pub(super) async fn link(dir: &tempfile::TempDir, pc: &Node, name: &str) -> Node {
     let new = node(dir, name).await;
     let code = pc.link_code().await.unwrap().to_string();
     new.link_with(&code).await.unwrap();
@@ -31,7 +31,7 @@ async fn link(dir: &tempfile::TempDir, pc: &Node, name: &str) -> Node {
     new
 }
 
-async fn wait_connected(a: &Node, b: &Node, server: ServerId) {
+pub(super) async fn wait_connected(a: &Node, b: &Node, server: ServerId) {
     wait_until("the devices to meet", || {
         let met = |n: &Node, other: &Node| {
             let neighbors = n.inner.neighbors.lock().unwrap();
@@ -44,11 +44,11 @@ async fn wait_connected(a: &Node, b: &Node, server: ServerId) {
     .await;
 }
 
-fn in_server(node: &Node, server: ServerId) -> bool {
+pub(super) fn in_server(node: &Node, server: ServerId) -> bool {
     node.servers().unwrap().iter().any(|s| s.id == server)
 }
 
-async fn stop(nodes: &[&Node]) {
+pub(super) async fn stop(nodes: &[&Node]) {
     for n in nodes {
         n.shutdown().await.unwrap();
     }

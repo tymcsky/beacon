@@ -15,11 +15,13 @@
 //! with `chat:update` (a message's new state) and `chat:mention` events.
 //! Online status is in [`presence`] (`presence:me`, `presence:changed`),
 //! and unread counts and notifications in [`activity`] (`unread:changed`).
-//! Identity backup and restore are in [`identity`].
+//! Identity backup and restore are in [`identity`], and the account's other
+//! devices in [`devices`].
 
 mod activity;
 mod call;
 mod chat;
+mod devices;
 mod dms;
 mod events;
 mod identity;
@@ -510,6 +512,7 @@ pub fn run() {
             app.manage(presence::Presence::default());
             events::forward(app.handle().clone(), node.clone());
             presence::spawn(app.handle().clone(), node.clone());
+            devices::announce(&node);
             app.manage(node);
             updater::spawn(app.handle().clone());
             ptt::spawn(app.handle().clone());
@@ -619,6 +622,8 @@ pub fn run() {
             identity::restore_identity,
             identity::link_code,
             identity::link_device,
+            devices::our_devices,
+            devices::remove_device,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Beacon")

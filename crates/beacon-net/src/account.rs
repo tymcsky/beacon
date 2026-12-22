@@ -6,13 +6,18 @@
 //! [`beacon_store::AccountEntry`]), and the newest one wins.
 //!
 //! What each entry means, and what happens when another device changes it,
-//! is here; how devices swap them is in [`sync`].
+//! is here; how devices swap them is in [`sync`], and removing a device in
+//! [`removal`].
 
 use beacon_store::AccountEntry;
 
 use super::*;
 
+mod removal;
 mod sync;
+pub use removal::OurDevice;
+use removal::Taken;
+pub(crate) use removal::open_store;
 pub use sync::ACCOUNT_ALPN;
 use sync::State;
 pub(crate) use sync::{AccountHandler, AccountSync};
@@ -228,13 +233,18 @@ impl Node {
 
 impl Node {
     /// Keeps what is newer in another device's state and acts on it.
-    async fn take_state(&self, from: EndpointId, state: State) -> Result<()> {
+    async fn take_state(&self, from: EndpointId, state: State) -> Result<Taken> {
+        let taken = self.check_removal(&from, &state)?;
+        if taken != Taken::Merged {
+            return Ok(taken);
+        }
+        self.note_device_seen(&from);
         for cert in &state.devices {
             self.on_device(cert);
         }
         let changed = self.store(|s| s.merge_account_entries(state.entries))?;
         if changed.is_empty() {
-            return Ok(());
+            return Ok(Taken::Merged);
         }
         debug!(from = %from.fmt_short(), count = changed.len(), "account changed on another device");
         let mut listed = false;
@@ -247,15 +257,17 @@ impl Node {
         if listed {
             let _ = self.inner.events.send(Event::AccountChanged);
         }
-        // Pass it on to any third device that only one of us can reach.
-        if self.endpoints_of(&self.id()).len() > 1 {
+        // Pass it on to any third device that only one of us can reach, and
+        // tell a removed one, which may be easier to reach from here.
+        let removed = changed.iter().any(|e| removal::is_removal(&e.key));
+        if removed || self.endpoints_of(&self.id()).len() > 1 {
             self.account_changed(Duration::ZERO);
         }
-        Ok(())
+        Ok(Taken::Merged)
     }
 
     /// Acts on one changed entry. Returns whether it changed our name,
-    /// servers or conversations.
+    /// servers, conversations or devices.
     async fn apply(
         &self,
         entry: &AccountEntry,
@@ -294,7 +306,7 @@ impl Node {
             return Ok(true);
         }
         // Anything else is from a newer version: kept, but not understood.
-        Ok(entry.key.starts_with(DM_CHOICES))
+        Ok(entry.key.starts_with(DM_CHOICES) || removal::is_device_entry(&entry.key))
     }
 
     async fn apply_server(

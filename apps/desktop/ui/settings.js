@@ -34,6 +34,7 @@ function openSettingsDialog(pane) {
   if (pane) showSettingsPane(pane);
   // Devices can come and go, so the lists are fresh each time it opens.
   if (typeof CallDevices !== "undefined") CallDevices.load();
+  loadDevices();
   $("name-dialog").showModal();
 }
 

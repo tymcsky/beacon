@@ -4,7 +4,7 @@ use beacon_net::{Event, Node};
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 
-use crate::{MessageDto, PeersDto, StatusDto, activity, call, chat, dms, media, photos};
+use crate::{MessageDto, PeersDto, StatusDto, activity, call, chat, devices, dms, media, photos};
 
 #[derive(Serialize, Clone)]
 struct DeletedDto {
@@ -133,6 +133,10 @@ pub(crate) fn forward(app: tauri::AppHandle, node: Node) {
                     app.state::<activity::Activity>()
                         .forget_missing(&app, &node);
                     app.emit("account:changed", ())
+                }
+                Event::SignedOut => {
+                    devices::sign_out(&app, &node);
+                    return;
                 }
                 Event::ReadElsewhere { feed } => {
                     app.state::<activity::Activity>()
