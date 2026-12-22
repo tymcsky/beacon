@@ -221,6 +221,11 @@ jobs:
           workspaces: ". -> target"
           key: ${{ matrix.target }}
 
+      # The next step runs the Tauri CLI that package.json names.
+      - name: Install the Tauri CLI
+        working-directory: apps/desktop
+        run: npm ci
+
       - name: Build and upload
         uses: tauri-apps/tauri-action@v1
         env:
