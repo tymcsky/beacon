@@ -35,6 +35,9 @@ html:not(.phone) [data-phone] { display: none !important; }
   .topbar .avatar, #invite { display: none; }
   .topbar .title { font-size: 16px; }
   .topbar-actions { gap: 0; }
+  /* One line, cut short: two push the name out of the bar. */
+  .topbar .subtitle { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .topbar .subtitle .dot { display: inline-block; margin-right: 6px; vertical-align: 1px; }
 
   .messages { padding: 10px 4px 6px; }
   .message { grid-template-columns: 36px minmax(0, 1fr); column-gap: 10px; padding: 2px 8px; }

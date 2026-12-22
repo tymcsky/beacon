@@ -440,7 +440,6 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .register_asynchronous_uri_scheme_protocol(media::SCHEME, media::protocol)
         .setup(move |app| {
-            window::open(app.handle())?;
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             match log_file.open(&dir) {
@@ -473,10 +472,14 @@ pub fn run() {
             app.manage(call::CallApp::default());
             app.manage(activity::Activity::load(&node));
             app.manage(presence::Presence::default());
+            app.manage(node.clone());
             events::forward(app.handle().clone(), node.clone());
             presence::spawn(app.handle().clone(), node.clone());
+            // Not before everything its commands use is managed: on Android
+            // the page runs while this function does.
+            window::open(app.handle())?;
+            // After the window, which Android's plugins answer through.
             devices::announce(app.handle(), &node);
-            app.manage(node);
             ptt::spawn(app.handle().clone());
             shell::setup(app.handle());
             Ok(())

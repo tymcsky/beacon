@@ -23,6 +23,29 @@ function nearBottom(el) {
   return el.scrollHeight - el.scrollTop - el.clientHeight < 80;
 }
 
+// Where the feed was left: at its end, which it keeps to, or not.
+let atEnd = true;
+// The "New messages" divider, until the feed has been shown at it.
+/** @type {HTMLElement | null} */
+let landOn = null;
+
+// Brings the divider into view, or else the newest message. While the feed
+// is hidden (behind a phone's list, or the call) nothing can scroll, so this
+// waits until it shows.
+function landFeed() {
+  const list = $("messages");
+  if (!list.clientHeight) return;
+  if (landOn) landOn.scrollIntoView({ block: "center" });
+  else if (atEnd) list.scrollTop = list.scrollHeight;
+  landOn = null;
+}
+
+$("messages").addEventListener("scroll", () => {
+  if ($("messages").clientHeight) atEnd = nearBottom($("messages"));
+});
+// Also when it gets shorter: a phone's keyboard, or a taller composer.
+new ResizeObserver(landFeed).observe($("messages"));
+
 function appendMessage(m) {
   if (state.seen.has(m.id)) return;
   state.seen.add(m.id);
@@ -129,7 +152,9 @@ async function loadMessages() {
   if (state.view === "chat") markRead(id);
   if (currentDm()) renderDelivery();
   else loadRoster();
-  (firstNew ?? list.lastElementChild)?.scrollIntoView({ block: firstNew ? "center" : "end" });
+  landOn = firstNew;
+  atEnd = true;
+  landFeed();
 }
 
 $("composer").addEventListener("submit", safe(async (e) => {
