@@ -82,12 +82,16 @@ class Page {
   }
 
   // A real tap where the element is, so something covering it is noticed.
+  // It waits for the element to stay put, e.g. while the keyboard opens.
   async tap(selector) {
-    const at = await this.until(selector, `(() => {
+    const at = await this.until(selector, `(async () => {
       const el = [...document.querySelectorAll(${JSON.stringify(selector)})].find((e) => e.offsetParent && !e.disabled);
       if (!el) return null;
       el.scrollIntoView({ block: "nearest" });
+      const before = el.getBoundingClientRect();
+      await new Promise((resolve) => setTimeout(resolve, 300));
       const r = el.getBoundingClientRect();
+      if (r.x !== before.x || r.y !== before.y) throw new Error("still moving");
       const x = r.x + r.width / 2, y = r.y + r.height / 2;
       const top = document.elementFromPoint(x, y);
       if (!el.contains(top)) throw new Error("covered by " + (top?.id || top?.className));
@@ -101,6 +105,8 @@ class Page {
     await this.tap(selector);
     await this.run(`document.querySelector(${JSON.stringify(selector)}).select()`);
     await this.send("Input.insertText", { text });
+    // The keyboard can take a second to open, and moves everything when it does.
+    await until("the keyboard", () => adb("shell", "dumpsys", "input_method").includes("mInputShown=true"));
   }
 
   async noError(after) {
