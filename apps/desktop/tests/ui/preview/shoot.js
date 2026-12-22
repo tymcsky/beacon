@@ -55,7 +55,8 @@ const WAV = (() => {
 
 // Each scene opens the app in some state, then does a few clicks.
 const SCENES = {
-  "chat": async () => {},
+  // On a phone the list covers the chat it opened with.
+  "chat": async (page) => (await page.evaluate(() => Phone.atHome())) && page.click('.channel >> nth=0'),
   "chat-dm": async (page) => page.click(".server.dm >> nth=0"),
   "dm-request": async (page) => page.click(".server.dm >> nth=1"),
   "home": async (page) => page.evaluate(() => document.documentElement.classList.add("at-home")),
@@ -66,7 +67,10 @@ const SCENES = {
     await page.keyboard.press("Enter");
   },
   "pins": async (page) => page.click("#open-pins"),
-  "member-menu": async (page) => page.click(".member-list .member >> nth=2"),
+  "member-menu": async (page) => {
+    if (!(await page.isVisible("#members"))) await page.click("#toggle-members");
+    await page.click(".member-list .member >> nth=2");
+  },
   "invite": async (page) => page.click("#invite"),
   "new-beacon": async (page) => page.click("#add-server"),
   "new-message": async (page) => page.keyboard.press("Control+K"),
@@ -151,7 +155,7 @@ const PHONE = {
   userAgent: "Mozilla/5.0 (Linux; Android 16; Pixel 9) AppleWebKit/537.36 Chrome/140.0.0.0 Mobile Safari/537.36",
 };
 // These start from the list of Beacons; a phone shows the rest without it.
-const FROM_HOME = /^(home|settings|status-menu|new-beacon|devices|remove-device|link|empty)/;
+const FROM_HOME = /^(home|chat|dm-|settings|status-menu|new-beacon|devices|remove-device|link|empty)/;
 
 async function shoot(browser, name, out, size) {
   const def = SCENES[name];
