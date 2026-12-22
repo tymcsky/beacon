@@ -369,6 +369,8 @@ const ChatUI = (() => {
     else if (act === "reply") setReply(m);
     else if (act === "edit") startEdit(li);
     else if (act === "pin") setPinned(m, !m.pinned);
+    // Nothing moves off the message after a tap, so they would stay.
+    if (Phone.on && act !== "pick") tools.remove();
   });
   // Double-click your own message to edit it.
   $("messages").addEventListener("dblclick", (e) => {

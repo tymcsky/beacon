@@ -7,7 +7,7 @@ use beacon_net::Node;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
-use crate::{CmdResult, err, server_id};
+use crate::{CmdResult, body, err, server_id};
 
 /// Someone's profile photo, or a server's photo (with the server's id).
 /// `hash` is `None` once removed.
@@ -17,12 +17,9 @@ pub struct AvatarDto {
     hash: Option<String>,
 }
 
-/// The raw body of a command that takes a picked file.
+/// The picked file sent with a command.
 fn picked_file(request: &tauri::ipc::Request<'_>) -> CmdResult<bytes::Bytes> {
-    let tauri::ipc::InvokeBody::Raw(body) = request.body() else {
-        return Err("expected a binary body".into());
-    };
-    Ok(body.clone().into())
+    Ok(body::bytes_of(request)?.into_owned().into())
 }
 
 /// Sets our profile photo from a picked file (the raw body). Returns the

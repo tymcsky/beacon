@@ -31,6 +31,28 @@ pub(crate) struct Page {
     pub large_image: bool,
 }
 
+/// Android has no list of trusted certificates that Rust can read, so there
+/// Beacon brings its own. Elsewhere the system's is used.
+#[cfg(target_os = "android")]
+fn trusting_the_web(builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .context("no TLS provider")?
+        .clone();
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("setting up HTTPS")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(builder.tls_backend_preconfigured(config))
+}
+
+#[cfg(not(target_os = "android"))]
+fn trusting_the_web(builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
+    Ok(builder)
+}
+
 pub(crate) fn client() -> Result<reqwest::Client> {
     // iroh already brings rustls with the ring provider: use it for HTTPS too.
     static PROVIDER: Once = Once::new();
@@ -40,7 +62,7 @@ pub(crate) fn client() -> Result<reqwest::Client> {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
-    Ok(reqwest::Client::builder()
+    Ok(trusting_the_web(reqwest::Client::builder())?
         .user_agent(concat!(
             "Mozilla/5.0 (compatible; Beacon/",
             env!("CARGO_PKG_VERSION"),

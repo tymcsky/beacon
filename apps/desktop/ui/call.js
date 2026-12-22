@@ -51,12 +51,7 @@ const CallUI = (() => {
     if (!screen) tilePhoto(el, id);
     el.append(newAvatar(id, mine ? state.me?.name ?? name : name));
     if (mine) {
-      const v = document.createElement("video");
-      v.muted = true;
-      v.autoplay = true;
-      v.playsInline = true;
-      if (!screen) v.className = "mirror";
-      el.append(v);
+      addOwnVideo(el, screen);
     } else {
       el.append(document.createElement("canvas"));
     }
@@ -121,6 +116,24 @@ const CallUI = (() => {
     return el;
   }
 
+  // Our own picture, straight from the camera or screen.
+  function addOwnVideo(el, screen) {
+    const v = document.createElement("video");
+    v.muted = true;
+    v.autoplay = true;
+    v.playsInline = true;
+    v.addEventListener("resize", () => v.classList.toggle("upright", v.videoHeight > v.videoWidth));
+    el.append(v);
+    if (screen || !Phone.on) return;
+    const flip = document.createElement("button");
+    flip.className = "tile-flip";
+    flip.title = "Switch camera";
+    flip.setAttribute("aria-label", flip.title);
+    flip.append(svgIcon("flip"));
+    flip.addEventListener("click", () => VideoSend.flipCamera().catch(showError));
+    el.append(flip);
+  }
+
   function toggleFullscreen(el) {
     if (document.fullscreenElement) document.exitFullscreen();
     else el.requestFullscreen?.().catch(() => {});
@@ -183,6 +196,8 @@ const CallUI = (() => {
       const v = el.querySelector("video");
       if (t && v.srcObject !== t.stream) v.srcObject = t.stream;
       if (!t) v.srcObject = null;
+      // Like a mirror, except from a phone's back camera.
+      v.classList.toggle("mirror", !!t && !w.screen && !Camera.facesAway(t.track));
       el.classList.toggle("has-video", !!t);
       el.classList.toggle("speaking", !w.screen && st.speaking.me && !st.local.muted);
       fillLabel(el, { name: w.name, muted: !w.screen && st.local.muted });
@@ -235,7 +250,7 @@ const CallUI = (() => {
     const other = state.servers.find((s) => onOtherDevice(s.id));
     if (other) return `Joining leaves your call in ${other.name} on your other device.`;
     if (count === 0) return "Start it, and friends can hop in when they're ready.";
-    return "Talk, turn on your camera or share your screen.";
+    return Phone.on ? "Talk, or turn on your camera." : "Talk, turn on your camera or share your screen.";
   }
 
   function renderLobby() {

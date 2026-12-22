@@ -46,6 +46,11 @@ async function restartToUpdate(btn) {
 $("update-restart").addEventListener("click", () => restartToUpdate($("update-restart")));
 $("update-install").addEventListener("click", () => restartToUpdate($("update-install")));
 
+// Android has no way for Beacon to update itself: this opens the download.
+$("update-get").addEventListener("click", () => {
+  call("open_link", { url: "https://github.com/tymcsky/beacon/releases/latest" }).catch(() => {});
+});
+
 $("update-check").addEventListener("click", async () => {
   const btn = $("update-check");
   btn.disabled = true;

@@ -11,8 +11,10 @@
   <link rel="stylesheet" href="call-layout.css" />
   <link rel="stylesheet" href="soundboard.css" />
   <link rel="stylesheet" href="new-message.css" />
+  <link rel="stylesheet" href="phone.css" />
   <link rel="stylesheet" href="themes.css" />
   <script src="themes.js"></script>
+  <script src="phone.js"></script>
 </head>
 <body>
   <!-- Icons, used with <svg><use href="#i-name"/></svg>. -->
@@ -58,6 +60,8 @@
     <symbol id="i-smile" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M8 14a5 5 0 0 0 8 0"/></g><circle cx="9" cy="9.5" r="1.2" fill="currentColor"/><circle cx="15" cy="9.5" r="1.2" fill="currentColor"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></symbol>
     <symbol id="i-sounds" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></g></symbol>
+    <symbol id="i-flip" viewBox="0 0 24 24"><path d="M4 9a8 8 0 0 1 14-3l2 2M20 4v4h-4M20 15a8 8 0 0 1-14 3l-2-2M4 20v-4h4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-win-min" viewBox="0 0 10 10"><path d="M0 5.5h10" fill="none" stroke="currentColor" stroke-width="1"/></symbol>
     <symbol id="i-win-max" viewBox="0 0 10 10"><rect x="0.5" y="0.5" width="9" height="9" rx="1" fill="none" stroke="currentColor" stroke-width="1"/></symbol>
     <symbol id="i-win-restore" viewBox="0 0 10 10"><g fill="none" stroke="currentColor" stroke-width="1"><rect x="0.5" y="2.5" width="7" height="7" rx="1"/><path d="M2.5 2.5V1.5a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-1"/></g></symbol>
@@ -121,6 +125,10 @@
     </aside>
 
     <header class="topbar" data-window-drag>
+      <!-- Narrow screens show the list or the chat, not both. -->
+      <button id="go-home" class="icon-btn" title="All Beacons" aria-label="All Beacons">
+        <svg class="icon"><use href="#i-back"/></svg>
+      </button>
       <span id="server-avatar" class="avatar square"></span>
       <div class="topbar-title">
         <h1 class="title"><span id="server-name"></span></h1>
@@ -147,7 +155,7 @@
         </button>
       </div>
       <!-- Beacon draws its own window buttons: the system title bar is off. -->
-      <div class="window-controls" id="window-controls">
+      <div class="window-controls" id="window-controls" data-computer>
         <button id="window-min" class="window-btn" title="Minimize" aria-label="Minimize">
           <svg><use href="#i-win-min"/></svg>
         </button>
@@ -195,7 +203,7 @@
             <button type="button" class="btn sm ghost" id="sb-add-cancel">Cancel</button>
             <button type="submit" class="btn sm primary" id="sb-add-save">Add</button>
           </form>
-          <p class="muted small sb-hint">Up to 5 seconds each. Keys 1–9 play the first nine while this is open.</p>
+          <p class="muted small sb-hint">Up to 5 seconds each.<span data-computer> Keys 1–9 play the first nine while this is open.</span></p>
           <input type="file" id="sb-file" accept="audio/*,video/*" hidden />
         </div>
         <div class="sb-toast" id="sb-toast" role="status" hidden></div>
@@ -215,8 +223,8 @@
           <button class="ctrl" data-ctrl="mic" title="Mute" aria-label="Mute"><svg class="icon"><use href="#i-mic"/></svg></button>
           <button class="ctrl" data-ctrl="deafen" title="Deafen" aria-label="Deafen"><svg class="icon"><use href="#i-headphones"/></svg></button>
           <button class="ctrl" data-ctrl="cam" title="Turn camera on" aria-label="Camera"><svg class="icon"><use href="#i-cam"/></svg></button>
-          <button class="ctrl" data-ctrl="screen" title="Share your screen" aria-label="Share screen"><svg class="icon"><use href="#i-screen"/></svg></button>
-          <button class="ctrl" data-ctrl="layout" id="layout-toggle" title="Layout" aria-label="Layout" aria-expanded="false"><svg class="icon"><use href="#i-layout"/></svg></button>
+          <button class="ctrl" data-ctrl="screen" data-computer title="Share your screen" aria-label="Share screen"><svg class="icon"><use href="#i-screen"/></svg></button>
+          <button class="ctrl" data-ctrl="layout" id="layout-toggle" data-computer title="Layout" aria-label="Layout" aria-expanded="false"><svg class="icon"><use href="#i-layout"/></svg></button>
           <button class="ctrl" data-ctrl="sounds" id="sb-toggle" title="Soundboard" aria-label="Soundboard" aria-expanded="false"><svg class="icon"><use href="#i-sounds"/></svg></button>
           <button class="ctrl" data-ctrl="settings" title="Voice and video settings" aria-label="Voice and video settings"><svg class="icon"><use href="#i-gear"/></svg></button>
           <button class="ctrl hangup" data-ctrl="leave" title="Leave call" aria-label="Leave call"><svg class="icon"><use href="#i-phone-off"/></svg></button>
@@ -230,6 +238,7 @@
         <h2>Light up a Beacon</h2>
         <p>Create one for your group, or paste an invite from a friend.</p>
         <button id="empty-add" class="btn primary">Create or join a Beacon</button>
+        <button id="empty-link" class="btn ghost" data-phone>I already use Beacon on a computer</button>
       </div>
       <ol class="messages" id="messages" aria-live="polite"></ol>
       <div id="dm-note" class="dm-note" role="status" hidden></div>
@@ -314,7 +323,7 @@
         role="combobox" aria-controls="new-message-list" aria-expanded="true" autocomplete="off" maxlength="64" />
     </div>
     <ul id="new-message-list" class="nm-list" role="listbox" aria-label="People"></ul>
-    <div class="nm-keys" aria-hidden="true">
+    <div class="nm-keys" aria-hidden="true" data-computer>
       <span><kbd>↑</kbd> <kbd>↓</kbd> choose</span>
       <span><kbd>Enter</kbd> message</span>
       <span><kbd>Ctrl</kbd> <kbd>K</kbd> open from anywhere</span>
@@ -363,7 +372,7 @@
         <button type="button" role="tab" data-pane="appearance" aria-selected="false"><svg class="icon"><use href="#i-palette"/></svg> Appearance</button>
         <button type="button" role="tab" data-pane="voice" aria-selected="false"><svg class="icon"><use href="#i-mic"/></svg> Voice</button>
         <button type="button" role="tab" data-pane="video" aria-selected="false"><svg class="icon"><use href="#i-cam"/></svg> Video</button>
-        <button type="button" role="tab" data-pane="overlay" aria-selected="false"><svg class="icon"><use href="#i-layers"/></svg> Overlay</button>
+        <button type="button" role="tab" data-pane="overlay" data-computer aria-selected="false"><svg class="icon"><use href="#i-layers"/></svg> Overlay</button>
         <button type="button" role="tab" data-pane="notifications" aria-selected="false"><svg class="icon"><use href="#i-bell"/></svg> Notifications</button>
         <button type="button" role="tab" data-pane="app" aria-selected="false"><svg class="icon"><use href="#i-gear"/></svg> App &amp; updates<span class="prefs-dot" id="prefs-update-dot" hidden></span></button>
       </nav>
@@ -388,8 +397,8 @@
               <input id="name-input" maxlength="64" autocomplete="off" />
             </label>
           </div>
-          <div class="settings-section">Activity</div>
-          <label class="check">
+          <div class="settings-section" data-computer>Activity</div>
+          <label class="check" data-computer>
             <input type="checkbox" id="pref-share-game" />
             <span>Share the game I'm playing<span class="muted"> · <span id="game-detected"></span></span></span>
           </label>
@@ -410,8 +419,8 @@
           <label class="field">Speakers or headphones
             <select id="speaker-select"></select>
           </label>
-          <div class="settings-section">Input mode</div>
-          <div class="seg" role="radiogroup" aria-label="Input mode">
+          <div class="settings-section" data-computer>Input mode</div>
+          <div class="seg" role="radiogroup" aria-label="Input mode" data-computer>
             <label><input type="radio" name="input-mode" value="vad" checked /> Voice activity</label>
             <label><input type="radio" name="input-mode" value="ptt" /> Push to talk</label>
           </div>
@@ -435,7 +444,7 @@
             <input type="checkbox" id="aec-input" checked />
             <span>Echo cancellation<span class="muted"> · stops others hearing themselves when you use speakers</span></span>
           </label>
-          <label class="check">
+          <label class="check" data-computer>
             <input type="checkbox" id="typing-input" checked />
             <span>Suppress keyboard clicks<span class="muted"> · keeps typing and key presses off the call when you're not talking</span></span>
           </label>
@@ -529,6 +538,7 @@
             <span>Friends joining a call</span>
           </label>
           <p class="muted small">Notifications show only while Beacon is in the background.</p>
+          <p class="muted small" data-phone>Android pauses apps you aren't using, so messages may only arrive once you open Beacon again. During a call they always do.</p>
         </section>
 
         <section class="prefs-pane" data-pane="app" role="tabpanel" hidden>
@@ -537,22 +547,24 @@
             <svg class="update-mark" aria-hidden="true"><use href="#i-logo"/></svg>
             <div class="update-box-text">
               <div class="update-box-title">Beacon <span id="version"></span></div>
-              <div class="muted small" id="update-status">Updates download in the background.</div>
+              <div class="muted small" data-computer id="update-status">Updates download in the background.</div>
+              <div class="muted small" data-phone>To update, install the newest version over this one. Nothing is lost.</div>
             </div>
-            <button type="button" id="update-check" class="btn sm">Check for updates</button>
+            <button type="button" id="update-check" class="btn sm" data-computer>Check for updates</button>
+            <button type="button" id="update-get" class="btn sm" data-phone>Get the newest version</button>
             <button type="button" id="update-install" class="btn primary sm" hidden>Restart and update</button>
           </div>
-          <div class="settings-section">Closing Beacon</div>
-          <label class="check">
+          <div class="settings-section" data-computer>Closing Beacon</div>
+          <label class="check" data-computer>
             <input type="checkbox" id="pref-close-to-tray" />
             <span>Keep running in the tray when I close the window<span class="muted"> · your call carries on; quit from the tray icon by the clock</span></span>
           </label>
           <div class="settings-section">Identity</div>
-          <p class="muted small id-note">Your account is a key stored on this PC. Back it up so a reinstall can be you again, and link your other PCs so you can use Beacon on all of them, even at the same time. Your Beacons, name, settings and what you've read stay the same on each.</p>
+          <p class="muted small id-note">Your account is a key stored on this device. Back it up so a reinstall can be you again, and link your other devices so you can use Beacon on all of them, even at the same time. Your Beacons, name, settings and what you've read stay the same on each.</p>
           <div class="photo-actions">
             <button type="button" id="backup-open" class="btn sm">Back up identity</button>
             <button type="button" id="restore-open" class="btn ghost sm">Restore from backup</button>
-            <button type="button" id="link-open" class="btn ghost sm">Link another PC</button>
+            <button type="button" id="link-open" class="btn ghost sm">Link another device</button>
           </div>
           <div class="settings-section">Your devices</div>
           <ul id="device-list" class="ss-members"></ul>
@@ -580,7 +592,7 @@
       <p class="muted small">Anyone with the file can be you, so keep it somewhere safe. If you forget the password, the backup can't be opened.</p>
       <div id="backup-done" class="backup-done" hidden>
         <div>Saved <b id="backup-file"></b></div>
-        <button type="button" class="link-btn" id="backup-reveal">Show in folder</button>
+        <button type="button" class="link-btn" id="backup-reveal" data-computer>Show in folder</button>
       </div>
       <div class="row">
         <button type="button" class="btn ghost" data-close>Close</button>
@@ -591,19 +603,31 @@
 
   <dialog id="link-dialog" class="settings">
     <form method="dialog" id="link-form">
-      <h2>Use Beacon on another PC</h2>
-      <p class="muted small"><b>On the PC you're adding:</b> open Settings &gt; App &amp; updates &gt; Link another PC and paste this code. It becomes you, with your Beacons, and both PCs can be online at once.</p>
-      <textarea id="link-code" rows="3" readonly placeholder="Making a code…"></textarea>
-      <div class="photo-actions">
-        <button type="button" id="link-copy" class="btn sm" disabled>Copy code</button>
-        <span class="muted small link-note">Works once, for 10 minutes, while Beacon is open here.</span>
+      <h2>Use Beacon on another device</h2>
+      <!-- A phone is usually the new device, so phone.css puts the second
+           half first there. -->
+      <div class="link-halves">
+        <div class="link-half">
+          <p class="muted small"><b>On the device you're adding:</b> open Settings &gt; App &amp; updates &gt; Link another device, then scan or paste this code. It becomes you, with your Beacons, and both can be online at once.</p>
+          <canvas id="link-qr" class="link-qr" role="img" aria-label="The code below, for a phone's camera" hidden></canvas>
+          <textarea id="link-code" rows="3" readonly placeholder="Making a code…" aria-label="Link code"></textarea>
+          <div class="photo-actions">
+            <button type="button" id="link-copy" class="btn sm" disabled>Copy code</button>
+            <span class="muted small link-note">Works once, for 10 minutes, while Beacon is open here.</span>
+          </div>
+          <p class="warn small">Anyone with this code can become you. Only use it on your own devices.</p>
+        </div>
+        <div class="or">or</div>
+        <div class="link-half">
+          <p class="muted small" data-phone><b>To use your account here:</b> on your computer, open Settings &gt; App &amp; updates &gt; Link another device, then scan the code it shows.</p>
+          <button type="button" id="link-scan" class="btn" data-phone>Scan the code</button>
+          <div id="link-scanner" class="link-scanner" hidden><video id="link-camera" muted playsinline></video></div>
+          <label class="field">Code from your other device
+            <textarea id="link-input" rows="3" placeholder="beaconlink…"></textarea>
+          </label>
+          <p class="muted small">This device becomes the account the code is from. The identity here now is replaced, so back it up first if you want to keep it. Beacon restarts afterwards.</p>
+        </div>
       </div>
-      <p class="warn small">Anyone with this code can become you. Only paste it on your own PC.</p>
-      <div class="or">or, on the new PC</div>
-      <label class="field">Code from your other PC
-        <textarea id="link-input" rows="3" placeholder="beaconlink…"></textarea>
-      </label>
-      <p class="muted small">This PC becomes the account the code is from. The identity here now is replaced, so back it up first if you want to keep it. Beacon restarts afterwards.</p>
       <div class="row">
         <button type="button" class="btn ghost" data-close>Close</button>
         <button type="submit" class="btn danger" id="link-go" disabled>Link and restart</button>
@@ -614,7 +638,7 @@
   <dialog id="restore-dialog" class="settings">
     <form method="dialog" id="restore-form">
       <h2>Restore your identity</h2>
-      <p class="muted small">Makes this PC the identity in a backup, and rejoins its beacons. Beacons already on this PC stay. Beacon restarts afterwards.</p>
+      <p class="muted small">Makes this device the identity in a backup, and rejoins its beacons. Beacons already on this device stay. Beacon restarts afterwards.</p>
       <div class="photo-actions">
         <button type="button" id="restore-pick" class="btn sm">Choose backup file</button>
         <span id="restore-file" class="muted small restore-file"></span>
@@ -623,7 +647,7 @@
       <label class="field" id="restore-pass-field" hidden>Backup password
         <input type="password" id="restore-pass" autocomplete="current-password" />
       </label>
-      <p class="warn small">The identity on this PC now is replaced. Back it up first if you want to keep it.</p>
+      <p class="warn small">The identity on this device now is replaced. Back it up first if you want to keep it.</p>
       <div class="row">
         <button type="button" class="btn ghost" data-close>Cancel</button>
         <button type="submit" class="btn danger" id="restore-go" disabled>Restore and restart</button>
@@ -785,6 +809,8 @@
   <script src="log.js"></script>
   <script src="video_outbox.js"></script>
   <script src="video_codecs.js"></script>
+  <script src="camera.js"></script>
+  <script src="share-presets.js"></script>
   <script src="video_send.js"></script>
   <script src="video_recv.js"></script>
   <script src="tile-grid.js"></script>
@@ -802,6 +828,7 @@
   <script src="soundboard.js"></script>
   <script src="call-autohide.js"></script>
   <script src="identity.js"></script>
+  <script src="link-device.js"></script>
   <script src="photos.js"></script>
 </body>
 </html>

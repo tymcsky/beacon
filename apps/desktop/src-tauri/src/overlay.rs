@@ -63,7 +63,7 @@ pub fn set_overlay(app: AppHandle, on: bool, corner: Corner) -> CmdResult<()> {
                 .focused(false)
                 .focusable(false)
                 .visible_on_all_workspaces(true)
-                .on_navigation(crate::is_app_url)
+                .on_navigation(crate::window::is_app_url)
                 .build()
                 .map_err(err)?;
             // Clicks go through to the game underneath.

@@ -57,7 +57,9 @@ const TileGrid = (() => {
     const widest = Math.max(1, ...spans.map((s) => s.w));
     const most = Math.min(MAX_COLS, Math.max(widest, spans.reduce((n, s) => n + s.w, 0)));
     let best = null;
-    for (let cols = 1; cols <= most; cols++) {
+    // From the widest tile up: on a narrow screen, fewer columns would
+    // squeeze it to the size of the others.
+    for (let cols = Math.min(widest, MAX_COLS); cols <= most; cols++) {
       const cellWidth = (width - (cols - 1) * gap) / cols;
       if (cellWidth <= 0) break;
       const rows = Math.max(1, rowsFor(spans, cols));

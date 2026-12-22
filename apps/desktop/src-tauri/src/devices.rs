@@ -3,10 +3,9 @@
 
 use beacon_net::Node;
 use serde::Serialize;
-use sysinfo::System;
 use tauri::{AppHandle, Manager, State};
 
-use crate::{CmdResult, call, err};
+use crate::{CmdResult, call, err, shell};
 
 #[derive(Serialize, Clone)]
 pub struct DeviceDto {
@@ -43,13 +42,14 @@ pub fn remove_device(node: State<'_, Node>, device_id: String) -> CmdResult<()> 
 }
 
 /// Tells the account's other devices what this one is called.
-pub fn announce(node: &Node) {
-    let name = System::host_name()
-        .or_else(|_| System::name())
-        .unwrap_or_default();
-    if let Err(e) = node.name_device(&name) {
-        tracing::warn!("could not name this device: {e:#}");
-    }
+pub fn announce(app: &AppHandle, node: &Node) {
+    let (app, node) = (app.clone(), node.clone());
+    // A phone has to ask Android, which answers later.
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(e) = node.name_device(&shell::device_name(&app)) {
+            tracing::warn!("could not name this device: {e:#}");
+        }
+    });
 }
 
 /// This device was removed from the account: restarts, which erases what it
@@ -60,6 +60,6 @@ pub fn sign_out(app: &AppHandle, node: &Node) {
     let (app, node) = (app.clone(), node.clone());
     tauri::async_runtime::spawn(async move {
         let _ = node.shutdown().await;
-        app.restart();
+        shell::restart(&app);
     });
 }

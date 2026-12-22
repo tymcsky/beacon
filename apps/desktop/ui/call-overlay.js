@@ -33,6 +33,7 @@ const CallOverlay = (() => {
 
   let lastOverlay = "";
   function pushOverlay() {
+    if (Phone.on) return;
     const members = [];
     if (st.server) {
       const person = (id, name, speaking, muted) => {
@@ -91,7 +92,7 @@ const CallOverlay = (() => {
 
   // The saved overlay, shown again after a restart.
   function applySaved() {
-    if (overlay.on) applyOverlay();
+    if (overlay.on && !Phone.on) applyOverlay();
   }
 
   return { applySaved, push: pushOverlay, renderSidebarSpeaking, isSpeaking };

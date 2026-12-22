@@ -92,7 +92,7 @@ async function call(cmd, args, options) {
 // when the first messages render.
 window.addEventListener("DOMContentLoaded", async () => {
   invoke("app_version").then((v) => ($("version").textContent = `v${v}`));
-  invoke("update_ready").then(showUpdate).catch(() => {});
+  if (!Phone.on) invoke("update_ready").then(showUpdate).catch(() => {});
   renderMembersToggle();
   state.me = await call("whoami");
   const activity = await call("activity");
