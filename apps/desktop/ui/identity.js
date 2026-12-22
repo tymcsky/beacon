@@ -1,4 +1,4 @@
-// Settings > Identity: back up this PC's identity to a file, or restore one
+// Settings > Identity: back up this device's identity to a file, or restore one
 // (which replaces the identity here and restarts Beacon).
 //
 // Loaded after main.js, whose helpers ($, call, safe, showError) it uses.
@@ -101,49 +101,6 @@
     } finally {
       $("restore-go").disabled = false;
       $("restore-go").textContent = "Restore and restart";
-    }
-  }));
-})();
-
-// ---- link another PC ----
-
-(() => {
-  const go = $("link-go");
-
-  $("link-open").addEventListener("click", safe(async () => {
-    $("link-code").value = "";
-    $("link-input").value = "";
-    $("link-copy").disabled = true;
-    go.disabled = true;
-    $("link-dialog").showModal();
-    // Waits for a home relay, so the other PC can reach us from anywhere.
-    const code = await call("link_code");
-    $("link-code").value = code;
-    $("link-copy").disabled = false;
-  }));
-
-  $("link-copy").addEventListener("click", async () => {
-    await navigator.clipboard.writeText($("link-code").value).catch(() => {});
-    $("link-copy").textContent = "Copied";
-    setTimeout(() => ($("link-copy").textContent = "Copy code"), 1500);
-  });
-
-  $("link-input").addEventListener("input", () => {
-    go.disabled = !$("link-input").value.trim().startsWith("beaconlink");
-  });
-
-  $("link-form").addEventListener("submit", safe(async (e) => {
-    e.preventDefault();
-    const code = $("link-input").value.trim();
-    if (!code) return;
-    go.disabled = true;
-    go.textContent = "Linking…";
-    try {
-      // Beacon restarts as soon as this succeeds.
-      await call("link_device", { code });
-    } finally {
-      go.disabled = false;
-      go.textContent = "Link and restart";
     }
   }));
 })();

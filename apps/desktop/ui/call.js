@@ -235,7 +235,7 @@ const CallUI = (() => {
     const other = state.servers.find((s) => onOtherDevice(s.id));
     if (other) return `Joining leaves your call in ${other.name} on your other device.`;
     if (count === 0) return "Start it, and friends can hop in when they're ready.";
-    return "Talk, turn on your camera or share your screen.";
+    return Phone.on ? "Talk, or turn on your camera." : "Talk, turn on your camera or share your screen.";
   }
 
   function renderLobby() {

@@ -17,6 +17,12 @@ beacon-net.workspace = true
 beacon-media.workspace = true
 beacon-store.workspace = true
 bytes = "1"
+# Bytes from Android's webview, which can only send text.
+data-encoding = "2"
+# Draws a link code as a QR code, for a phone to scan.
+qrcode = { version = "0.15", default-features = false }
+# Reads that QR code in the phone camera's picture.
+rqrr = { version = "0.11", default-features = false }
 tauri = "2"
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }

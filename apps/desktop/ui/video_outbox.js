@@ -39,7 +39,7 @@ class Outbox {
       this.sending = frames.length;
       const start = performance.now();
       try {
-        await window.__TAURI__.core.invoke("video_frames", Outbox.pack(frames));
+        await window.__TAURI__.core.invoke("video_frames", Phone.packBytes(Outbox.pack(frames)));
       } catch (e) {
         // Usually nothing (we just left), but say so once per track, or a
         // broken send path is invisible.

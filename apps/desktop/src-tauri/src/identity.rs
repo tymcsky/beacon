@@ -4,7 +4,7 @@
 //! to the Downloads folder. Restoring one replaces this device's identity
 //! and restarts the app, since networking runs under the key.
 //!
-//! Linking does the same over the network: one PC makes a one-time code,
+//! Linking does the same over the network: one device makes a one-time code,
 //! the other enters it and becomes the same account (see
 //! [`beacon_net::devices`]).
 
@@ -93,13 +93,13 @@ pub async fn restore_identity(
     shell::restart(&app);
 }
 
-/// A one-time code that lets another PC join this account.
+/// A one-time code that lets another device join this account.
 #[tauri::command]
 pub async fn link_code(node: State<'_, Node>) -> CmdResult<String> {
     Ok(node.link_code().await.map_err(err)?.to_string())
 }
 
-/// Joins the account of the PC that made `code`, then restarts.
+/// Joins the account of the device that made `code`, then restarts.
 #[tauri::command]
 pub async fn link_device(app: AppHandle, node: State<'_, Node>, code: String) -> CmdResult<()> {
     let node = node.inner().clone();

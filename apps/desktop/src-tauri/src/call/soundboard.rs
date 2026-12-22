@@ -18,14 +18,10 @@ use beacon_core::{PublicKey, Sound, SoundId};
 use beacon_media::clip::{decode_clip, encode_clip};
 use beacon_net::Node;
 use serde::Serialize;
-use tauri::{
-    AppHandle, Emitter, Manager, State,
-    async_runtime::JoinHandle,
-    ipc::{InvokeBody, Request},
-};
+use tauri::{AppHandle, Emitter, Manager, State, async_runtime::JoinHandle, ipc::Request};
 
 use super::CallApp;
-use crate::{CmdResult, err, server_id};
+use crate::{CmdResult, body, err, server_id};
 
 /// Longest picked sound accepted before trimming: room for silence around
 /// a short clip, while keeping what crosses IPC bounded.
@@ -151,16 +147,14 @@ pub async fn add_sound(
     app: State<'_, CallApp>,
     request: Request<'_>,
 ) -> CmdResult<SoundDto> {
-    let InvokeBody::Raw(body) = request.body() else {
-        return Err("expected a binary body".into());
-    };
+    let body = body::bytes_of(&request)?;
     let server = request
         .headers()
         .get("x-server-id")
         .and_then(|v| v.to_str().ok())
         .ok_or("missing x-server-id header")?;
     let server = server_id(server)?;
-    let (name, samples) = parse_picked(body)?;
+    let (name, samples) = parse_picked(&body)?;
     let (clip, duration_ms) = tauri::async_runtime::spawn_blocking(move || encode_clip(&samples))
         .await
         .map_err(err)?
