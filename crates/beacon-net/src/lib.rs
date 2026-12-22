@@ -63,7 +63,7 @@ mod server_photo;
 mod servers;
 mod soundboard;
 mod sync;
-pub use account::ACCOUNT_ALPN;
+pub use account::{ACCOUNT_ALPN, OurDevice};
 pub use beacon_store::{Dm, FeedMessage, MessageState, Reaction, RosterEntry, Standing};
 pub mod status;
 pub use call::{
@@ -311,13 +311,8 @@ impl Node {
     /// server the store knows. Media is kept in a folder beside the
     /// database, named after it (`beacon.db` keeps media in `beacon-media`).
     pub async fn spawn(db_path: impl AsRef<Path>, mode: NetMode) -> Result<Self> {
-        let db_path = db_path.as_ref();
-        let stem = db_path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "beacon".into());
-        let media_dir = db_path.with_file_name(format!("{stem}-media"));
-        Self::spawn_with(Store::open(db_path)?, mode, Some(media_dir)).await
+        let (store, media_dir) = account::open_store(db_path.as_ref())?;
+        Self::spawn_with(store, mode, Some(media_dir)).await
     }
 
     /// Starts a node on an open store, keeping media in memory only.

@@ -74,6 +74,17 @@ const SCENES = {
       async (page) => (await page.click("#me"), page.click(`.prefs-nav [data-pane="${pane}"]`)),
     ]),
   ),
+  "remove-device": async (page) => {
+    await page.click("#me");
+    await page.click('.prefs-nav [data-pane="app"]');
+    await page.locator("#device-list").scrollIntoViewIfNeeded();
+    await page.click("#device-list .btn");
+  },
+  "devices": async (page) => {
+    await page.click("#me");
+    await page.click('.prefs-nav [data-pane="app"]');
+    await page.locator(".prefs-pane:not([hidden]) > :last-child").scrollIntoViewIfNeeded();
+  },
   "server-settings": async (page) => page.click("#server-options"),
   "call-lobby": async (page) => setView(page, "call"),
   "call-elsewhere": { scene: { callElsewhere: true }, run: async (page) => setView(page, "call") },

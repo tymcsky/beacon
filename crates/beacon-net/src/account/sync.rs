@@ -16,7 +16,7 @@ use std::{collections::HashSet, sync::Weak, time::Instant};
 
 use tokio::sync::Notify;
 
-use super::*;
+use super::{removal::Taken, *};
 use crate::{
     coalesce::Coalesce,
     dm::{read_frame, write_frame},
@@ -44,6 +44,17 @@ pub(super) struct State {
     pub(super) entries: Vec<AccountEntry>,
     /// Who to reach in each server, for a device that isn't in it yet.
     pub(super) peers: Vec<(ServerId, Vec<PublicKey>)>,
+}
+
+impl State {
+    /// One entry and nothing else.
+    pub(super) fn only(entry: AccountEntry) -> Self {
+        Self {
+            devices: Vec::new(),
+            entries: vec![entry],
+            peers: Vec::new(),
+        }
+    }
 }
 
 /// The work of keeping devices in step, while the node runs.
@@ -75,7 +86,7 @@ impl Node {
         self.inner.account_sync.wake.notify_one();
     }
 
-    fn account_state(&self) -> Result<State> {
+    pub(super) fn account_state(&self) -> Result<State> {
         let mut peers = Vec::new();
         for server in self.servers()? {
             peers.push((
@@ -83,7 +94,8 @@ impl Node {
                 self.store(|s| s.peers(server.id, PEERS_PER_SERVER))?,
             ));
         }
-        let certs = self.store(|s| s.own_certs())?;
+        let mut certs = self.store(|s| s.own_certs())?;
+        certs.retain(|c| !self.is_removed(&c.device));
         Ok(State {
             devices: certs.iter().map(DeviceCert::to_bytes).collect(),
             entries: self.store(|s| s.account_entries())?,
@@ -91,10 +103,17 @@ impl Node {
         })
     }
 
+    /// Our other devices, and removed ones that are yet to hear it.
+    fn devices_to_tell(&self) -> Vec<EndpointId> {
+        let mut devices = self.endpoints_of(&self.id());
+        devices.extend(self.waiting_removals());
+        devices
+    }
+
     /// Syncs with each of our other devices, in the background. While one
     /// runs, asking again makes it run once more afterwards.
     pub(crate) fn sync_our_devices(&self) {
-        for device in self.endpoints_of(&self.id()) {
+        for device in self.devices_to_tell() {
             if !self.inner.account_sync.running.start(device) {
                 continue;
             }
@@ -122,16 +141,23 @@ impl Node {
         let result = tokio::time::timeout(SYNC_TIMEOUT, async {
             let (mut send, mut recv) = conn.open_bi().await?;
             write_frame(&mut send, &encode(&self.my_cert())).await?;
-            write_frame(&mut send, &encode(&self.account_state()?)).await?;
+            write_frame(&mut send, &encode(&self.state_for(&device)?)).await?;
             send.finish()?;
             let state = read_frame(&mut recv, MAX_STATE).await?;
-            anyhow::Ok(postcard::from_bytes(&state)?)
+            anyhow::Ok(postcard::from_bytes::<State>(&state)?)
         })
         .await
         .map_err(|_| anyhow!("timed out"));
         conn.close(0u32.into(), b"done");
-        self.take_state(device, result??).await?;
-        self.meet_on_topics(device);
+        let state = result??;
+        if self.is_removed(&device) {
+            self.on_removal_answer(&device, &state);
+        }
+        match self.take_state(device, state).await? {
+            Taken::Merged => self.meet_on_topics(device),
+            Taken::Ignored => {}
+            Taken::SignedOut => self.signed_out(),
+        }
         Ok(())
     }
 
@@ -142,14 +168,33 @@ impl Node {
         if self.account_of_conn(conn, cert.as_deref()) != self.id() {
             bail!("not a device of this account");
         }
-        let state = postcard::from_bytes(&read_frame(&mut recv, MAX_STATE).await?)?;
-        self.take_state(device, state).await?;
-        write_frame(&mut send, &encode(&self.account_state()?)).await?;
+        let state: State = postcard::from_bytes(&read_frame(&mut recv, MAX_STATE).await?)?;
+        let refused = self.removes_us(&state);
+        let taken = self.take_state(device, state).await?;
+        let answer = match taken {
+            // Repeating the removal says that we heed it.
+            Taken::SignedOut => self.state_for(&self.endpoint_id())?,
+            Taken::Merged | Taken::Ignored => self.state_for(&device)?,
+        };
+        write_frame(&mut send, &encode(&answer)).await?;
         send.finish()?;
-        self.meet_on_topics(device);
+        if taken == Taken::Merged {
+            self.meet_on_topics(device);
+        }
         // Give it time to read the answer and hang up.
-        let _ = tokio::time::timeout(CONNECT_TIMEOUT, conn.closed()).await;
+        let end = tokio::time::timeout(CONNECT_TIMEOUT, conn.closed()).await;
+        match (taken, end) {
+            (Taken::SignedOut, _) => self.signed_out(),
+            (Taken::Ignored, Ok(end)) => self.on_removal_heard(&device, refused, &end),
+            _ => {}
+        }
         Ok(())
+    }
+
+    /// Tells the app that this device is no longer on the account, once the
+    /// other side knows that we know.
+    fn signed_out(&self) {
+        let _ = self.inner.events.send(Event::SignedOut);
     }
 
     /// Catches up with `device` on every server we aren't already connected
@@ -187,7 +232,7 @@ impl Node {
         if self.inner.account_sync.due.lock().unwrap().take().is_none() {
             return;
         }
-        let devices = self.endpoints_of(&self.id());
+        let devices = self.devices_to_tell();
         let syncs = devices.iter().map(|d| self.sync_device(*d));
         let _ = tokio::time::timeout(FLUSH_TIMEOUT, n0_future::join_all(syncs)).await;
     }

@@ -111,13 +111,14 @@ impl Node {
     }
 
     /// The endpoints known to speak for `account`: its own key first, then
-    /// its other PCs. Never this PC.
+    /// its other PCs. Never this PC, nor one we removed from our account.
     pub fn endpoints_of(&self, account: &PublicKey) -> Vec<EndpointId> {
         let me = self.endpoint_id();
+        let ours = *account == self.id();
         self.store(|s| s.devices_of(account))
             .unwrap_or_else(|_| vec![*account])
             .into_iter()
-            .filter(|e| *e != me)
+            .filter(|e| *e != me && !(ours && self.is_removed(e)))
             .collect()
     }
 

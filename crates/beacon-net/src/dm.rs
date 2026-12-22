@@ -426,6 +426,9 @@ impl Node {
         // Who it is: their endpoint, or the account its certificate names.
         let caller = self.account_of_conn(conn, hello.cert.as_deref());
         let me = self.id();
+        if caller == me && self.is_removed(&conn.remote_id()) {
+            bail!("that device was removed from this account");
+        }
         // Another PC of ours syncs our conversation with `with`; anyone else
         // syncs their conversation with us.
         let peer = match hello.with {

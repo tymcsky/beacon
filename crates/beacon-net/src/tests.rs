@@ -6,6 +6,7 @@ use super::*;
 use beacon_core::PublicKey;
 
 mod our_devices;
+mod removed_devices;
 
 const WAIT: Duration = Duration::from_secs(20);
 

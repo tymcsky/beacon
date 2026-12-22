@@ -50,7 +50,8 @@ listen("prefs:changed", ({ payload }) => {
   renderActivityPrefs();
 });
 
-// Our name, Beacons or conversations changed on another of our devices.
+// Our name, Beacons or conversations changed on another of our devices, or
+// the list of devices did.
 listen("account:changed", safe(async () => {
   const [me, servers, dms] = await Promise.all([invoke("whoami"), invoke("list_servers"), invoke("list_dms")]);
   // Settings may be open with the old name in it, which closing would save.
@@ -59,6 +60,7 @@ listen("account:changed", safe(async () => {
   state.servers = servers;
   state.dms = dms;
   renderMe();
+  if ($("name-dialog").open) loadDevices();
   if (currentServer() || currentDm()) {
     renderServers();
     renderHeader();

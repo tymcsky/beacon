@@ -112,6 +112,13 @@ stay in step and share history with no friend online:
   newest one wins, so a device that was off catches up when it's back.
 - **One call at a time**: joining a call on a second device moves it there,
   and to friends you never left.
+- **Removing a device**: Settings > App & updates > Your devices lists them
+  and removes one you lost or sold. The others stop sharing with it at once,
+  and it signs out and erases its messages, media and copy of the account key
+  as soon as it's online with any of them (`beacon_net::account::removal`).
+  It is a sign-out, not a lock: every device holds the account key, so
+  someone who copied the key first, or stops Beacon from connecting, can
+  still be you. Any device can remove any other, so keep a backup.
 - **One status**: you're online while any of your devices is. The one with
   the most to say (a game, say) speaks for you.
 
