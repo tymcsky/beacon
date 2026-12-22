@@ -243,7 +243,7 @@ pub async fn join_call(
             return Err(e);
         }
     };
-    crate::tray::set_in_call(&handle, true);
+    crate::shell::set_in_call(&handle, true);
     let speaking = tauri::async_runtime::spawn(speaking_loop(handle, slot.clone()));
     let active = Active {
         call,
@@ -411,7 +411,7 @@ pub async fn leave_call(
 ) -> CmdResult<()> {
     node.leave_call();
     app.active.lock().unwrap().take();
-    crate::tray::set_in_call(&handle, false);
+    crate::shell::set_in_call(&handle, false);
     Ok(())
 }
 

@@ -10,7 +10,8 @@
 //! Direct messages use the same `messages` and `send_message` commands with
 //! a conversation's id in place of a server's; conversations are listed by
 //! [`dms`], and `dm:delivered` says when the other person got ours.
-//! Automatic updates are in [`updater`], with an `update:ready` event.
+//! Automatic updates are in [`updater`], with an `update:ready` event. What
+//! differs between computers and phones is in [`shell`].
 //! Replies, mentions, edits, reactions, pins and search are in [`chat`],
 //! with `chat:update` (a message's new state) and `chat:mention` events.
 //! Online status is in [`presence`] (`presence:me`, `presence:changed`),
@@ -32,6 +33,7 @@ mod people;
 mod photos;
 mod presence;
 mod ptt;
+mod shell;
 mod tray;
 mod updater;
 
@@ -446,17 +448,8 @@ pub fn run() {
         default_hook(info);
     }));
 
-    let mut builder = tauri::Builder::default();
-    // First, so a second launch hands over before doing anything else. A
-    // copy run with its own BEACON_DB (for testing) is let through.
-    if std::env::var_os("BEACON_DB").is_none() {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            tray::show(app);
-        }));
-    }
-    builder
+    shell::plugins(tauri::Builder::default())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
         .register_asynchronous_uri_scheme_protocol(media::SCHEME, media::protocol)
         .setup(move |app| {
@@ -507,33 +500,17 @@ pub fn run() {
             };
             let node = tauri::async_runtime::block_on(Node::spawn(db, mode))?;
             app.manage(call::CallApp::default());
-            app.manage(overlay::Overlay::default());
             app.manage(activity::Activity::load(&node));
             app.manage(presence::Presence::default());
             events::forward(app.handle().clone(), node.clone());
             presence::spawn(app.handle().clone(), node.clone());
-            devices::announce(&node);
+            devices::announce(app.handle(), &node);
             app.manage(node);
-            updater::spawn(app.handle().clone());
             ptt::spawn(app.handle().clone());
-            // Without a tray (e.g. a Linux desktop with none), closing the
-            // window quits as before.
-            if let Err(e) = tray::setup(app.handle()) {
-                tracing::warn!("no tray icon: {e}");
-            }
+            shell::setup(app.handle());
             Ok(())
         })
-        .on_window_event(|window, event| {
-            // Closing the window keeps Beacon, and any call, running in the
-            // tray. Quit is in the tray menu.
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event
-                && window.label() == "main"
-                && tray::close_to_tray(window.app_handle())
-            {
-                api.prevent_close();
-                tray::hide(window.app_handle());
-            }
-        })
+        .on_window_event(shell::on_window_event)
         .invoke_handler(tauri::generate_handler![
             app_version,
             updater::update_ready,
@@ -628,22 +605,7 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Beacon")
         .run(|app, event| {
-            // The overlay alone mustn't keep Beacon running once the main
-            // window closes.
-            if let tauri::RunEvent::WindowEvent {
-                label,
-                event: tauri::WindowEvent::Destroyed,
-                ..
-            } = &event
-                && label == "main"
-            {
-                overlay::close(app);
-            }
-            // macOS: clicking the Dock icon brings a hidden window back.
-            #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = event {
-                tray::show(app);
-            }
+            shell::on_run_event(app, &event);
             if let tauri::RunEvent::Exit = event {
                 app.state::<call::CallApp>().inner().leave();
                 let node = app.state::<Node>().inner().clone();
