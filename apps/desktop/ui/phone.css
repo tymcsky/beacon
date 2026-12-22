@@ -9,7 +9,7 @@ html.phone [data-computer] { display: none !important; }
 html:not(.phone) [data-phone] { display: none !important; }
 
 /* ---- one panel at a time ---- */
-@media (max-width: 760px) {
+@media (max-width: 760px), (max-height: 480px) {
   :root { --topbar-h: 56px; }
   #go-home { display: grid; }
 
