@@ -123,7 +123,7 @@ const NewMessage = (() => {
   // The + beside "Direct messages" in the sidebar.
   function button() {
     const b = document.createElement("button");
-    b.className = "icon-btn nm-open";
+    b.className = "icon-btn section-add";
     b.title = "New message (Ctrl+K)";
     b.setAttribute("aria-label", "New message");
     b.append(svgIcon("plus"));

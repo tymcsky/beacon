@@ -71,10 +71,12 @@
         <svg class="brand-mark"><use href="#i-logo"/></svg>
         <span class="brand-name">BEACON</span>
       </div>
-      <button id="add-server" class="btn primary wide">
-        <svg class="icon"><use href="#i-plus"/></svg> New Beacon
-      </button>
-      <div class="section-label">Beacons</div>
+      <div class="section-label section-head">
+        Beacons
+        <button id="add-server" class="icon-btn section-add" title="Create or join a Beacon" aria-label="Create or join a Beacon">
+          <svg class="icon"><use href="#i-plus"/></svg>
+        </button>
+      </div>
       <nav id="server-list" class="server-list"></nav>
       <div class="call-bar" id="call-bar" hidden>
         <button class="call-bar-info" id="call-bar-go" title="Go to the call">

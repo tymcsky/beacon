@@ -17,6 +17,15 @@
   color: var(--text-3); padding: 8px 8px 0;
 }
 
+/* A heading with a small + for adding to its list. The + lines up with the
+   arrows and dots in the rows below, and is thumb-sized on a phone. */
+.section-head { display: flex; align-items: center; justify-content: space-between; }
+.sidebar > .section-head { margin-bottom: -8px; }
+.section-add { width: 24px; height: 24px; margin: -4px -4px -4px 0; }
+.section-add .icon { width: 15px; height: 15px; }
+html.phone .section-head .section-add { width: 40px; height: 40px; margin: -10px -7px -10px 0; }
+html.phone .section-add .icon { width: 20px; height: 20px; }
+
 .server-list { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; flex: 1; min-height: 0; margin: 0 -4px; padding: 0 4px; }
 .server {
   position: relative; display: flex; align-items: center; gap: 12px;
