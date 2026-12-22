@@ -18,7 +18,7 @@ of friends: group video chat and screensharing first, text second.
 | Video and screenshare | WebCodecs in the webview, iroh QUIC | Hardware H.264 encode/decode where available; frames ride the same iroh connections as everything else |
 | Photos, GIFs, videos | `iroh-blobs` | BLAKE3-verified blob transfer between peers; every peer that has a file can serve it |
 | Storage and sync | `loro`, `rusqlite` | CRDTs merge offline edits without conflicts; SQLite for local persistence |
-| Desktop UI | Tauri v2 | HTML/CSS/JS frontend in a native webview, backed by the Rust crates; no web hosting needed |
+| UI | Tauri v2 | HTML/CSS/JS frontend in a native webview on computers and Android phones, backed by the Rust crates; no web hosting needed |
 
 ## Workspace layout
 
@@ -53,12 +53,18 @@ cd apps/desktop/src-tauri
 cargo tauri dev                  # run the desktop app
 ```
 
+### Android
+
+Beacon also runs on Android phones, as an APK people install from the Releases
+page. [docs/android.md](docs/android.md) says what works differently there, how
+to build it and how its signing key is set up.
+
 ### Releasing
 
-GitHub Actions builds Beacon for Windows, macOS (Apple Silicon and Intel) and
-Linux and publishes it on the repo's Releases page
-(`.github/workflows/release.yml`). Installed copies update themselves from
-there; see [docs/updates.md](docs/updates.md), which also has the one-time
+GitHub Actions builds Beacon for Windows, macOS (Apple Silicon and Intel),
+Linux and Android and publishes it on the repo's Releases page
+(`.github/workflows/release.yml`). Installed copies on computers update
+themselves from there; see [docs/updates.md](docs/updates.md), which also has the one-time
 signing key setup. Bump `version` in
 `Cargo.toml` and `apps/desktop/src-tauri/tauri.conf.json`, put the release
 notes in `docs/releases/v<version>.md`, and merge to `main`. Then either open
@@ -94,12 +100,13 @@ rejoins your servers, whose history then syncs back from friends.
 
 ### Several devices
 
-Settings > Identity > Link another PC makes a one-time code (10 minutes);
-pasting it on another PC makes that PC the same account, with your servers.
-Every PC holds the account key, which signs what you write, and also has an
+Settings > App & updates > Link another device makes a one-time code (10
+minutes), as text and as a QR code. Pasting it on another computer, or scanning
+it with a phone, makes that device the same account, with your servers.
+Every device holds the account key, which signs what you write, and also has an
 endpoint key of its own so they can be online at the same time. A device
 certificate signed by both keys tells friends which endpoints are you
-(`beacon_net::devices`). Restoring a backup on a second PC works the same
+(`beacon_net::devices`). Restoring a backup on a second device works the same
 way.
 
 Your devices connect straight to each other (`beacon_net::account`), so they
