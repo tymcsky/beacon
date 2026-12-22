@@ -88,9 +88,10 @@
   position: absolute; inset: 0; display: grid; place-items: center; gap: 8px;
   color: var(--text-2); font-size: 13.5px; background: var(--bg-2); cursor: pointer;
 }
-/* Front or back camera, on our own tile on a phone. */
+/* Front or back camera, on our own tile on a phone. At the top, as the call
+   controls lie over the bottom. */
 .tile-flip {
-  position: absolute; right: 8px; bottom: 8px; z-index: 1; display: grid; place-items: center;
+  position: absolute; left: 8px; top: 8px; z-index: 1; display: grid; place-items: center;
   width: 40px; height: 40px; border-radius: 50%; background: rgba(0, 0, 0, 0.6); color: var(--text);
 }
 .tile:not(.has-video) .tile-flip { display: none; }
