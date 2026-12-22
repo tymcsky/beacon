@@ -61,6 +61,8 @@ const sentPicture = `(async () => {
 // A frame as some phones give it: sideways pixels and a note to turn them.
 // Upright it is red above blue.
 const turnedPicture = `(async () => {
+  // Webviews before Chromium 137 have no such notes, so nothing to turn.
+  if (!("rotation" in VideoFrame.prototype)) return "not a thing in this webview, " + navigator.userAgent.match(/Chrome.[0-9]+/);
   ${LOOK}
   const sensor = new OffscreenCanvas(1280, 720);
   const x = sensor.getContext("2d");
