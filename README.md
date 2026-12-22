@@ -385,6 +385,11 @@ you" button that only changes what you hear, remembered per person.
 
 ### Call layout
 
+A phone's camera sends an upright or a sideways picture depending on how the
+phone is held, and an upright one is shown whole, with bars at its sides. On
+the phone, the round button on your own picture switches between the front and
+back camera.
+
 Tiles sit in a grid of 16:9 cells sized to fill the call view. A
 screenshare you watch starts two cells wide and two tall (one wide for a
 screen taller than it is wide); everything else, including a screenshare
