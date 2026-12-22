@@ -9,6 +9,7 @@
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
+const { sentPicture, turnedPicture } = require("./picture.js");
 
 const APP = "app.beacon.desktop";
 const PORT = 9222;
@@ -163,6 +164,8 @@ async function videoCall(page) {
     return w && Math.abs(width / height - w / h) < 0.05 ? width + "x" + height : "";
   })()`;
   console.log("upright, the camera sends", await page.until("the camera's shape", fits));
+  console.log("a sideways frame, turned:", await page.run(turnedPicture));
+  await arrives(page, "upright");
   await page.tap(".tile-flip");
   await page.until("the other camera", `Camera.facesAway(VideoSend.local.camera.track) && !VideoSend.local.camera.flipping`);
   await page.noError("switching cameras");
@@ -173,11 +176,24 @@ async function videoCall(page) {
   await page.until("the phone to turn", `innerWidth > innerHeight`);
   await wait(3000);
   console.log("on its side, the camera sends", await page.until("the camera's shape", fits));
+  await arrives(page, "on its side");
   shoot("on its side");
   adb("shell", "settings", "put", "system", "user_rotation", "0");
   if (!adb("shell", "dumpsys", "activity", "services", APP).includes("CallService")) {
     throw new Error("no service keeps the call going in the background");
   }
+}
+
+// A friend who decodes what we send sees what our own preview shows. The
+// emulator's scene moves, so a few tries are allowed.
+async function arrives(page, how) {
+  let last;
+  for (let i = 0; i < 5; i++) {
+    last = await page.run(sentPicture);
+    console.log(`${how}, a friend gets`, JSON.stringify(last));
+    if (last.difference < 25 && last.sent === last.shown) return;
+  }
+  throw new Error(`${how}, what we send doesn't look like the preview`);
 }
 
 // Pictures and video go to Rust as text on Android: a blank one, which has

@@ -7,6 +7,7 @@
 declare const TileGrid: typeof import("../ui/tile-grid.js");
 declare const VideoCodecs: typeof import("../ui/video_codecs.js");
 declare const VideoRecv: typeof import("../ui/video_recv.js");
+declare const FrameTurn: typeof import("../ui/frame-turn.js");
 declare const NewMessage: typeof import("../ui/new-message.js");
 
 // Chromium's insertable streams, not yet in TypeScript's DOM types.
