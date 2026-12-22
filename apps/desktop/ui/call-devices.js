@@ -2,7 +2,7 @@
 // upload limit, noise suppression and echo cancellation.
 
 const CallDevices = (() => {
-  const { local, CAMERA_PRESETS, cameraChoice } = VideoSend;
+  const { local } = VideoSend;
   const stopTrack = VideoSend.stop;
 
   function fillSelect(select, devices, chosen, defaultLabel) {
@@ -89,8 +89,8 @@ const CallDevices = (() => {
   );
 
   function updateCameraNote() {
-    const { quality, bitrate } = cameraChoice();
-    const preset = CAMERA_PRESETS[quality];
+    const { quality, bitrate } = Camera.choice();
+    const preset = Camera.PRESETS[quality];
     const bps = bitrate === "auto" ? VideoSend.autoCeiling(preset.bps) : Number(bitrate);
     let note = `Up to ${mbps(bps)} of upload per friend watching. Beacon lowers it when a connection can't keep up.`;
     if (bps < VideoSend.autoCeiling(preset.bps) * 0.5) note += " That's tight for this quality: expect blur when you move.";
@@ -103,7 +103,7 @@ const CallDevices = (() => {
     ["camera-bitrate", "bitrate"],
   ]) {
     const select = $(id);
-    select.value = cameraChoice()[part];
+    select.value = Camera.choice()[part];
     if (!select.value) select.value = "auto"; // a saved limit we no longer offer
     select.addEventListener(
       "change",

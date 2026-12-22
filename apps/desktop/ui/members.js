@@ -241,7 +241,8 @@ const membersKey = () => (state.view === "call" ? "beacon.members.call" : "beaco
 
 function membersShown() {
   const saved = localStorage.getItem(membersKey());
-  return saved === null ? state.view !== "call" : saved !== "0";
+  // On a phone it would cover the chat.
+  return saved === null ? state.view !== "call" && !Phone.on : saved !== "0";
 }
 
 function renderMembersToggle() {

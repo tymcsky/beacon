@@ -30,7 +30,9 @@
   }
 
   view.addEventListener("pointermove", show);
-  view.addEventListener("pointerleave", hide);
+  view.addEventListener("pointerdown", show);
+  // Lifting a finger isn't leaving.
+  view.addEventListener("pointerleave", (e) => e.pointerType === "mouse" && hide());
   bar.addEventListener("focusin", show);
   // Joining (or coming back to) the call shows them for a moment.
   new MutationObserver(() => {

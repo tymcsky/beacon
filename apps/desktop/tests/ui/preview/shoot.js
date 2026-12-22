@@ -3,6 +3,8 @@
 //
 //   node apps/desktop/tests/ui/preview/shoot.js [out-dir] [scene ...]
 //
+// PHONE=1 takes them as an Android phone would show them.
+//
 // Needs Playwright (`npm i -g playwright` or any copy `require` can find);
 // it is not one of this package's dependencies because `npm run check`
 // doesn't need a browser. Scenes are listed in SCENES below.
@@ -53,9 +55,11 @@ const WAV = (() => {
 
 // Each scene opens the app in some state, then does a few clicks.
 const SCENES = {
-  "chat": async () => {},
+  // On a phone the list covers the chat it opened with.
+  "chat": async (page) => (await page.evaluate(() => Phone.atHome())) && page.click('.channel >> nth=0'),
   "chat-dm": async (page) => page.click(".server.dm >> nth=0"),
   "dm-request": async (page) => page.click(".server.dm >> nth=1"),
+  "home": async (page) => page.evaluate(() => document.documentElement.classList.add("at-home")),
   "status-menu": async (page) => page.click("#me-status-btn"),
   "search": async (page) => {
     await page.click("#open-search");
@@ -63,7 +67,10 @@ const SCENES = {
     await page.keyboard.press("Enter");
   },
   "pins": async (page) => page.click("#open-pins"),
-  "member-menu": async (page) => page.click(".member-list .member >> nth=2"),
+  "member-menu": async (page) => {
+    if (!(await page.isVisible("#members"))) await page.click("#toggle-members");
+    await page.click(".member-list .member >> nth=2");
+  },
   "invite": async (page) => page.click("#invite"),
   "new-beacon": async (page) => page.click("#add-server"),
   "new-message": async (page) => page.keyboard.press("Control+K"),
@@ -85,6 +92,7 @@ const SCENES = {
     await page.click('.prefs-nav [data-pane="app"]');
     await page.locator(".prefs-pane:not([hidden]) > :last-child").scrollIntoViewIfNeeded();
   },
+  "link": async (page) => (await page.click("#me"), await page.click('.prefs-nav [data-pane="app"]'), page.click("#link-open")),
   "server-settings": async (page) => page.click("#server-options"),
   "call-lobby": async (page) => setView(page, "call"),
   "call-elsewhere": { scene: { callElsewhere: true }, run: async (page) => setView(page, "call") },
@@ -139,11 +147,22 @@ async function setView(page, view) {
   await page.waitForTimeout(600);
 }
 
+const PHONE = {
+  viewport: { width: 393, height: 800 },
+  deviceScaleFactor: 2,
+  isMobile: true,
+  hasTouch: true,
+  userAgent: "Mozilla/5.0 (Linux; Android 16; Pixel 9) AppleWebKit/537.36 Chrome/140.0.0.0 Mobile Safari/537.36",
+};
+// These start from the list of Beacons; a phone shows the rest without it.
+const FROM_HOME = /^(home|chat|dm-|settings|status-menu|new-beacon|devices|remove-device|link|empty)/;
+
 async function shoot(browser, name, out, size) {
   const def = SCENES[name];
   const { scene = {}, theme, run, page: html = "index.html", size: fixed } = typeof def === "function" ? { run: def } : def;
   if (fixed) size = fixed;
-  const page = await browser.newPage({ viewport: size, deviceScaleFactor: 1 });
+  const phone = !!process.env.PHONE && !fixed;
+  const page = await browser.newPage(phone ? PHONE : { viewport: size, deviceScaleFactor: 1 });
   page.on("pageerror", (e) => console.error(`[${name}] ${e.message}`));
   // The same moment every run, so two runs' pictures can be compared.
   await page.clock.setFixedTime(new Date("2026-12-18T19:30:00"));
@@ -155,9 +174,14 @@ async function shoot(browser, name, out, size) {
   });
   await page.goto("file://" + path.join(UI, html));
   await page.waitForTimeout(600);
+  if (phone && !FROM_HOME.test(name)) {
+    const leave = () => document.documentElement.classList.remove("at-home");
+    await page.evaluate(leave);
+    page.on("load", () => page.evaluate(leave));
+  }
   await run(page);
   await page.waitForTimeout(400);
-  const file = path.join(out, `${name}${size.width < 1000 ? "-narrow" : ""}.png`);
+  const file = path.join(out, `${name}${phone ? "-phone" : size.width < 1000 ? "-narrow" : ""}.png`);
   await page.screenshot({ path: file });
   await page.close();
   return file;

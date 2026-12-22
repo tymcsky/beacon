@@ -42,7 +42,7 @@ const WindowControls = (() => {
     syncMaximized();
   }
 
-  if (typeof window !== "undefined" && window.__TAURI__) init();
+  if (typeof window !== "undefined" && window.__TAURI__ && !Phone.on) init();
 
   return { startsDrag };
 })();

@@ -7,13 +7,10 @@
 
 use beacon_net::{Rendition, Track, VideoFrame};
 use bytes::Bytes;
-use tauri::{
-    State,
-    ipc::{InvokeBody, Request},
-};
+use tauri::{State, ipc::Request};
 
 use super::{CallApp, with_call};
-use crate::CmdResult;
+use crate::{CmdResult, body};
 
 /// Length prefix of each frame in a batch (u32, little endian).
 const LEN_PREFIX: usize = 4;
@@ -26,10 +23,7 @@ const OUT_HEADER: usize = 11;
 /// length prefix, then the header, then the encoded bytes.
 #[tauri::command]
 pub async fn video_frames(app: State<'_, CallApp>, request: Request<'_>) -> CmdResult<()> {
-    let InvokeBody::Raw(body) = request.body() else {
-        return Err("expected a binary body".into());
-    };
-    let frames = parse_batch(body)?;
+    let frames = parse_batch(&body::bytes_of(&request)?)?;
     let call = with_call(&app, |a| a.call.clone())?;
     for frame in frames {
         call.send_video(frame);

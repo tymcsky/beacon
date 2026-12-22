@@ -18,7 +18,7 @@ $("create-form").addEventListener("submit", safe(async (e) => {
   const s = await call("create_server", { name: $("create-name").value });
   $("add-dialog").close();
   addServer(s);
-  await selectServer(s.id);
+  await selectServer(s.id, "chat");
 }));
 
 $("join-form").addEventListener("submit", safe(async (e) => {
@@ -26,7 +26,7 @@ $("join-form").addEventListener("submit", safe(async (e) => {
   const s = await call("join_server", { ticket: $("join-ticket").value });
   $("add-dialog").close();
   addServer(s);
-  await selectServer(s.id);
+  await selectServer(s.id, "chat");
 }));
 
 // Makes an invite that stops working after the chosen time.

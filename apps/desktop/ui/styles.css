@@ -324,6 +324,15 @@ input[type="range"]#ptt-delay { width: 100%; accent-color: var(--accent); paddin
 .backup-done b { font-weight: 600; word-break: break-all; }
 .restore-file { align-self: center; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .warn { color: var(--amber); margin: 4px 0 0; }
+.link-halves { display: flex; flex-direction: column; gap: 12px; }
+.link-half { display: flex; flex-direction: column; gap: 12px; }
+.link-half p { margin: 0; }
+/* Dark on light in every theme, as cameras expect; the padding is the
+   blank margin a QR code needs. */
+.link-qr { --qr-paper: #fff; --qr-ink: #000; align-self: center; width: 260px; height: 260px; padding: 16px; box-sizing: border-box; border-radius: var(--r-md); background: var(--qr-paper); color: var(--qr-ink); }
+/* The dialog is taller than a phone: its buttons stay in reach. */
+#link-form .row { position: sticky; bottom: 0; padding-block: 10px; background: var(--bg-2); }
+.link-scanner video { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: var(--r-md); background: var(--bg-deep); }
 #link-copy { flex-shrink: 0; white-space: nowrap; }
 .link-note { align-self: center; min-width: 0; }
 

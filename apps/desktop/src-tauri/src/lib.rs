@@ -10,7 +10,8 @@
 //! Direct messages use the same `messages` and `send_message` commands with
 //! a conversation's id in place of a server's; conversations are listed by
 //! [`dms`], and `dm:delivered` says when the other person got ours.
-//! Automatic updates are in [`updater`], with an `update:ready` event.
+//! Automatic updates are in [`updater`], with an `update:ready` event. What
+//! differs between computers and phones is in [`shell`].
 //! Replies, mentions, edits, reactions, pins and search are in [`chat`],
 //! with `chat:update` (a message's new state) and `chat:mention` events.
 //! Online status is in [`presence`] (`presence:me`, `presence:changed`),
@@ -19,6 +20,7 @@
 //! devices in [`devices`].
 
 mod activity;
+mod body;
 mod call;
 mod chat;
 mod devices;
@@ -27,13 +29,19 @@ mod events;
 mod identity;
 mod logs;
 mod media;
+#[cfg(desktop)]
 mod overlay;
 mod people;
 mod photos;
 mod presence;
 mod ptt;
+mod qr;
+mod shell;
+#[cfg(desktop)]
 mod tray;
+#[cfg(desktop)]
 mod updater;
+mod window;
 
 use beacon_core::{ChatMessage, Server, ServerId};
 use beacon_net::{DEFAULT_HISTORY, FeedMessage, NetMode, Node};
@@ -409,25 +417,6 @@ fn statuses(node: State<'_, Node>, server_id: String) -> CmdResult<Vec<StatusDto
         .collect())
 }
 
-/// True for Beacon's own pages (and the dev server in `cargo tauri dev`).
-/// Everything else is refused: chat content must never be able to move the
-/// window, which can call Beacon's commands, to another site.
-pub(crate) fn is_app_url(url: &tauri::Url) -> bool {
-    let ok = match url.scheme() {
-        "tauri" => url.host_str() == Some("localhost"),
-        "http" | "https" => {
-            url.host_str() == Some("tauri.localhost")
-                || (cfg!(dev) && matches!(url.host_str(), Some("localhost" | "127.0.0.1")))
-        }
-        "about" => url.as_str() == "about:blank",
-        _ => false,
-    };
-    if !ok {
-        tracing::warn!(%url, "blocked navigation away from Beacon");
-    }
-    ok
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let log_file = logs::LogFile::default();
@@ -446,37 +435,11 @@ pub fn run() {
         default_hook(info);
     }));
 
-    let mut builder = tauri::Builder::default();
-    // First, so a second launch hands over before doing anything else. A
-    // copy run with its own BEACON_DB (for testing) is let through.
-    if std::env::var_os("BEACON_DB").is_none() {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            tray::show(app);
-        }));
-    }
-    builder
+    shell::plugins(tauri::Builder::default())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
         .register_asynchronous_uri_scheme_protocol(media::SCHEME, media::protocol)
         .setup(move |app| {
-            // The window is made here rather than from the config alone, to
-            // lock it down: it never leaves Beacon's own pages and never
-            // opens other windows. Links open in the default browser.
-            let config = app
-                .config()
-                .app
-                .windows
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("no window in the config"))?;
-            tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
-                .on_navigation(is_app_url)
-                .on_new_window(|url, _| {
-                    tracing::warn!(%url, "blocked a new window");
-                    tauri::webview::NewWindowResponse::Deny
-                })
-                .build()?;
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             match log_file.open(&dir) {
@@ -507,37 +470,28 @@ pub fn run() {
             };
             let node = tauri::async_runtime::block_on(Node::spawn(db, mode))?;
             app.manage(call::CallApp::default());
-            app.manage(overlay::Overlay::default());
             app.manage(activity::Activity::load(&node));
             app.manage(presence::Presence::default());
+            app.manage(node.clone());
             events::forward(app.handle().clone(), node.clone());
             presence::spawn(app.handle().clone(), node.clone());
-            devices::announce(&node);
-            app.manage(node);
-            updater::spawn(app.handle().clone());
+            // Not before everything its commands use is managed: on Android
+            // the page runs while this function does.
+            window::open(app.handle())?;
+            // After the window, which Android's plugins answer through.
+            devices::announce(app.handle(), &node);
             ptt::spawn(app.handle().clone());
-            // Without a tray (e.g. a Linux desktop with none), closing the
-            // window quits as before.
-            if let Err(e) = tray::setup(app.handle()) {
-                tracing::warn!("no tray icon: {e}");
-            }
+            shell::setup(app.handle());
             Ok(())
         })
-        .on_window_event(|window, event| {
-            // Closing the window keeps Beacon, and any call, running in the
-            // tray. Quit is in the tray menu.
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event
-                && window.label() == "main"
-                && tray::close_to_tray(window.app_handle())
-            {
-                api.prevent_close();
-                tray::hide(window.app_handle());
-            }
-        })
+        .on_window_event(shell::on_window_event)
         .invoke_handler(tauri::generate_handler![
             app_version,
+            #[cfg(desktop)]
             updater::update_ready,
+            #[cfg(desktop)]
             updater::check_for_update,
+            #[cfg(desktop)]
             updater::install_update,
             whoami,
             set_name,
@@ -612,8 +566,11 @@ pub fn run() {
             call::request_keyframe,
             call::ui_log,
             ptt::set_push_to_talk,
+            #[cfg(desktop)]
             overlay::set_overlay,
+            #[cfg(desktop)]
             overlay::overlay_update,
+            #[cfg(desktop)]
             overlay::overlay_state,
             ptt::ptt_local_key,
             identity::backup_identity,
@@ -622,28 +579,15 @@ pub fn run() {
             identity::restore_identity,
             identity::link_code,
             identity::link_device,
+            qr::qr_code,
+            qr::read_qr,
             devices::our_devices,
             devices::remove_device,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Beacon")
         .run(|app, event| {
-            // The overlay alone mustn't keep Beacon running once the main
-            // window closes.
-            if let tauri::RunEvent::WindowEvent {
-                label,
-                event: tauri::WindowEvent::Destroyed,
-                ..
-            } = &event
-                && label == "main"
-            {
-                overlay::close(app);
-            }
-            // macOS: clicking the Dock icon brings a hidden window back.
-            #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = event {
-                tray::show(app);
-            }
+            shell::on_run_event(app, &event);
             if let tauri::RunEvent::Exit = event {
                 app.state::<call::CallApp>().inner().leave();
                 let node = app.state::<Node>().inner().clone();

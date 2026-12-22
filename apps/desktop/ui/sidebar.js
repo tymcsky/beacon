@@ -111,7 +111,7 @@ function renderDms(list) {
   if (!state.dms.length) {
     const hint = document.createElement("p");
     hint.className = "dm-hint";
-    hint.textContent = "No conversations yet. Press + or Ctrl+K to message someone.";
+    hint.textContent = `No conversations yet. Press +${Phone.on ? "" : " or Ctrl+K"} to message someone.`;
     list.append(hint);
     return;
   }
@@ -288,12 +288,15 @@ async function loadServers() {
   state.servers = await call("list_servers");
   if (!currentServer() && !currentDm()) state.current = state.servers[0]?.id ?? null;
   renderServers();
+  // Nothing to list yet: the way to start is on the other panel.
+  if (!state.servers.length && !state.dms.length) Phone.leaveHome();
   await selectServer(state.current);
 }
 
 // Shows a server, and optionally switches between its text chat and call.
 async function selectServer(id, view) {
   closeMemberMenu();
+  if (view) Phone.leaveHome();
   const changed = id !== state.current;
   state.current = id;
   if (view) {
@@ -306,8 +309,9 @@ async function selectServer(id, view) {
   }
   // Tells the app what's on screen, so messages there don't count as
   // unread or notify while you're looking.
-  invoke("set_viewing", { id, view: state.view }).catch(() => {});
-  if (id && state.view === "chat") {
+  const showing = !Phone.atHome();
+  invoke("set_viewing", { id: showing ? id : null, view: state.view }).catch(() => {});
+  if (id && showing && state.view === "chat") {
     state.unread.delete(id);
     // A new server's feed marks itself read once it has placed the divider.
     if (!changed) markRead(id);
@@ -321,5 +325,6 @@ async function selectServer(id, view) {
   if (typeof MediaComposer !== "undefined") MediaComposer.onServer();
   if (changed && typeof ChatUI !== "undefined") ChatUI.onServer(id);
   if (changed || !view) await Promise.all([loadMessages(), loadStatuses()]);
-  if (id && state.view === "chat") $("message-input").focus();
+  // On a phone that would bring up the keyboard.
+  if (id && state.view === "chat" && !Phone.on) $("message-input").focus();
 }

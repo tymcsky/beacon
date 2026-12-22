@@ -52,7 +52,7 @@ const CallSizes = (() => {
     document.addEventListener("visibilitychange", sizesChanged);
     document.addEventListener("fullscreenchange", sizesChanged);
     // The webview doesn't count as hidden when the window is minimized.
-    window.__TAURI__.event.listen("tauri://resize", async () => {
+    if (!Phone.on) window.__TAURI__.event.listen("tauri://resize", async () => {
       minimized = await window.__TAURI__.window.getCurrentWindow().isMinimized().catch(() => false);
       sizesChanged();
     });

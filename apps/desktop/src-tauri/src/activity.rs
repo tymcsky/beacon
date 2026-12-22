@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_notification::NotificationExt;
 
-use crate::{CmdResult, err};
+use crate::{CmdResult, err, shell};
 
 /// Messages older than this when they arrive are history catching up, not
 /// news: they count as unread but don't notify.
@@ -252,16 +252,7 @@ impl Activity {
             }
             inner.badge = total;
         }
-        let Some(window) = app.get_webview_window("main") else {
-            return;
-        };
-        #[cfg(windows)]
-        let result = window.set_overlay_icon((total > 0).then(badge_icon));
-        #[cfg(not(windows))]
-        let result = window.set_badge_count((total > 0).then_some(total as i64));
-        if let Err(e) = result {
-            tracing::debug!("could not set the badge: {e}");
-        }
+        shell::set_badge(app, total);
     }
 
     /// True when you can see `id`'s chat right now.
@@ -272,7 +263,7 @@ impl Activity {
                 return false;
             }
         }
-        window_in_front(app)
+        shell::in_front(app)
     }
 
     /// Takes in a new message: counts it as unread unless you are reading
@@ -302,7 +293,7 @@ impl Activity {
         let Some(server) = server else { return };
         let prefs = self.prefs();
         let wanted = prefs.notify_messages || (mention && prefs.notify_mentions);
-        if !wanted || prefs.status == StatusMode::Dnd || window_in_front(app) {
+        if !wanted || prefs.status == StatusMode::Dnd || shell::in_front(app) {
             return;
         }
         if beacon_core::now_ms().saturating_sub(m.sent_at_ms) > NOTIFY_MAX_AGE_MS {
@@ -320,7 +311,7 @@ impl Activity {
     /// Its unread count comes from [`Activity::on_message`].
     pub fn on_direct_message(&self, app: &AppHandle, m: &ChatMessage, conversation_id: &str) {
         let prefs = self.prefs();
-        if !prefs.notify_dms || prefs.status == StatusMode::Dnd || window_in_front(app) {
+        if !prefs.notify_dms || prefs.status == StatusMode::Dnd || shell::in_front(app) {
             return;
         }
         if beacon_core::now_ms().saturating_sub(m.sent_at_ms) > NOTIFY_MAX_AGE_MS {
@@ -359,7 +350,7 @@ impl Activity {
         if !prefs.notify_calls
             || prefs.status == StatusMode::Dnd
             || in_this_call
-            || window_in_front(app)
+            || shell::in_front(app)
         {
             return;
         }
@@ -431,19 +422,10 @@ impl Activity {
         if let Err(e) = result {
             tracing::warn!("could not show a notification: {e}");
         }
-        if urgent && let Some(window) = app.get_webview_window("main") {
-            let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+        if urgent {
+            shell::ask_for_attention(app);
         }
     }
-}
-
-/// True when Beacon's window is in front and not minimized.
-fn window_in_front(app: &AppHandle) -> bool {
-    app.get_webview_window("main").is_some_and(|w| {
-        w.is_visible().unwrap_or(true)
-            && w.is_focused().unwrap_or(false)
-            && !w.is_minimized().unwrap_or(false)
-    })
 }
 
 /// A message's text for a notification: display-safe, on one line, cut
@@ -471,26 +453,6 @@ fn markup_safe(s: &str) -> String {
     } else {
         s.to_string()
     }
-}
-
-/// A red dot for the Windows taskbar button.
-#[cfg(windows)]
-fn badge_icon() -> tauri::image::Image<'static> {
-    const SIZE: u32 = 32;
-    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    let c = (SIZE as f32 - 1.0) / 2.0;
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let d = ((x as f32 - c).powi(2) + (y as f32 - c).powi(2)).sqrt();
-            // Antialiased edge, with a thin white ring so it reads on any
-            // taskbar color.
-            let alpha = (c + 0.5 - d).clamp(0.0, 1.0);
-            let ring = d > c - 2.5;
-            let (r, g, b) = if ring { (255, 255, 255) } else { (237, 66, 69) };
-            rgba.extend_from_slice(&[r, g, b, (alpha * 255.0) as u8]);
-        }
-    }
-    tauri::image::Image::new_owned(rgba, SIZE, SIZE)
 }
 
 // ---- commands ----

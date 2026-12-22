@@ -1,0 +1,79 @@
+/* Beacon on a phone. Two separate things: a narrow screen shows one panel
+   at a time (phone.js picks which), and a touch screen has no pointer to
+   hover with. html.phone is set on Android. */
+
+#go-home { display: none; }
+
+/* What only makes sense on one or the other. */
+html.phone [data-computer] { display: none !important; }
+html:not(.phone) [data-phone] { display: none !important; }
+
+/* ---- one panel at a time ---- */
+@media (max-width: 760px), (max-height: 480px) {
+  :root { --topbar-h: 56px; }
+  #go-home { display: grid; }
+
+  .app, .app.no-members, .app.no-server, .app.in-dm, .app.panel-open,
+  .app.view-call.panel-open, .app.view-call.panel-open.no-members {
+    height: 100%;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: var(--topbar-h) minmax(0, 1fr);
+  }
+  .app, .app.view-chat { grid-template-areas: "top" "feed"; }
+  .app.view-call { grid-template-areas: "top" "stage"; }
+
+  .sidebar { display: none; }
+  .at-home .sidebar { display: flex; grid-area: 1 / 1 / -1 / -1; z-index: 5; border-right: 0; padding-top: 14px; }
+  .at-home :is(.topbar, .feed, .stage, .members, .side-panel) { display: none; }
+
+  /* These cover the chat instead of sitting beside it. */
+  .members, .side-panel { grid-area: 2 / 1; z-index: 4; border-left: 0; }
+  .app.panel-open .members { display: none; }
+
+  .topbar { gap: 8px; padding: 0 6px; }
+  /* Inviting is in the Beacon's settings too. */
+  .topbar .avatar, #invite { display: none; }
+  .topbar .title { font-size: 16px; }
+  .topbar-actions { gap: 0; }
+  /* One line, cut short: two push the name out of the bar. */
+  .topbar .subtitle { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .topbar .subtitle .dot { display: inline-block; margin-right: 6px; vertical-align: 1px; }
+
+  .messages { padding: 10px 4px 6px; }
+  .message { grid-template-columns: 36px minmax(0, 1fr); column-gap: 10px; padding: 2px 8px; }
+  .message .avatar:not(.xs) { width: 36px; height: 36px; }
+  .composer { margin: 6px 8px 8px; padding-left: 8px; }
+
+  .lobby { padding: 20px; }
+  .call { padding: 8px; gap: 8px; }
+  .call-controls { gap: 8px; bottom: 12px; }
+  .ctrl { width: 46px; height: 46px; }
+  .ctrl.hangup { width: 58px; }
+
+  /* Settings take the whole screen; their list becomes a row on top. */
+  dialog.settings.prefs { width: 100vw; height: 100%; max-width: none; max-height: none; border: 0; border-radius: 0; }
+  .prefs-pair { grid-template-columns: minmax(0, 1fr); }
+  .photo-actions { flex-wrap: wrap; }
+}
+
+/* ---- touch ---- */
+
+html.phone { -webkit-tap-highlight-color: transparent; -webkit-text-size-adjust: 100%; }
+/* Holding a finger on the page selects text, except on things you press. */
+html.phone :is(button, .server, .channel, .member, .avatar) { user-select: none; -webkit-user-select: none; }
+
+/* What shows on hover elsewhere. Tapping a message still brings up its
+   tools, since a tap hovers until the next one. */
+html.phone :is(.dm-btn, .result-unpin) { opacity: 1; }
+html.phone .sb-remove { display: grid; }
+html.phone :is(.tile-grip, .strip-handle) { display: none; }
+
+html.phone .link-halves { flex-direction: column-reverse; }
+html.phone .update-box { flex-wrap: wrap; }
+
+/* Big enough for a thumb. */
+html.phone .icon-btn { width: 42px; height: 42px; }
+html.phone .icon-btn.sm { width: 36px; height: 36px; }
+html.phone .channel { padding-block: 10px; }
+html.phone .btn.sm { height: 36px; }
+html.phone .msg-tools .tool { width: 40px; height: 38px; }
