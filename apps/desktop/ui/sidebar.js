@@ -111,7 +111,7 @@ function renderDms(list) {
   if (!state.dms.length) {
     const hint = document.createElement("p");
     hint.className = "dm-hint";
-    hint.textContent = "No conversations yet. Press + or Ctrl+K to message someone.";
+    hint.textContent = `No conversations yet. Press +${Phone.on ? "" : " or Ctrl+K"} to message someone.`;
     list.append(hint);
     return;
   }
