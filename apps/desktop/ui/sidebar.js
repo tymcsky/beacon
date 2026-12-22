@@ -8,7 +8,7 @@ function renderServers() {
   const list = $("server-list");
   list.replaceChildren();
   const callServer = typeof CallUI !== "undefined" ? CallUI.serverId() : null;
-  if (!state.servers.length) list.append(el("p", "dm-hint", "None yet. Make one with New Beacon, or join with a friend's invite."));
+  if (!state.servers.length) list.append(el("p", "dm-hint", "None yet. Press + to create one, or to join with a friend's invite."));
   for (const s of state.servers) {
     const active = s.id === state.current;
     const open = state.expanded.has(s.id);
@@ -105,7 +105,7 @@ function renderServers() {
 // Direct messages, below the servers: one entry per person, newest first.
 function renderDms(list) {
   const label = document.createElement("div");
-  label.className = "section-label dm-label";
+  label.className = "section-label section-head dm-label";
   label.append("Direct messages", NewMessage.button());
   list.append(label);
   if (!state.dms.length) {

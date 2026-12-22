@@ -92,8 +92,6 @@ button:disabled { cursor: default; }
 .btn.ghost:hover:not(:disabled) { background: var(--bg-3); color: var(--text); }
 .btn.danger { background: var(--red); color: #fff; }
 .btn.wide { width: 100%; }
-#add-server { height: 34px; font-size: 13px; gap: 6px; }
-#add-server .icon { width: 16px; height: 16px; }
 
 .icon-btn {
   display: grid; place-items: center; width: 36px; height: 36px;
