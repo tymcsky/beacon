@@ -8,7 +8,7 @@
 // -> Outbox, which hands frames to Rust in order.
 //
 // Loaded after main.js, whose helpers (call, invoke, listen, showError) it
-// uses, log.js, camera.js, video_outbox.js and video_codecs.js, and before call.js,
+// uses, log.js, camera.js, share-presets.js, video_outbox.js and video_codecs.js, and before call.js,
 // which shows the tracks and connects it to the call.
 
 const VideoSend = (() => {
@@ -32,32 +32,6 @@ const VideoSend = (() => {
   let allowed = null;
   // What every version decodes, and what a track falls back to.
   const H264_FAMILIES = ["avc1", "vp8"];
-
-  // Screen share presets. Bitrates are the "auto" ceilings: enough for clean
-  // H.264 at that pixel rate with realtime/VBR encoding, without spending upload
-  // on bits that barely show. Every watcher costs the sharer one copy (mesh), and
-  // the per-peer estimator in Rust lowers each copy further when a link can't
-  // take it, so these are upper bounds, not targets.
-  const SHARE_PRESETS = {
-    "720p30": { label: "720p30", width: 1280, height: 720, fps: 30, bps: 1_500_000, hint: "motion" },
-    "720p60": { label: "720p60", width: 1280, height: 720, fps: 60, bps: 2_500_000, hint: "motion" },
-    "1080p30": { label: "1080p30", width: 1920, height: 1080, fps: 30, bps: 3_000_000, hint: "motion" },
-    "1080p60": { label: "1080p60", width: 1920, height: 1080, fps: 60, bps: 4_500_000, hint: "motion" },
-    "1440p60": { label: "1440p60", width: 2560, height: 1440, fps: 60, bps: 8_000_000, hint: "motion" },
-    // Slides, code, documents: full detail, few frames. Static content costs
-    // almost nothing between changes, so a low ceiling still looks sharp.
-    text: { label: "1080p15 text", width: 1920, height: 1080, fps: 15, bps: 1_200_000, hint: "detail" },
-  };
-  const DEFAULT_SHARE = "1080p60";
-
-  function shareChoice() {
-    const q = localStorage.getItem("beacon.share.quality");
-    const b = localStorage.getItem("beacon.share.bitrate");
-    return {
-      quality: SHARE_PRESETS[q] ? q : DEFAULT_SHARE,
-      bitrate: b && (b === "auto" || Number(b) > 0) ? b : "auto",
-    };
-  }
 
   // The ceiling for a preset at the size actually captured: a 4:3 or smaller
   // screen has fewer pixels than the preset, so it gets fewer bits.
@@ -107,8 +81,8 @@ const VideoSend = (() => {
   async function startTrack(kind) {
     if (!supported) throw new Error("Video isn't supported in this webview.");
     const camera = kind === "camera";
-    const choice = camera ? Camera.choice() : shareChoice();
-    const preset = (camera ? Camera.PRESETS : SHARE_PRESETS)[choice.quality];
+    const choice = camera ? Camera.choice() : SharePresets.choice();
+    const preset = (camera ? Camera.PRESETS : SharePresets.PRESETS)[choice.quality];
     const stream = camera
       ? await Camera.open(preset)
       : await navigator.mediaDevices.getDisplayMedia({
@@ -534,9 +508,6 @@ const VideoSend = (() => {
 
   return {
     local,
-    SHARE_PRESETS,
-    DEFAULT_SHARE,
-    shareChoice,
     connect,
     start: startTrack,
     stop: stopTrack,

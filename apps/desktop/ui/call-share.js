@@ -3,11 +3,11 @@
 
 const CallShare = (() => {
   const st = CallState;
-  const { local, SHARE_PRESETS, DEFAULT_SHARE, shareChoice } = VideoSend;
+  const { local } = VideoSend;
   const startTrack = VideoSend.start;
 
   function updateShareNote() {
-    const preset = SHARE_PRESETS[$("share-quality").value] || SHARE_PRESETS[DEFAULT_SHARE];
+    const preset = SharePresets.PRESETS[$("share-quality").value] || SharePresets.PRESETS[SharePresets.DEFAULT];
     const choice = $("share-bitrate").value;
     const bps = choice === "auto" ? VideoSend.autoCeiling(preset.bps) : Number(choice);
     const watchers = st.peers.size;
@@ -32,7 +32,7 @@ const CallShare = (() => {
   function openShareDialog() {
     $("share-audio-row").hidden = !screenAudioSupported;
     $("share-audio").checked = localStorage.getItem("beacon.share.audio") !== "0";
-    const choice = shareChoice();
+    const choice = SharePresets.choice();
     $("share-quality").value = choice.quality;
     $("share-bitrate").value = choice.bitrate;
     if ($("share-bitrate").value !== choice.bitrate) $("share-bitrate").value = "auto";
