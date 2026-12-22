@@ -4,7 +4,7 @@ use beacon_net::{Event, Node};
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 
-use crate::{DmDto, MessageDto, PeersDto, StatusDto, activity, call, chat, media, photos};
+use crate::{MessageDto, PeersDto, StatusDto, activity, call, chat, dms, media, photos};
 
 #[derive(Serialize, Clone)]
 struct DeletedDto {
@@ -58,7 +58,7 @@ pub(crate) fn forward(app: tauri::AppHandle, node: Node) {
                     call::emit_event(&app, &app.state::<call::CallApp>(), e)
                 }
                 Event::DmDelivered { dm } => match node.dm(dm) {
-                    Ok(Some(d)) => app.emit("dm:delivered", DmDto::new(&node, d)),
+                    Ok(Some(d)) => app.emit("dm:delivered", dms::DmDto::new(&node, d)),
                     _ => Ok(()),
                 },
                 Event::MessageChanged(m) => {
