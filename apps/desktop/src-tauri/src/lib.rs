@@ -41,6 +41,7 @@ mod shell;
 mod tray;
 #[cfg(desktop)]
 mod updater;
+mod window;
 
 use beacon_core::{ChatMessage, Server, ServerId};
 use beacon_net::{DEFAULT_HISTORY, FeedMessage, NetMode, Node};
@@ -416,25 +417,6 @@ fn statuses(node: State<'_, Node>, server_id: String) -> CmdResult<Vec<StatusDto
         .collect())
 }
 
-/// True for Beacon's own pages (and the dev server in `cargo tauri dev`).
-/// Everything else is refused: chat content must never be able to move the
-/// window, which can call Beacon's commands, to another site.
-pub(crate) fn is_app_url(url: &tauri::Url) -> bool {
-    let ok = match url.scheme() {
-        "tauri" => url.host_str() == Some("localhost"),
-        "http" | "https" => {
-            url.host_str() == Some("tauri.localhost")
-                || (cfg!(dev) && matches!(url.host_str(), Some("localhost" | "127.0.0.1")))
-        }
-        "about" => url.as_str() == "about:blank",
-        _ => false,
-    };
-    if !ok {
-        tracing::warn!(%url, "blocked navigation away from Beacon");
-    }
-    ok
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let log_file = logs::LogFile::default();
@@ -458,23 +440,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .register_asynchronous_uri_scheme_protocol(media::SCHEME, media::protocol)
         .setup(move |app| {
-            // The window is made here rather than from the config alone, to
-            // lock it down: it never leaves Beacon's own pages and never
-            // opens other windows. Links open in the default browser.
-            let config = app
-                .config()
-                .app
-                .windows
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("no window in the config"))?;
-            tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
-                .on_navigation(is_app_url)
-                .on_new_window(|url, _| {
-                    tracing::warn!(%url, "blocked a new window");
-                    tauri::webview::NewWindowResponse::Deny
-                })
-                .build()?;
+            window::open(app.handle())?;
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             match log_file.open(&dir) {
