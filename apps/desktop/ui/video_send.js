@@ -8,9 +8,8 @@
 // -> Outbox, which hands frames to Rust in order.
 //
 // Loaded after main.js, whose helpers (call, invoke, listen, showError) it
-// uses, log.js, camera.js, frame-turn.js, share-presets.js, video_outbox.js
-// and video_codecs.js, and before call.js, which shows the tracks and
-// connects it to the call.
+// uses, log.js, camera.js, share-presets.js, video_outbox.js and video_codecs.js, and before call.js,
+// which shows the tracks and connects it to the call.
 
 const VideoSend = (() => {
   const TRACK_ID = { camera: 0, screen: 1 };
@@ -291,10 +290,8 @@ const VideoSend = (() => {
     if (t.low && t.low.encoder.state !== "closed") t.low.encoder.close();
     t.low = null;
     try {
-      // Started over rather than resized: not every phone's encoder can
-      // change its size.
-      if (t.encoder.state !== "closed") t.encoder.close();
-      startEncoder(t, t.config);
+      t.encoder.configure(t.config);
+      t.forceKey = true;
       await startLow(t);
       if (!t.stopped) await announce(t);
     } catch (e) {
@@ -412,12 +409,9 @@ const VideoSend = (() => {
       e.forceKey = false;
       e.encoder.encode(frame, { keyFrame });
     };
-    const turn = FrameTurn.create();
-    const encode = (captured) => {
+    const encode = (frame) => {
       t.stats.captured++;
-      followShape(t, captured);
-      const watched = !t.paused || (t.low && !t.low.paused);
-      const frame = watched ? turn.apply(captured) : captured;
+      followShape(t, frame);
       encodeWith(t, frame);
       if (t.low) encodeWith(t.low, frame);
       frame.close();
