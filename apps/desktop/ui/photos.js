@@ -67,7 +67,7 @@ $("ss-photo-input").addEventListener("change", safe(async (e) => {
   pick.textContent = "Saving…";
   try {
     const body = new Uint8Array(await file.arrayBuffer());
-    const hash = await call("set_server_photo", body, { headers: { "x-server-id": id } });
+    const hash = await call("set_server_photo", Phone.packBytes(body), { headers: { "x-server-id": id } });
     setAvatar(id, hash);
   } finally {
     pick.disabled = false;

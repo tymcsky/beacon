@@ -603,7 +603,9 @@ async fn one_account_on_two_pcs_at_once() {
     let laptop = node(&dir, "alice-laptop").await;
     let code = a.link_code().await.unwrap().to_string();
     assert!(laptop.link_with("beaconlinkaaaa").await.is_err());
-    let linked = laptop.link_with(&code).await.unwrap();
+    // Scanned from a QR code, it comes in capitals.
+    let scanned = code.to_ascii_uppercase();
+    let linked = laptop.link_with(&scanned).await.unwrap();
     assert_eq!(linked.id(), alice);
     // A code works once.
     let other = node(&dir, "someone-else").await;

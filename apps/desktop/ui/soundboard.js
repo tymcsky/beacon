@@ -266,7 +266,7 @@ const Soundboard = (() => {
     }
     $("sb-add-save").disabled = true;
     try {
-      await invoke("add_sound", body, { headers: { "x-server-id": shownFor } });
+      await invoke("add_sound", Phone.packBytes(body), { headers: { "x-server-id": shownFor } });
       closeForm();
       await load();
     } catch (err) {

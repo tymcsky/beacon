@@ -85,8 +85,9 @@ impl fmt::Display for LinkCode {
 impl FromStr for LinkCode {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
-        let body = s
-            .trim()
+        // A scanned code is in capitals, which make a smaller QR code.
+        let text = s.trim().to_ascii_lowercase();
+        let body = text
             .strip_prefix(Self::PREFIX)
             .ok_or_else(|| anyhow!("not a Beacon link code"))?;
         let bytes = data_encoding::BASE32_NOPAD
@@ -211,7 +212,7 @@ impl Node {
     pub async fn link_with(&self, code: &str) -> Result<beacon_store::Identity> {
         let code: LinkCode = code.parse()?;
         if code.addr.id == self.endpoint_id() {
-            bail!("that code is from this PC: enter it on the other one");
+            bail!("that code is from this device: enter it on the other one");
         }
         if !code.addr.is_empty() {
             self.inner.lookup.add_endpoint_info(code.addr.clone());
@@ -222,17 +223,17 @@ impl Node {
                 .endpoint
                 .connect(code.addr.id, LINK_ALPN)
                 .await
-                .context("couldn't reach the other PC: is Beacon open there?")?;
+                .context("couldn't reach the other device: is Beacon open there?")?;
             let (mut send, mut recv) = conn.open_bi().await?;
             send.write_all(&code.secret).await?;
             send.finish()?;
             let reply = recv.read_to_end(MAX_LINK_REPLY).await;
             conn.close(0u32.into(), b"done");
-            let reply = reply.context("the other PC refused: the code may have expired")?;
+            let reply = reply.context("the other device refused: the code may have expired")?;
             anyhow::Ok(String::from_utf8(reply)?)
         })
         .await
-        .map_err(|_| anyhow!("the other PC didn't answer in time"))??;
+        .map_err(|_| anyhow!("the other device didn't answer in time"))??;
         let identity = self.restore_identity(&text, "")?;
         info!(account = %identity.id().fmt_short(), "linked to an account");
         Ok(identity)

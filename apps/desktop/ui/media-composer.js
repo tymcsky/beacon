@@ -65,7 +65,7 @@ const MediaComposer = (() => {
 
   async function upload(serverId, blob) {
     const bytes = new Uint8Array(await blob.arrayBuffer());
-    return invoke("add_media", bytes, { headers: { "x-server-id": serverId } });
+    return invoke("add_media", Phone.packBytes(bytes), { headers: { "x-server-id": serverId } });
   }
 
   // Reads a picked file: its size, a thumbnail, then hands both to the

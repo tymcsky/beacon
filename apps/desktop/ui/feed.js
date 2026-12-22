@@ -97,7 +97,7 @@ function appendMessage(m) {
 // When this device last showed each server's feed, for the "New" divider.
 const readKey = (id) => `beacon.read.${id}`;
 function markRead(id) {
-  if (!id) return;
+  if (!id || Phone.atHome()) return;
   localStorage.setItem(readKey(id), String(Date.now()));
   invoke("mark_read", { id }).catch(() => {});
 }

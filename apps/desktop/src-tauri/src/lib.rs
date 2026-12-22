@@ -20,6 +20,7 @@
 //! devices in [`devices`].
 
 mod activity;
+mod body;
 mod call;
 mod chat;
 mod devices;
@@ -34,6 +35,7 @@ mod people;
 mod photos;
 mod presence;
 mod ptt;
+mod qr;
 mod shell;
 #[cfg(desktop)]
 mod tray;
@@ -608,6 +610,8 @@ pub fn run() {
             identity::restore_identity,
             identity::link_code,
             identity::link_device,
+            qr::qr_code,
+            qr::read_qr,
             devices::our_devices,
             devices::remove_device,
         ])

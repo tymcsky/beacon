@@ -238,7 +238,8 @@
       ],
     }),
     reveal_backup: () => null,
-    link_code: () => "BEACON-7F3K-92QX",
+    link_code: () => `beaconlink${"a7qz2".repeat(60)}`,
+    qr_code: () => ({ width: 69, dark: Array.from({ length: 69 * 69 }, (_, i) => (i * 7919) % 13 < 6) }),
     our_devices: () => [
       { id: hex("pc", 64), name: "GAMING-PC", this: true, seen_ms: null, leaving: false },
       { id: hex("laptop", 64), name: "Laptop", this: false, seen_ms: now - 5 * min, leaving: false },

@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 use tauri::{
     Manager, Runtime, State, UriSchemeContext, UriSchemeResponder,
     http::{Request as HttpRequest, Response, StatusCode, header},
-    ipc::{InvokeBody, Request},
+    ipc::Request,
 };
 use tauri_plugin_opener::OpenerExt;
 
-use crate::{CmdResult, err, server_id};
+use crate::{CmdResult, body, err, server_id};
 
 /// URI scheme the webview loads media from.
 pub const SCHEME: &str = "beacon-media";
@@ -153,9 +153,7 @@ impl From<MediaProgress> for ProgressDto {
 /// for a message to the server in the `x-server-id` header.
 #[tauri::command]
 pub async fn add_media(node: State<'_, Node>, request: Request<'_>) -> CmdResult<AddedDto> {
-    let InvokeBody::Raw(body) = request.body() else {
-        return Err("expected a binary body".into());
-    };
+    let body = body::bytes_of(&request)?;
     let server = request
         .headers()
         .get("x-server-id")
@@ -163,7 +161,7 @@ pub async fn add_media(node: State<'_, Node>, request: Request<'_>) -> CmdResult
         .ok_or("missing x-server-id header")?;
     let server = server_id(server)?;
     let (h, size) = node
-        .add_media(server, body.clone().into())
+        .add_media(server, body.into_owned().into())
         .await
         .map_err(err)?;
     Ok(AddedDto {
