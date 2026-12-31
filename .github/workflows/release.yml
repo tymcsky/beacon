@@ -17,10 +17,11 @@
 #
 # Test builds: Run workflow with "Test build only" ticked builds every
 # platform without making a release, so workflow changes can be tried on any
-# branch. The same test build also runs every morning on main to keep the Rust
-# build cache fresh: GitHub drops caches nobody touched for 7 days, and a new
-# Rust version starts the cache over, and either one turns a ~5 minute release
-# into a ~14 minute one. The daily run takes that hit instead of a release.
+# branch.
+#
+# Nothing here runs on a schedule. GitHub drops build caches nobody touched for
+# 7 days, and a new Rust version starts the cache over, so a release after
+# either one takes ~14 minutes instead of ~5.
 #
 # Signing for updates needs the TAURI_SIGNING_PRIVATE_KEY secret and the
 # UPDATER_PUBKEY variable; see docs/updates.md. The Android app needs the
@@ -37,21 +38,18 @@ on:
         description: Test build only (build every platform, don't release)
         type: boolean
         default: false
-  schedule:
-    - cron: "17 9 * * *"
 
 permissions:
   contents: write
 
 env:
-  # Scheduled runs are always test builds.
-  DRY_RUN: ${{ github.event_name == 'schedule' || inputs.dry_run == true }}
+  DRY_RUN: ${{ inputs.dry_run == true }}
 
 concurrency:
   # A test build never holds up a real release, and a newer test build
   # replaces one still running.
-  group: release-${{ github.ref }}-${{ (github.event_name == 'schedule' || inputs.dry_run == true) && 'test' || 'release' }}
-  cancel-in-progress: ${{ github.event_name == 'schedule' || inputs.dry_run == true }}
+  group: release-${{ github.ref }}-${{ inputs.dry_run == true && 'test' || 'release' }}
+  cancel-in-progress: ${{ inputs.dry_run == true }}
 
 jobs:
   prepare:
